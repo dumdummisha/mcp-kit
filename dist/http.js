@@ -6,26 +6,26 @@ const STATUS_ERROR_CODES = {
     429: 'RATE_LIMITED',
 };
 // A request that has not answered by the deadline, or whose caller aborted it, fails with its own ToolError instead of
-// the fetch's DOMException. `read` consumes the response, its body and any error body included, under the same
-// deadline and interpretation; whatever else it throws (an API's own error) passes through unchanged.
+// the fetch's rejection. The caller's own `init.signal` and the tool call's signal are honoured beside the deadline.
+// `read` consumes the response, its body and any error body included, under the same deadline and interpretation;
+// whatever else it throws (an API's own error) passes through unchanged.
 export const fetchWithDeadline = async (url, init, { label, timeoutMs, signal }, read) => {
     const deadline = AbortSignal.timeout(timeoutMs);
+    const sources = [init.signal, signal].filter((source) => source != null);
+    const combined = AbortSignal.any([deadline, ...sources]);
     let response;
     try {
-        response = await fetch(url, {
-            ...init,
-            signal: signal === undefined ? deadline : AbortSignal.any([signal, deadline]),
-        });
+        response = await fetch(url, { ...init, signal: combined });
     }
     catch (error) {
-        throw (cancellationError(label, error) ??
+        throw (cancellationError(label, combined, deadline, error) ??
             new ToolError(`${label} could not connect: ${errorMessage(error)}`, 'CONNECTION_ERROR', { cause: error }));
     }
     try {
         return await read(response);
     }
     catch (error) {
-        throw cancellationError(label, error) ?? error;
+        throw cancellationError(label, combined, deadline, error) ?? error;
     }
 };
 export const statusErrorCode = (status) => STATUS_ERROR_CODES[status] ?? 'EXTERNAL_API_ERROR';
@@ -42,12 +42,15 @@ export const readErrorJson = async (response) => {
         throw error;
     }
 };
-const cancellationError = (label, error) => {
-    if (error instanceof Error && error.name === 'TimeoutError') {
+// A cancellation is told by the signal that fired, not by the error: fetch can reject with the abort reason, which need
+// not be an Error named AbortError (the SDK aborts a cancelled call with the client's reason). The combined signal
+// carries the reason of the first source that fired.
+const cancellationError = (label, combined, deadline, error) => {
+    if (!combined.aborted) {
+        return undefined;
+    }
+    if (combined.reason === deadline.reason) {
         return new ToolError(`${label} timed out.`, 'TIMEOUT', { cause: error });
     }
-    if (error instanceof Error && error.name === 'AbortError') {
-        return new ToolError(`${label} was cancelled.`, 'ABORTED', { cause: error });
-    }
-    return undefined;
+    return new ToolError(`${label} was cancelled.`, 'ABORTED', { cause: error });
 };

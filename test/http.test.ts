@@ -96,6 +96,47 @@ describe('[http] fetchWithDeadline - the deadline and the caller signal', () => 
     await expect(response).rejects.toMatchObject({ code: 'ABORTED', message: 'Test API request was cancelled.' })
   })
 
+  it.for<[string, string]>([
+    ['before the headers arrive', '/hang'],
+    ['while the body is read', '/stall'],
+  ])('should fail with ABORTED when the caller aborts with a reason of its own %s', async ([, path]) => {
+    // Arrange - the SDK aborts a cancelled call with the client's reason, which need not be an Error
+    const controller = new AbortController()
+
+    // Act
+    const body = fetchWithDeadline(
+      `${origin}${path}`,
+      {},
+      { label: LABEL, timeoutMs: LONG_TIMEOUT_MS, signal: controller.signal },
+      (response) => {
+        controller.abort('client cancelled')
+
+        return response.text()
+      }
+    )
+
+    if (path === '/hang') {
+      controller.abort('client cancelled')
+    }
+
+    // Assert
+    await expect(body).rejects.toMatchObject({ code: 'ABORTED', message: 'Test API request was cancelled.' })
+  })
+
+  it("should honour the caller's own init.signal beside the deadline", async () => {
+    const controller = new AbortController()
+
+    const response = fetchWithDeadline(
+      `${origin}/hang`,
+      { signal: controller.signal },
+      { label: LABEL, timeoutMs: LONG_TIMEOUT_MS },
+      readText
+    )
+    controller.abort()
+
+    await expect(response).rejects.toMatchObject({ code: 'ABORTED', message: 'Test API request was cancelled.' })
+  })
+
   it('should fail with CONNECTION_ERROR when nothing listens', async () => {
     // Arrange - a port that was just free
     const closed = createServer()
