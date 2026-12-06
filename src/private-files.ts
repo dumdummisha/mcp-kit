@@ -17,12 +17,18 @@ const SHARED_PERMISSIONS = 0o077
 // 8 random bytes name a temporary file no other writer picks by chance.
 const TEMPORARY_NAME_BYTES = 8
 
+// The object a refusal is about: the file itself, or the folder that holds it.
+export interface IRefusedObject {
+  path: string
+  kind: 'directory' | 'file'
+}
+
 export interface IPrivateFileOptions {
   // Stops the access list check's child process.
   signal: AbortSignal
-  // Appended to a refusal of an unsafe file or folder: what the user does about it, such as which file to delete and
-  // which command recreates it.
-  recovery?: string
+  // Appended to a refusal of an unsafe file or folder: what the user does about the refused object, such as what to
+  // delete and which command recreates it.
+  recovery?: (refused: IRefusedObject) => string
 }
 
 // A server keeps its state and credentials in ~/.<server name>/, readable by the user only.
@@ -33,11 +39,12 @@ export const stateDirectory = (serverName: string): string => join(homedir(), `.
 // rather than repaired.
 export class UnsafePrivateFileError extends Error {
   constructor(
-    public readonly path: string,
-    problem: string,
-    recovery: string | undefined
+    public readonly refused: IRefusedObject,
+    public readonly problem: string,
+    recovery: IPrivateFileOptions['recovery']
   ) {
-    super(recovery === undefined ? `${path} ${problem}.` : `${path} ${problem}. ${recovery}`)
+    const refusal = `${refused.path} ${problem}.`
+    super(recovery === undefined ? refusal : `${refusal} ${recovery(refused)}`)
     this.name = 'UnsafePrivateFileError'
   }
 }
@@ -59,8 +66,8 @@ export const readPrivateFile = async (path: string, options: IPrivateFileOptions
     return null
   }
 
-  assertPrivate(stats, directory, 'directory', options.recovery)
-  await assertNoAccessList(directory, options)
+  assertPrivate(stats, { path: directory, kind: 'directory' }, options.recovery)
+  await assertNoAccessList({ path: directory, kind: 'directory' }, options)
 
   return readFileIn(path, options)
 }
@@ -134,11 +141,10 @@ const ensureDirectoryThen = async <T>(
   )
   assertPrivate(
     await step(`Reading the folder ${directory}`, () => lstat(directory)),
-    directory,
-    'directory',
+    { path: directory, kind: 'directory' },
     options.recovery
   )
-  await assertNoAccessList(directory, options)
+  await assertNoAccessList({ path: directory, kind: 'directory' }, options)
 
   return run()
 }
@@ -174,15 +180,15 @@ const readFileIn = async (path: string, options: IPrivateFileOptions): Promise<s
     }
 
     if (hasErrorCode(error, 'ELOOP')) {
-      throw new UnsafePrivateFileError(path, 'is a symbolic link', options.recovery)
+      throw new UnsafePrivateFileError({ path, kind: 'file' }, 'is a symbolic link', options.recovery)
     }
 
     throw failedStep(`Opening the file ${path}`, error)
   }
 
   try {
-    assertPrivate(await step(`Reading the file ${path}`, () => handle.stat()), path, 'file', options.recovery)
-    await assertNoAccessList(path, options)
+    assertPrivate(await step(`Reading the file ${path}`, () => handle.stat()), { path, kind: 'file' }, options.recovery)
+    await assertNoAccessList({ path, kind: 'file' }, options)
 
     return await step(`Reading the file ${path}`, () => handle.readFile('utf8'))
   } finally {
@@ -192,27 +198,30 @@ const readFileIn = async (path: string, options: IPrivateFileOptions): Promise<s
 
 const assertPrivate = (
   stats: { isFile(): boolean; isDirectory(): boolean; uid: number; mode: number },
-  path: string,
-  kind: 'directory' | 'file',
-  recovery: string | undefined
+  refused: IRefusedObject,
+  recovery: IPrivateFileOptions['recovery']
 ): void => {
   if (process.getuid === undefined) {
     throw new Error('Private files need POSIX file ownership and permissions; Windows is not supported')
   }
 
-  const isExpectedKind = kind === 'file' ? stats.isFile() : stats.isDirectory()
+  const isExpectedKind = refused.kind === 'file' ? stats.isFile() : stats.isDirectory()
 
   if (!isExpectedKind) {
-    throw new UnsafePrivateFileError(path, `is not a regular ${kind}`, recovery)
+    throw new UnsafePrivateFileError(refused, `is not a regular ${refused.kind}`, recovery)
   }
 
   if (stats.uid !== process.getuid()) {
-    throw new UnsafePrivateFileError(path, 'belongs to another account', recovery)
+    throw new UnsafePrivateFileError(refused, 'belongs to another account', recovery)
   }
 
   // Tightening the mode now would not take back what another account may already have read.
   if ((stats.mode & SHARED_PERMISSIONS) !== 0) {
-    throw new UnsafePrivateFileError(path, 'is readable by other accounts, so what it holds may be exposed', recovery)
+    throw new UnsafePrivateFileError(
+      refused,
+      'is readable by other accounts, so what it holds may be exposed',
+      recovery
+    )
   }
 }
 
@@ -220,7 +229,11 @@ const assertPrivate = (
 // is 0600. `ls -lde` (macOS) prints each ACL entry on its own line; an entry that allows anything is refused. Deny
 // entries, such as the "group:everyone deny delete" macOS puts on home folders, grant nothing. On Linux `ls -ld` marks a
 // file with an ACL by a "+" after the mode, and any ACL there is refused.
-const assertNoAccessList = async (path: string, { signal, recovery }: IPrivateFileOptions): Promise<void> => {
+const assertNoAccessList = async (
+  refused: IRefusedObject,
+  { signal, recovery }: IPrivateFileOptions
+): Promise<void> => {
+  const { path } = refused
   const isMac = process.platform === 'darwin'
 
   const { stdout } = await step(`Listing the access control list of ${path} with /bin/ls`, () =>
@@ -231,7 +244,11 @@ const assertNoAccessList = async (path: string, { signal, recovery }: IPrivateFi
   const grantsAccess = isMac ? entries.some((entry) => / allow /.test(entry)) : /^\S+\+/.test(modeLine)
 
   if (grantsAccess) {
-    throw new UnsafePrivateFileError(path, 'has an access control list that can give other accounts access', recovery)
+    throw new UnsafePrivateFileError(
+      refused,
+      'has an access control list that can give other accounts access',
+      recovery
+    )
   }
 }
 

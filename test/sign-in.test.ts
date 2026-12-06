@@ -1,6 +1,6 @@
-import { chmod, mkdtemp, readFile, rm, stat } from 'node:fs/promises'
+import { chmod, mkdtemp, readFile, rename, rm, stat, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { PassThrough, Readable } from 'node:stream'
 
 import { afterAll, describe, expect, it, onTestFinished, vi } from 'vitest'
@@ -201,11 +201,49 @@ describe('[sign-in] Key sign-in', () => {
     await expect(reading).rejects.toMatchObject({
       code: 'AUTH_INVALID',
       message: expect.stringMatching(
-        /is readable by other accounts.*revoke it with its issuer\. Delete ~\/\.kit-test-\d+\/api-key/u
+        /is readable by other accounts.*revoke it with its issuer\. Delete the file ~\/\.kit-test-\d+\/api-key, /u
       ),
     })
     await expect(reading).rejects.toThrow(loginCommand())
   })
+
+  it.for<[string, (folder: string) => Promise<unknown>, string]>([
+    ['other accounts can enter', (folder) => chmod(folder, 0o755), 'is readable by other accounts'],
+    [
+      'is a link to another folder',
+      async (folder) => {
+        const target = await mkdtemp(join(tmpdir(), 'mcp-kit-sign-in-target-'))
+        onTestFinished(() => rm(target, { recursive: true, force: true }))
+        await rename(folder, join(target, 'state'))
+        await symlink(join(target, 'state'), folder)
+      },
+      'is not a regular directory',
+    ],
+  ])(
+    'should tell the user to remove a refused folder that %s itself, never a file through it',
+    async ([, makeUnsafe, problem]) => {
+      // Arrange
+      const signIn = signInFor()
+      await signIn.login(Readable.from(['key\n']) as unknown as IKeyInput, capture().output)
+      const folder = dirname(signIn.path)
+      await makeUnsafe(folder)
+
+      // Act
+      const reading = signIn.readKey(UNCANCELLED)
+
+      // Assert
+      await expect(reading).rejects.toMatchObject({
+        code: 'AUTH_INVALID',
+        message: expect.stringMatching(
+          new RegExp(
+            `^${folder} ${problem}.*Delete the folder ~/\\.kit-test-\\d+ itself \\(if it is a link, the link, not what it points to\\), then sign in again`,
+            'u'
+          )
+        ),
+      })
+      await expect(reading).rejects.not.toThrow('Delete the file')
+    }
+  )
 
   it('should build the login command from the running Node binary and entry script, quoting what the shell would split', () => {
     const argv = process.argv

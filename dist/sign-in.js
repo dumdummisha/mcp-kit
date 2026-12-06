@@ -2,7 +2,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { errorMessage, ToolError } from './errors.js';
 import { shownPath } from './format.js';
-import { readPrivateFile, stateDirectory, UnsafePrivateFileError, writePrivateFile } from './private-files.js';
+import { readPrivateFile, stateDirectory, UnsafePrivateFileError, writePrivateFile, } from './private-files.js';
 // Control characters a terminal in raw mode sends for Enter, Ctrl-D, Ctrl-C and Backspace.
 const CARRIAGE_RETURN = '\r';
 const LINE_FEED = '\n';
@@ -19,9 +19,16 @@ export const loginCommand = () => `${shellWord(process.execPath)} ${shellWord(pr
 export const createKeySignIn = ({ serverName, keyLabel, fileName, verify }) => {
     const path = join(stateDirectory(serverName), fileName);
     const shown = shownPath(path, homedir());
+    // What to remove names the refused object. A refused folder is removed itself, never through: when it is a link,
+    // a path inside it resolves to wherever the link points.
+    const recovery = ({ path: refused, kind }) => {
+        const removal = kind === 'file'
+            ? `Delete the file ${shownPath(refused, homedir())}`
+            : `Delete the folder ${shownPath(refused, homedir())} itself (if it is a link, the link, not what it points to)`;
+        return (`If another account may have read the key, revoke it with its issuer. ${removal}, then sign in again by ` +
+            `running this in a terminal: ${loginCommand()}`);
+    };
     const readKey = async (signal) => {
-        const recovery = `If another account may have read the key, revoke it with its issuer. Delete ${shown}, then sign in again ` +
-            `by running this in a terminal: ${loginCommand()}`;
         const stored = await readPrivateFile(path, { signal, recovery }).catch((error) => {
             if (error instanceof UnsafePrivateFileError) {
                 throw new ToolError(error.message, 'AUTH_INVALID', { cause: error });
@@ -47,7 +54,7 @@ export const createKeySignIn = ({ serverName, keyLabel, fileName, verify }) => {
             throw new Error(`No ${keyLabel} was entered; nothing was stored.`);
         }
         await verify?.(key);
-        await writePrivateFile(path, `${key}\n`, { signal: new AbortController().signal });
+        await writePrivateFile(path, `${key}\n`, { signal: new AbortController().signal, recovery });
         output.write(`Stored the ${keyLabel} in ${shown}. The server reads it on its next call; no restart is needed.\n`);
     };
     return { path, readKey, login };

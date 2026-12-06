@@ -3,7 +3,13 @@ import { join } from 'node:path'
 
 import { errorMessage, ToolError } from './errors.js'
 import { shownPath } from './format.js'
-import { readPrivateFile, stateDirectory, UnsafePrivateFileError, writePrivateFile } from './private-files.js'
+import {
+  type IRefusedObject,
+  readPrivateFile,
+  stateDirectory,
+  UnsafePrivateFileError,
+  writePrivateFile,
+} from './private-files.js'
 
 // Control characters a terminal in raw mode sends for Enter, Ctrl-D, Ctrl-C and Backspace.
 const CARRIAGE_RETURN = '\r'
@@ -67,11 +73,21 @@ export const createKeySignIn = ({ serverName, keyLabel, fileName, verify }: IKey
   const path = join(stateDirectory(serverName), fileName)
   const shown = shownPath(path, homedir())
 
-  const readKey = async (signal: AbortSignal): Promise<string> => {
-    const recovery =
-      `If another account may have read the key, revoke it with its issuer. Delete ${shown}, then sign in again ` +
-      `by running this in a terminal: ${loginCommand()}`
+  // What to remove names the refused object. A refused folder is removed itself, never through: when it is a link,
+  // a path inside it resolves to wherever the link points.
+  const recovery = ({ path: refused, kind }: IRefusedObject): string => {
+    const removal =
+      kind === 'file'
+        ? `Delete the file ${shownPath(refused, homedir())}`
+        : `Delete the folder ${shownPath(refused, homedir())} itself (if it is a link, the link, not what it points to)`
 
+    return (
+      `If another account may have read the key, revoke it with its issuer. ${removal}, then sign in again by ` +
+      `running this in a terminal: ${loginCommand()}`
+    )
+  }
+
+  const readKey = async (signal: AbortSignal): Promise<string> => {
     const stored = await readPrivateFile(path, { signal, recovery }).catch((error: unknown) => {
       if (error instanceof UnsafePrivateFileError) {
         throw new ToolError(error.message, 'AUTH_INVALID', { cause: error })
@@ -113,7 +129,7 @@ export const createKeySignIn = ({ serverName, keyLabel, fileName, verify }: IKey
     }
 
     await verify?.(key)
-    await writePrivateFile(path, `${key}\n`, { signal: new AbortController().signal })
+    await writePrivateFile(path, `${key}\n`, { signal: new AbortController().signal, recovery })
     output.write(`Stored the ${keyLabel} in ${shown}. The server reads it on its next call; no restart is needed.\n`)
   }
 

@@ -1,13 +1,18 @@
 export declare const PRIVATE_DIRECTORY_MODE = 448;
 export declare const PRIVATE_FILE_MODE = 384;
+export interface IRefusedObject {
+    path: string;
+    kind: 'directory' | 'file';
+}
 export interface IPrivateFileOptions {
     signal: AbortSignal;
-    recovery?: string;
+    recovery?: (refused: IRefusedObject) => string;
 }
 export declare const stateDirectory: (serverName: string) => string;
 export declare class UnsafePrivateFileError extends Error {
-    readonly path: string;
-    constructor(path: string, problem: string, recovery: string | undefined);
+    readonly refused: IRefusedObject;
+    readonly problem: string;
+    constructor(refused: IRefusedObject, problem: string, recovery: IPrivateFileOptions['recovery']);
 }
 export declare const readPrivateFile: (path: string, options: IPrivateFileOptions) => Promise<string | null>;
 export declare const writePrivateFile: (path: string, content: string, options: IPrivateFileOptions) => Promise<void>;

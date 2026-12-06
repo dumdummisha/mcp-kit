@@ -18,10 +18,13 @@ export const stateDirectory = (serverName) => join(homedir(), `.${serverName}`);
 // other accounts through its mode or an access control list. Its content may already be exposed, so it is refused
 // rather than repaired.
 export class UnsafePrivateFileError extends Error {
-    path;
-    constructor(path, problem, recovery) {
-        super(recovery === undefined ? `${path} ${problem}.` : `${path} ${problem}. ${recovery}`);
-        this.path = path;
+    refused;
+    problem;
+    constructor(refused, problem, recovery) {
+        const refusal = `${refused.path} ${problem}.`;
+        super(recovery === undefined ? refusal : `${refusal} ${recovery(refused)}`);
+        this.refused = refused;
+        this.problem = problem;
         this.name = 'UnsafePrivateFileError';
     }
 }
@@ -38,8 +41,8 @@ export const readPrivateFile = async (path, options) => {
     if (stats === null) {
         return null;
     }
-    assertPrivate(stats, directory, 'directory', options.recovery);
-    await assertNoAccessList(directory, options);
+    assertPrivate(stats, { path: directory, kind: 'directory' }, options.recovery);
+    await assertNoAccessList({ path: directory, kind: 'directory' }, options);
     return readFileIn(path, options);
 };
 // Replaces the file whole: the content goes to a private temporary file first and is renamed over the name, so a
@@ -87,8 +90,8 @@ export const createPrivateFile = async (path, content, options) => {
 const ensureDirectoryThen = async (path, options, run) => {
     const directory = dirname(path);
     await step(`Creating the folder ${directory}`, () => mkdir(directory, { recursive: true, mode: PRIVATE_DIRECTORY_MODE }));
-    assertPrivate(await step(`Reading the folder ${directory}`, () => lstat(directory)), directory, 'directory', options.recovery);
-    await assertNoAccessList(directory, options);
+    assertPrivate(await step(`Reading the folder ${directory}`, () => lstat(directory)), { path: directory, kind: 'directory' }, options.recovery);
+    await assertNoAccessList({ path: directory, kind: 'directory' }, options);
     return run();
 };
 // A private temporary file beside `path`, holding `content` in full, in a folder made private when missing.
@@ -116,46 +119,47 @@ const readFileIn = async (path, options) => {
             return null;
         }
         if (hasErrorCode(error, 'ELOOP')) {
-            throw new UnsafePrivateFileError(path, 'is a symbolic link', options.recovery);
+            throw new UnsafePrivateFileError({ path, kind: 'file' }, 'is a symbolic link', options.recovery);
         }
         throw failedStep(`Opening the file ${path}`, error);
     }
     try {
-        assertPrivate(await step(`Reading the file ${path}`, () => handle.stat()), path, 'file', options.recovery);
-        await assertNoAccessList(path, options);
+        assertPrivate(await step(`Reading the file ${path}`, () => handle.stat()), { path, kind: 'file' }, options.recovery);
+        await assertNoAccessList({ path, kind: 'file' }, options);
         return await step(`Reading the file ${path}`, () => handle.readFile('utf8'));
     }
     finally {
         await handle.close();
     }
 };
-const assertPrivate = (stats, path, kind, recovery) => {
+const assertPrivate = (stats, refused, recovery) => {
     if (process.getuid === undefined) {
         throw new Error('Private files need POSIX file ownership and permissions; Windows is not supported');
     }
-    const isExpectedKind = kind === 'file' ? stats.isFile() : stats.isDirectory();
+    const isExpectedKind = refused.kind === 'file' ? stats.isFile() : stats.isDirectory();
     if (!isExpectedKind) {
-        throw new UnsafePrivateFileError(path, `is not a regular ${kind}`, recovery);
+        throw new UnsafePrivateFileError(refused, `is not a regular ${refused.kind}`, recovery);
     }
     if (stats.uid !== process.getuid()) {
-        throw new UnsafePrivateFileError(path, 'belongs to another account', recovery);
+        throw new UnsafePrivateFileError(refused, 'belongs to another account', recovery);
     }
     // Tightening the mode now would not take back what another account may already have read.
     if ((stats.mode & SHARED_PERMISSIONS) !== 0) {
-        throw new UnsafePrivateFileError(path, 'is readable by other accounts, so what it holds may be exposed', recovery);
+        throw new UnsafePrivateFileError(refused, 'is readable by other accounts, so what it holds may be exposed', recovery);
     }
 };
 // Mode bits do not tell the whole story: an access control list can grant another account access to a file whose mode
 // is 0600. `ls -lde` (macOS) prints each ACL entry on its own line; an entry that allows anything is refused. Deny
 // entries, such as the "group:everyone deny delete" macOS puts on home folders, grant nothing. On Linux `ls -ld` marks a
 // file with an ACL by a "+" after the mode, and any ACL there is refused.
-const assertNoAccessList = async (path, { signal, recovery }) => {
+const assertNoAccessList = async (refused, { signal, recovery }) => {
+    const { path } = refused;
     const isMac = process.platform === 'darwin';
     const { stdout } = await step(`Listing the access control list of ${path} with /bin/ls`, () => promisify(execFile)('/bin/ls', [isMac ? '-lde' : '-ld', path], { signal }));
     const [modeLine = '', ...entries] = stdout.trimEnd().split('\n');
     const grantsAccess = isMac ? entries.some((entry) => / allow /.test(entry)) : /^\S+\+/.test(modeLine);
     if (grantsAccess) {
-        throw new UnsafePrivateFileError(path, 'has an access control list that can give other accounts access', recovery);
+        throw new UnsafePrivateFileError(refused, 'has an access control list that can give other accounts access', recovery);
     }
 };
 // An ordinary filesystem failure names the step that failed, so the user knows what to correct. The original error is

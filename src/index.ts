@@ -6,6 +6,7 @@ export { MarkdownBuilder } from './markdown.js'
 export {
   createPrivateFile,
   type IPrivateFileOptions,
+  type IRefusedObject,
   PRIVATE_DIRECTORY_MODE,
   PRIVATE_FILE_MODE,
   readPrivateFile,

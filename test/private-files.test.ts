@@ -1,13 +1,14 @@
 import { execFile } from 'node:child_process'
 import { chmod, mkdir, mkdtemp, open, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import {
   createPrivateFile,
+  type IRefusedObject,
   readPrivateFile,
   stateDirectory,
   UnsafePrivateFileError,
@@ -16,7 +17,7 @@ import {
 
 // A signal for calls no test cancels.
 const UNCANCELLED = { signal: new AbortController().signal }
-const RECOVERY = 'Delete it and sign in again.'
+const RECOVERY = ({ path, kind }: IRefusedObject): string => `Remove the ${kind} ${path}.`
 
 afterEach(() => {
   vi.restoreAllMocks()
@@ -112,9 +113,14 @@ describe('[private-files] Private state files', () => {
     await expect(writing).rejects.toThrow('aborted')
   })
 
-  it.for<[string, (path: string) => Promise<unknown>, string]>([
-    ['a file other accounts can read', (path) => chmod(path, 0o644), 'is readable by other accounts'],
-    ['a folder other accounts can enter', (path) => chmod(join(path, '..'), 0o755), 'is readable by other accounts'],
+  it.for<[string, (path: string) => Promise<unknown>, string, 'directory' | 'file']>([
+    ['a file other accounts can read', (path) => chmod(path, 0o644), 'is readable by other accounts', 'file'],
+    [
+      'a folder other accounts can enter',
+      (path) => chmod(join(path, '..'), 0o755),
+      'is readable by other accounts',
+      'directory',
+    ],
     [
       'a symbolic link in place of the file',
       async (path) => {
@@ -123,6 +129,7 @@ describe('[private-files] Private state files', () => {
         await symlink(`${path}.target`, path)
       },
       'is a symbolic link',
+      'file',
     ],
     [
       'a FIFO in place of the file, without blocking on it',
@@ -131,8 +138,9 @@ describe('[private-files] Private state files', () => {
         await promisify(execFile)('/usr/bin/mkfifo', ['-m', '600', path])
       },
       'is not a regular file',
+      'file',
     ],
-  ])('should refuse %s, with the recovery', async ([, makeUnsafe, problem]) => {
+  ])('should refuse %s, with the recovery for the refused object', async ([, makeUnsafe, problem, kind]) => {
     // Arrange
     const path = await stateFile()
     await writePrivateFile(path, 'content', UNCANCELLED)
@@ -142,8 +150,11 @@ describe('[private-files] Private state files', () => {
     const reading = readPrivateFile(path, { ...UNCANCELLED, recovery: RECOVERY })
 
     // Assert
+    const refused = { path: kind === 'file' ? path : dirname(path), kind }
     await expect(reading).rejects.toThrow(UnsafePrivateFileError)
-    await expect(reading).rejects.toThrow(new RegExp(`${problem}.*\\. ${RECOVERY}$`, 'u'))
+    await expect(reading).rejects.toMatchObject({ refused })
+    await expect(reading).rejects.toThrow(`${refused.path} ${problem}`)
+    await expect(reading).rejects.toThrow(new RegExp(`\\. Remove the ${kind} ${refused.path}\\.$`, 'u'))
   })
 
   it.runIf(process.platform === 'darwin')('should refuse a file an access control list opens to others', async () => {
