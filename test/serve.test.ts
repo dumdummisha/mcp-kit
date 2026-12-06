@@ -41,7 +41,7 @@ describe('[serve] runCli - the server command line', () => {
     expect(process.exitCode).toBe(undefined)
   })
 
-  it.for<[string[]]>([[['logn']], [['login', 'extra']]])(
+  it.for<[string[]]>([[['logn']], [['login', 'extra']], [['toString']], [['__proto__']], [['hasOwnProperty']]])(
     'should refuse %j with the usage and exit status 2',
     async ([args]) => {
       // Arrange

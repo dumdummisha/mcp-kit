@@ -60,7 +60,8 @@ export const runCli = async ({ serve, commands = {} }: ICliOptions, args = proce
     return
   }
 
-  const run = commands[command]
+  // Only the caller's own entries are commands: an inherited name such as toString or __proto__ is unknown.
+  const run = Object.hasOwn(commands, command) ? commands[command] : undefined
 
   if (run === undefined || rest.length > 0) {
     const usage = ['(no arguments) serve MCP over stdio', ...Object.keys(commands)].join('; ')
