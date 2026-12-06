@@ -58,6 +58,32 @@ describe('[private-files] Private state files', () => {
     expect(await readdir(join(path, '..'))).toStrictEqual(['secret'])
   })
 
+  it.for<[string, (path: string) => Promise<unknown>, string | null]>([
+    ['no file', () => Promise.resolve(), null],
+    ['a private file', (path) => writeFile(path, 'old', { mode: 0o600 }), null],
+    [
+      'a file other accounts can read',
+      (path) => writeFile(path, 'old', { mode: 0o644 }),
+      'is readable by other accounts',
+    ],
+    ['a symbolic link', (path) => symlink(`${path}.target`, path), 'is a symbolic link'],
+  ])('should replace %s, returning what was unsafe about it', async ([, arrange, problem]) => {
+    // Arrange - the folder exists private, with the given file in place
+    const path = await stateFile()
+    await mkdir(dirname(path), { mode: 0o700 })
+    await writeFile(`${path}.target`, 'elsewhere', { mode: 0o600 })
+    await arrange(path)
+
+    // Act
+    const replaced = await writePrivateFile(path, 'new\n', UNCANCELLED)
+
+    // Assert
+    expect(replaced?.problem ?? null).toStrictEqual(problem === null ? null : expect.stringContaining(problem))
+    expect(await readPrivateFile(path, UNCANCELLED)).toBe('new\n')
+    expect(await modeOf(path)).toBe(0o600)
+    expect(await readFile(`${path}.target`, 'utf8')).toBe('elsewhere')
+  })
+
   it('should create a file once and give every later and concurrent creator the content that won', async () => {
     // Arrange
     const path = await stateFile()

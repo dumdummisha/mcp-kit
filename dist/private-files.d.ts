@@ -15,5 +15,5 @@ export declare class UnsafePrivateFileError extends Error {
     constructor(refused: IRefusedObject, problem: string, recovery: IPrivateFileOptions['recovery']);
 }
 export declare const readPrivateFile: (path: string, options: IPrivateFileOptions) => Promise<string | null>;
-export declare const writePrivateFile: (path: string, content: string, options: IPrivateFileOptions) => Promise<void>;
+export declare const writePrivateFile: (path: string, content: string, options: IPrivateFileOptions) => Promise<UnsafePrivateFileError | null>;
 export declare const createPrivateFile: (path: string, content: string, options: IPrivateFileOptions) => Promise<string>;

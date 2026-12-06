@@ -54,8 +54,12 @@ export const createKeySignIn = ({ serverName, keyLabel, fileName, verify }) => {
             throw new Error(`No ${keyLabel} was entered; nothing was stored.`);
         }
         await verify?.(key);
-        await writePrivateFile(path, `${key}\n`, { signal: new AbortController().signal, recovery });
+        const replaced = await writePrivateFile(path, `${key}\n`, { signal: new AbortController().signal, recovery });
         output.write(`Stored the ${keyLabel} in ${shown}. The server reads it on its next call; no restart is needed.\n`);
+        if (replaced !== null) {
+            output.write(`The file it replaced was unsafe: it ${replaced.problem}. If you pasted the same key, rotate it with its ` +
+                `issuer and sign in with the new one.\n`);
+        }
     };
     return { path, readKey, login };
 };

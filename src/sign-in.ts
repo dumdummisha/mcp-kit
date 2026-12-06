@@ -60,7 +60,7 @@ export interface IKeySignIn {
   // login command when no key is stored, and one with the recovery when the file is unsafe.
   readKey: (signal: AbortSignal) => Promise<string>
   // The `login` subcommand: reads the key without echo (or from a pipe), verifies it when the server can, and stores it
-  // in the private folder.
+  // in the private folder, replacing an unsafe key file with a one-line warning to rotate the key.
   login: (input?: IKeyInput, output?: IKeyOutput) => Promise<void>
 }
 
@@ -129,8 +129,15 @@ export const createKeySignIn = ({ serverName, keyLabel, fileName, verify }: IKey
     }
 
     await verify?.(key)
-    await writePrivateFile(path, `${key}\n`, { signal: new AbortController().signal, recovery })
+    const replaced = await writePrivateFile(path, `${key}\n`, { signal: new AbortController().signal, recovery })
     output.write(`Stored the ${keyLabel} in ${shown}. The server reads it on its next call; no restart is needed.\n`)
+
+    if (replaced !== null) {
+      output.write(
+        `The file it replaced was unsafe: it ${replaced.problem}. If you pasted the same key, rotate it with its ` +
+          `issuer and sign in with the new one.\n`
+      )
+    }
   }
 
   return { path, readKey, login }

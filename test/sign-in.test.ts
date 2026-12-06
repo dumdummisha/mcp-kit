@@ -88,6 +88,27 @@ describe('[sign-in] Key sign-in', () => {
     expect(written.join('')).toMatch(/Stored the Example API key in ~\/\.kit-test-\d+\/api-key\./u)
   })
 
+  it.for<[string, number, boolean]>([
+    ['an unsafe key file, warning to rotate the key', 0o644, true],
+    ['a private key file without a warning', 0o600, false],
+  ])('should replace %s', async ([, mode, isWarned]) => {
+    // Arrange
+    const signIn = signInFor()
+    await signIn.login(Readable.from(['old-key\n']) as unknown as IKeyInput, capture().output)
+    await chmod(signIn.path, mode)
+    const { output, written } = capture()
+
+    // Act
+    await signIn.login(Readable.from(['old-key\n']) as unknown as IKeyInput, output)
+
+    // Assert
+    const warning =
+      'The file it replaced was unsafe: it is readable by other accounts, so what it holds may be exposed. If you ' +
+      'pasted the same key, rotate it with its issuer and sign in with the new one.\n'
+    expect(written.includes(warning)).toBe(isWarned)
+    expect(await signIn.readKey(UNCANCELLED)).toBe('old-key')
+  })
+
   it('should read a typed key in raw mode without echoing it, applying backspace', async () => {
     // Arrange
     const signIn = signInFor()

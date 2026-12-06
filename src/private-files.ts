@@ -73,12 +73,21 @@ export const readPrivateFile = async (path: string, options: IPrivateFileOptions
 }
 
 // Replaces the file whole: the content goes to a private temporary file first and is renamed over the name, so a
-// reader sees the old content or the new, never part of it. The folder is created private when missing.
-export const writePrivateFile = async (path: string, content: string, options: IPrivateFileOptions): Promise<void> => {
+// reader sees the old content or the new, never part of it. The folder is created private when missing. An unsafe file
+// in its place is replaced too, which is the repair, and returned as the refusal reading it would have met, so the
+// caller can say that what it held may already be exposed; null when there was no file or it was private.
+export const writePrivateFile = async (
+  path: string,
+  content: string,
+  options: IPrivateFileOptions
+): Promise<UnsafePrivateFileError | null> => {
   const temporary = await writeTemporary(path, content, options)
 
   try {
+    const replaced = await unsafeExisting(path, options)
     await step(`Replacing the file ${path}`, () => rename(temporary, path))
+
+    return replaced
   } catch (error) {
     await step(`Removing the temporary file ${temporary}`, () => unlink(temporary))
     throw error
@@ -193,6 +202,40 @@ const readFileIn = async (path: string, options: IPrivateFileOptions): Promise<s
     return await step(`Reading the file ${path}`, () => handle.readFile('utf8'))
   } finally {
     await handle.close()
+  }
+}
+
+// What is unsafe about the file at `path`, judged without following or opening it, or null when it is missing or private.
+const unsafeExisting = async (path: string, options: IPrivateFileOptions): Promise<UnsafePrivateFileError | null> => {
+  const refused: IRefusedObject = { path, kind: 'file' }
+
+  const stats = await lstat(path).catch((error: unknown) => {
+    if (hasErrorCode(error, 'ENOENT')) {
+      return null
+    }
+
+    throw failedStep(`Reading the file ${path}`, error)
+  })
+
+  if (stats === null) {
+    return null
+  }
+
+  if (stats.isSymbolicLink()) {
+    return new UnsafePrivateFileError(refused, 'is a symbolic link', undefined)
+  }
+
+  try {
+    assertPrivate(stats, refused, undefined)
+    await assertNoAccessList(refused, options)
+
+    return null
+  } catch (error) {
+    if (error instanceof UnsafePrivateFileError) {
+      return error
+    }
+
+    throw error
   }
 }
 
