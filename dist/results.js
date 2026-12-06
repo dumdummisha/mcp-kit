@@ -23,7 +23,7 @@ export const stamp = (result, serverInfo) => ({
 // input, so the replacement is small whatever the request held. Any other exception passes to the SDK, which answers
 // it as an error result too.
 export const fitted = (serverInfo, tooLarge, handler) => async (args, ctx) => {
-    const result = stamp(await handler(args, ctx).catch(toolErrorResult), serverInfo);
+    const result = stamp(await settle(handler, args, ctx), serverInfo);
     const bytes = Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id: ctx.mcpReq.id, result })) + 1;
     if (bytes <= MAX_LINE_BYTES) {
         return result;
@@ -31,9 +31,15 @@ export const fitted = (serverInfo, tooLarge, handler) => async (args, ctx) => {
     const message = `${tooLarge(result.isError === true)} It comes to ${bytes} bytes; one response carries ${MAX_LINE_BYTES}.`;
     return stamp(errorResult(message), serverInfo);
 };
-const toolErrorResult = (error) => {
-    if (error instanceof ToolError) {
-        return errorResult(error.message, { code: error.code });
+// The handler runs inside the try, so a ToolError it throws before returning its promise is caught like a rejection.
+const settle = async (handler, args, ctx) => {
+    try {
+        return await handler(args, ctx);
     }
-    throw error;
+    catch (error) {
+        if (error instanceof ToolError) {
+            return errorResult(error.message, { code: error.code });
+        }
+        throw error;
+    }
 };

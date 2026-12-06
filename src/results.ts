@@ -46,7 +46,7 @@ export const fitted =
     handler: (args: TArguments, ctx: ServerContext) => Promise<CallToolResult>
   ) =>
   async (args: TArguments, ctx: ServerContext): Promise<CallToolResult> => {
-    const result = stamp(await handler(args, ctx).catch(toolErrorResult), serverInfo)
+    const result = stamp(await settle(handler, args, ctx), serverInfo)
     const bytes = Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id: ctx.mcpReq.id, result })) + 1
 
     if (bytes <= MAX_LINE_BYTES) {
@@ -58,10 +58,19 @@ export const fitted =
     return stamp(errorResult(message), serverInfo)
   }
 
-const toolErrorResult = (error: unknown): CallToolResult => {
-  if (error instanceof ToolError) {
-    return errorResult(error.message, { code: error.code })
-  }
+// The handler runs inside the try, so a ToolError it throws before returning its promise is caught like a rejection.
+const settle = async <TArguments>(
+  handler: (args: TArguments, ctx: ServerContext) => Promise<CallToolResult>,
+  args: TArguments,
+  ctx: ServerContext
+): Promise<CallToolResult> => {
+  try {
+    return await handler(args, ctx)
+  } catch (error) {
+    if (error instanceof ToolError) {
+      return errorResult(error.message, { code: error.code })
+    }
 
-  throw error
+    throw error
+  }
 }

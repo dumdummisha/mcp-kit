@@ -89,8 +89,16 @@ describe('[results] fitted - one stdio line per result', () => {
     expect(result.content).toStrictEqual([{ type: 'text', text: expect.stringContaining('The error is too large.') }])
   })
 
-  it('should turn a thrown ToolError into an error result with its message and code', async () => {
-    const result = await callProbe(() => Promise.reject(new ToolError('No such meeting', 'NOT_FOUND')))
+  it.for<[string, () => Promise<CallToolResult>]>([
+    ['rejected', () => Promise.reject(new ToolError('No such meeting', 'NOT_FOUND'))],
+    [
+      'thrown before the handler returns its promise',
+      () => {
+        throw new ToolError('No such meeting', 'NOT_FOUND')
+      },
+    ],
+  ])('should turn a ToolError %s into an error result with its message and code', async ([, handler]) => {
+    const result = await callProbe(handler)
 
     expect(result).toMatchObject({ isError: true })
     expect(result.content).toStrictEqual([
