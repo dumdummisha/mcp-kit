@@ -1,5 +1,5 @@
 ---
-name: __CONCERN__
+name: '__CONCERN__'
 description: How to use the __SERVER_NAME__ MCP server's tools well. Read before the first call.
 ---
 
