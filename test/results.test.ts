@@ -8,6 +8,7 @@ import { connectInMemory } from '../src/testing/in-memory.js'
 
 const SERVER_INFO = { name: 'kit-test', version: '0.0.0' }
 const TOO_LARGE = (isError: boolean): string => (isError ? 'The error is too large.' : 'The result is too large.')
+const UNSENDABLE = 'The response is too large to send.'
 
 // A server with one tool whose handler is the given one, wrapped in fitted.
 const serverWith = (handler: (args: { size: number }) => Promise<CallToolResult>) => (): McpServer => {
@@ -30,6 +31,10 @@ const callProbe = async (handler: (args: { size: number }) => Promise<CallToolRe
 
 // The part of a handler's context fitted reads: the request id it measures the response line with.
 const contextWith = (id: string): ServerContext => ({ mcpReq: { id } }) as unknown as ServerContext
+
+// The bytes of the line the SDK sends for a result: the JSON-RPC response and its newline.
+const lineWith = (id: string, result: CallToolResult): number =>
+  Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id, result })) + 1
 
 const firstText = (result: CallToolResult): string => {
   const [block] = result.content
@@ -170,7 +175,7 @@ describe('[results] fitted - one stdio line per result', () => {
     const result = await handler({}, contextWith(id))
 
     // Assert - the line is full to within one character's encoding (a quote takes 4 bytes there)
-    const bytes = Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id, result })) + 1
+    const bytes = lineWith(id, result)
     const { error } = JSON.parse(firstText(result)) as { error: { message: string } }
     expect(bytes).toBeLessThanOrEqual(MAX_LINE_BYTES)
     expect(bytes).toBeGreaterThan(MAX_LINE_BYTES - 4)
@@ -178,17 +183,26 @@ describe('[results] fitted - one stdio line per result', () => {
     expect(error.message).toMatch(/ It comes to \d+ bytes; one response carries \d+\.$/u)
   })
 
-  it('should send the sizes alone when the request id leaves no room for any response', async () => {
-    // Arrange
-    const id = 'i'.repeat(MAX_LINE_BYTES)
-    const handler = fitted(SERVER_INFO, TOO_LARGE, () => Promise.resolve(textResult('')))
+  it('should send the short message, filling the line exactly, when the request id leaves no room for the sizes', async () => {
+    // Arrange - an id that leaves room for the short message and not one byte more
+    const short = stamp(errorResult(UNSENDABLE), SERVER_INFO)
+    const id = 'i'.repeat(MAX_LINE_BYTES - lineWith('', short))
+    const handler = fitted(SERVER_INFO, TOO_LARGE, () => Promise.resolve(textResult('x'.repeat(MAX_LINE_BYTES))))
 
     // Act
     const result = await handler({}, contextWith(id))
 
     // Assert
-    expect(JSON.parse(firstText(result))).toStrictEqual({
-      error: { message: expect.stringMatching(/^It comes to \d+ bytes; one response carries \d+\.$/u) },
-    })
+    expect(result).toStrictEqual(short)
+    expect(lineWith(id, result)).toBe(MAX_LINE_BYTES)
+  })
+
+  it('should send the short message anyway when even it does not fit beside the request id', async () => {
+    const id = 'i'.repeat(MAX_LINE_BYTES)
+    const handler = fitted(SERVER_INFO, TOO_LARGE, () => Promise.resolve(textResult('')))
+
+    const result = await handler({}, contextWith(id))
+
+    expect(result).toStrictEqual(stamp(errorResult(UNSENDABLE), SERVER_INFO))
   })
 })

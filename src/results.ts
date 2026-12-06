@@ -92,9 +92,12 @@ const withTextFallback = (result: CallToolResult): CallToolResult => {
 const lineBytes = (id: RequestId, result: CallToolResult): number =>
   Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id: 0, result })) - 1 + Buffer.byteLength(JSON.stringify(id)) + 1
 
+// Sent when the request id leaves no room for the sizes. No real client sends an id that long, so when even this does
+// not fit beside it, it is sent anyway.
+const UNSENDABLE_MESSAGE = 'The response is too large to send.'
+
 // The error that replaces a result too large to send, measured like any result: the advice is cut to the room the
-// request id and the sizes leave, so the replacement fits whatever either holds. An id that leaves no room for any
-// response gets the shortest replacement, the sizes alone: every response echoes the id, so none would fit.
+// request id and the sizes leave, so the replacement fits whatever either holds.
 const replacement = (id: RequestId, advice: string, bytes: number, serverInfo: IServerInfo): CallToolResult => {
   const sizes = `It comes to ${bytes} bytes; one response carries ${MAX_LINE_BYTES}.`
   const characters = Array.from(advice)
@@ -111,7 +114,12 @@ const replacement = (id: RequestId, advice: string, bytes: number, serverInfo: I
     return withAdvice(characters.length)
   }
 
-  // The line grows with every character kept, so a binary search finds the longest advice that fits.
+  if (!fits(0)) {
+    return stamp(errorResult(UNSENDABLE_MESSAGE), serverInfo)
+  }
+
+  // The line grows with every character kept, so a binary search finds the longest advice that fits, the sizes alone
+  // at the least.
   let fitting = 0
   let tooLong = characters.length
 
