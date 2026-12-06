@@ -42,11 +42,13 @@ export const readErrorJson = async (response) => {
         throw error;
     }
 };
-// A cancellation is told by the signal that fired, not by the error: fetch can reject with the abort reason, which need
-// not be an Error named AbortError (the SDK aborts a cancelled call with the client's reason). The combined signal
-// carries the reason of the first source that fired.
+// A cancellation is told by the signal that fired, not by the error's name: fetch can reject with the abort reason,
+// which need not be an Error named AbortError (the SDK aborts a cancelled call with the client's reason). The combined
+// signal carries the reason of the first source that fired. An error that is neither that reason nor an abort error is
+// not the cancellation's, even when a signal has fired since, so it is not one.
 const cancellationError = (label, combined, deadline, error) => {
-    if (!combined.aborted) {
+    const isAbortError = error instanceof Error && error.name === 'AbortError';
+    if (!combined.aborted || (error !== combined.reason && !isAbortError)) {
         return undefined;
     }
     if (combined.reason === deadline.reason) {

@@ -168,6 +168,25 @@ describe('[http] fetchWithDeadline - the deadline and the caller signal', () => 
 
     await expect(body).rejects.toBe(refusal)
   })
+
+  it("should pass the reader's own error through unchanged when the caller aborted after the body was read", async () => {
+    const controller = new AbortController()
+    const refusal = new ToolError('the API said no', 'FORBIDDEN')
+
+    const body = fetchWithDeadline(
+      `${origin}/echo`,
+      {},
+      { label: LABEL, timeoutMs: LONG_TIMEOUT_MS, signal: controller.signal },
+      async (response) => {
+        await response.text()
+        controller.abort('client cancelled')
+
+        throw refusal
+      }
+    )
+
+    await expect(body).rejects.toBe(refusal)
+  })
 })
 
 describe('[http] Status codes and error bodies', () => {
