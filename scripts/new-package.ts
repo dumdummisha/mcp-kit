@@ -2,9 +2,10 @@
 // The concern `fireflies` gives the folder fireflies-mcp and the server misha-fireflies. The kit is pinned by git
 // commit: --kit-ref, or this checkout's HEAD, which must be pushed for the install to find it.
 import { execFileSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, realpathSync } from 'node:fs'
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 
 // The kit's own tool-name rule, from its committed build, so the script runs before anything is installed.
@@ -125,7 +126,11 @@ const main = async (): Promise<void> => {
   )
 }
 
-// Run as a script it makes the package; imported (by the kit's tests) it only exports the steps.
-if (import.meta.main) {
+// Run as a script it makes the package; imported (by the kit's tests) it only exports the steps. Node resolves the
+// main module's links, so the script compares its own path with the real path of the one Node was asked to run
+// (import.meta.main arrived in Node 24.2, after the kit's floor).
+const entry = process.argv[1]
+
+if (entry !== undefined && realpathSync(entry) === fileURLToPath(import.meta.url)) {
   await main()
 }

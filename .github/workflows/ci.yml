@@ -37,10 +37,15 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: pnpm/action-setup@v4
+      # The scaffold runs on the oldest Node the kit declares (engines.node >=24), where a newer runtime feature such
+      # as import.meta.main is missing.
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24.0.0
+      - run: node scripts/new-package.ts example --into "$RUNNER_TEMP" --kit-ref "$GITHUB_SHA"
       - uses: actions/setup-node@v5
         with:
           node-version: 24
-      - run: node scripts/new-package.ts example --into "$RUNNER_TEMP" --kit-ref "$GITHUB_SHA"
       - name: The package's CI steps
         working-directory: ${{ runner.temp }}/example-mcp
         run: |
