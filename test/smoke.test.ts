@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { STDIO_DEFAULT_MAX_BUFFER_SIZE } from '@modelcontextprotocol/server'
-import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest'
+import { beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 
 import { buildPackage } from '../src/build/index.js'
 import { type IStdioServer, stagePackage, startStdioServer } from '../src/testing/stdio.js'
@@ -24,9 +24,12 @@ const SHUTDOWN_BUDGET_MS = 300
 let root: string
 let staged: string
 
+// The returned teardown removes the staged copy, then the fixture.
 beforeAll(async () => {
+  const cleanups: (() => Promise<void>)[] = []
   await mkdir(join(KIT_ROOT, 'node_modules', '.cache'), { recursive: true })
   root = await mkdtemp(join(KIT_ROOT, 'node_modules', '.cache', 'mcp-kit-smoke-'))
+  cleanups.push(() => rm(root, { recursive: true, force: true }))
   await cp(FIXTURE, root, { recursive: true })
   const cli = await readFile(join(root, 'src', 'cli.ts'), 'utf8')
   await writeFile(
@@ -34,10 +37,14 @@ beforeAll(async () => {
     cli.replace("'KIT_SOURCE'", JSON.stringify(join(KIT_ROOT, 'src', 'index.js')))
   )
   await buildPackage(root)
-  staged = await stagePackage(root, afterAll)
-})
+  staged = await stagePackage(root, (cleanup) => cleanups.unshift(cleanup))
 
-afterAll(() => rm(root, { recursive: true, force: true }))
+  return async () => {
+    for (const cleanup of cleanups) {
+      await cleanup()
+    }
+  }
+})
 
 const start = (): Promise<IStdioServer> => startStdioServer({ script: join(staged, 'dist', 'cli.js') }, onTestFinished)
 

@@ -4,6 +4,6 @@
     "noEmit": true,
     "rootDir": "."
   },
-  "include": ["src", "test"],
+  "include": ["src", "test", "scripts", "vitest.config.ts"],
   "exclude": ["test/fixtures"]
 }

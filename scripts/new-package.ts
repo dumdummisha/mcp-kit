@@ -1,0 +1,87 @@
+// Makes a new package from template/: node scripts/new-package.ts <concern> [--into <folder>] [--kit-ref <commit>]
+// The concern `fireflies` gives the folder fireflies-mcp and the server misha-fireflies. The kit is pinned by git
+// commit: --kit-ref, or this checkout's HEAD, which must be pushed for the install to find it.
+import { execFileSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+import { parseArgs } from 'node:util'
+
+const KIT_ROOT = resolve(import.meta.dirname, '..')
+const TEMPLATE = join(KIT_ROOT, 'template')
+const KIT_REPOSITORY = 'github:dumdummisha/mcp-kit'
+
+// A concern becomes part of a server name, which Gemini CLI's policy parser needs free of underscores.
+const CONCERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u
+// A commit sha, in full, so the pin names one commit for good.
+const COMMIT = /^[0-9a-f]{40}$/u
+
+const { positionals, values } = parseArgs({
+  allowPositionals: true,
+  options: { into: { type: 'string' }, 'kit-ref': { type: 'string' } },
+})
+
+const [concern, ...extra] = positionals
+
+if (concern === undefined || extra.length > 0 || !CONCERN.test(concern)) {
+  throw new Error(
+    'Usage: node scripts/new-package.ts <concern> [--into <folder>] [--kit-ref <commit>]; the concern is lowercase ' +
+      'letters and digits joined by single hyphens, such as fireflies or http-client'
+  )
+}
+
+const kitRef =
+  values['kit-ref'] ?? execFileSync('git', ['rev-parse', 'HEAD'], { cwd: KIT_ROOT, encoding: 'utf8' }).trim()
+
+if (!COMMIT.test(kitRef)) {
+  throw new Error(`--kit-ref must be a full 40-character commit sha, not ${kitRef}`)
+}
+
+const repository = `${concern}-mcp`
+const target = resolve(values.into ?? process.cwd(), repository)
+
+const replacements: [string, string][] = [
+  ['__SERVER_NAME__', `misha-${concern}`],
+  ['__REPOSITORY__', repository],
+  ['__TOOL_PREFIX__', concern.replaceAll('-', '_')],
+  ['__CONCERN__', concern],
+]
+
+const substitute = (text: string): string =>
+  replacements.reduce((result, [placeholder, value]) => result.replaceAll(placeholder, value), text)
+
+// Copies every file of the template, placeholders replaced in paths and contents.
+const copy = async (from: string, to: string): Promise<void> => {
+  await mkdir(to, { recursive: true })
+
+  for (const entry of await readdir(from, { withFileTypes: true })) {
+    const source = join(from, entry.name)
+    const destination = join(to, substitute(entry.name))
+
+    if (entry.isDirectory()) {
+      await copy(source, destination)
+    } else {
+      await writeFile(destination, substitute(await readFile(source, 'utf8')))
+    }
+  }
+}
+
+if (existsSync(target)) {
+  throw new Error(`${target} exists already; choose another --into folder`)
+}
+
+await copy(TEMPLATE, target)
+
+const run = (command: string, args: string[]): void => {
+  execFileSync(command, args, { cwd: target, stdio: 'inherit' })
+}
+
+// The package manager pins the kit and writes the lockfile the package's CI installs from; the formatter then lays out
+// what the replacements lengthened.
+run('pnpm', ['add', `@dumdummisha/mcp-kit@${KIT_REPOSITORY}#${kitRef}`])
+run('pnpm', ['exec', 'prettier', '--write', '--log-level', 'warn', '.'])
+
+process.stdout.write(
+  `Made ${target}: server misha-${concern}, kit pinned at ${kitRef}. Next: git init -b main, commit, and create the ` +
+    `repository dumdummisha/${repository}.\n`
+)

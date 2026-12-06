@@ -1,0 +1,45 @@
+{
+  "name": "__SERVER_NAME__",
+  "version": "0.1.0",
+  "description": "MCP server __SERVER_NAME__",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "__SERVER_NAME__": "dist/cli.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "mcp-kit-build",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run --exclude test/smoke.test.ts",
+    "test:smoke": "pnpm build && vitest run test/smoke.test.ts",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/dumdummisha/__REPOSITORY__.git"
+  },
+  "packageManager": "pnpm@12.26.0",
+  "devEngines": {
+    "packageManager": {
+      "name": "pnpm",
+      "version": "12.26.0",
+      "onFail": "download"
+    }
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "^2.4.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "^2.4.0",
+    "@types/node": "^26.6.11",
+    "esbuild": "^0.28.2",
+    "prettier": "^3.10.2",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}
