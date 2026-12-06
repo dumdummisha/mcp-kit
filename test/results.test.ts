@@ -56,6 +56,19 @@ describe('[results] Result helpers', () => {
       _meta: { [SERVER_INFO_META_KEY]: SERVER_INFO },
     })
   })
+
+  it("should keep the handler's own _meta entries through stamping and on the wire", async () => {
+    // Arrange
+    const meta = { 'example.com/trace': 'abc' }
+
+    // Act
+    const stamped = stamp({ ...textResult(1), _meta: meta }, SERVER_INFO)
+    const sent = await callProbe(() => Promise.resolve({ ...textResult(1), _meta: meta }))
+
+    // Assert
+    expect(stamped._meta).toStrictEqual({ [SERVER_INFO_META_KEY]: SERVER_INFO, ...meta })
+    expect(sent._meta).toStrictEqual({ [SERVER_INFO_META_KEY]: SERVER_INFO, ...meta })
+  })
 })
 
 describe('[results] fitted - one stdio line per result', () => {

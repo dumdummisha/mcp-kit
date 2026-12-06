@@ -12,11 +12,12 @@ export const textResult = (value, isError = false) => ({
 });
 export const errorResult = (message, details = {}) => textResult({ error: { message, ...details } }, true);
 // The SDK stamps a result with resultType and the server info unless the handler did, so stamping here makes the
-// measured line the one it sends.
+// measured line the one it sends. The handler's own _meta entries stay, a server info of its own included, as the SDK
+// keeps them.
 export const stamp = (result, serverInfo) => ({
     ...result,
     resultType: 'complete',
-    _meta: { [SERVER_INFO_META_KEY]: serverInfo },
+    _meta: { [SERVER_INFO_META_KEY]: serverInfo, ...result._meta },
 });
 // Wraps a tool handler so what the SDK sends for every call fits in one stdio line. A ToolError the handler throws
 // becomes an error result with its message and code, and any other exception one with its message, so errors are
