@@ -1,6 +1,6 @@
+import { fitted, skillsDirectory, textResult } from '@dumdummisha/mcp-kit'
 import { McpServer } from '@modelcontextprotocol/server'
 import { type SkillCatalog } from '@modelcontextprotocol/server/ext/skills'
-import { fitted, skillsDirectory, textResult } from '@dumdummisha/mcp-kit'
 import { z } from 'zod'
 
 export const SERVER_INFO = { name: '__SERVER_NAME__', version: '0.1.0' }

@@ -30,6 +30,25 @@ jobs:
       # Builds a fixture package with the kit and drives the staged copy over stdio; CI sets CI, so nothing skips.
       - run: pnpm test:smoke
 
+  # A package made from the template, with the kit pinned at this commit, passes its own CI steps at once.
+  template:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - run: node scripts/new-package.ts example --into "$RUNNER_TEMP" --kit-ref "$GITHUB_SHA"
+      - name: The package's CI steps
+        working-directory: ${{ runner.temp }}/example-mcp
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm test
+          pnpm format:check
+          pnpm test:smoke
+
   # The private-file access-list check reads macOS `ls -le` output, which only a macOS runner exercises.
   private-files-macos:
     runs-on: macos-latest
