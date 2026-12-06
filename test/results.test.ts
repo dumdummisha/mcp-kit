@@ -167,6 +167,16 @@ describe('[results] fitted - one stdio line per result', () => {
     expect(result.content).toStrictEqual([{ type: 'text', text: expect.stringContaining('The result is too large.') }])
   })
 
+  it('should give a non-object structuredContent its text block when a JavaScript handler returns no content', async () => {
+    const handler = fitted(SERVER_INFO, TOO_LARGE, () =>
+      Promise.resolve({ structuredContent: [1] } as unknown as CallToolResult)
+    )
+
+    const result = await handler({}, contextWith('1'))
+
+    expect(result.content).toStrictEqual([{ type: 'text', text: '[1]' }])
+  })
+
   it('should cut the advice so the replacement fits beside a long request id', async () => {
     // Arrange - the advice and the id together hold more than a line; quotes and accents grow in escaping and UTF-8
     const id = 'i'.repeat(MAX_LINE_BYTES / 2)

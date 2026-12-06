@@ -75,16 +75,18 @@ const settle = async <TArguments>(
 
 // SDK 2.4.0's 2026-07-28 codec gives a result whose structuredContent is not an object, and that has no text block, a
 // text block holding that value's JSON after the handler returns (appendTextFallbackForNonObject). Adding it here makes
-// the measured result the one sent; the SDK then finds the text block and adds nothing.
+// the measured result the one sent; the SDK then finds the text block and adds nothing. Like the SDK, it takes a result
+// from a JavaScript handler that has no content at all.
 const withTextFallback = (result: CallToolResult): CallToolResult => {
   const value: unknown = result.structuredContent
   const isObject = typeof value === 'object' && value !== null && !Array.isArray(value)
+  const content: CallToolResult['content'] | undefined = result.content
 
-  if (value === undefined || isObject || result.content.some((block) => block.type === 'text')) {
+  if (value === undefined || isObject || content?.some((block) => block.type === 'text') === true) {
     return result
   }
 
-  return { ...result, content: [...result.content, { type: 'text', text: JSON.stringify(value) }] }
+  return { ...result, content: [...(content ?? []), { type: 'text', text: JSON.stringify(value) }] }
 }
 
 // The bytes of the line the SDK sends: the JSON-RPC response and its newline. The id is measured apart from the rest,
