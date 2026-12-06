@@ -30,9 +30,15 @@ export interface IKeySignInOptions {
 
 export interface IKeyInput extends AsyncIterable<Buffer | string> {
   isTTY?: boolean
+  isRaw?: boolean
+  // A terminal without it cannot hide what is typed, so login refuses to prompt on it.
   setRawMode?: (mode: boolean) => unknown
   on(event: 'data', listener: (chunk: Buffer | string) => void): unknown
+  on(event: 'end' | 'close', listener: () => void): unknown
+  on(event: 'error', listener: (error: Error) => void): unknown
   off(event: 'data', listener: (chunk: Buffer | string) => void): unknown
+  off(event: 'end' | 'close', listener: () => void): unknown
+  off(event: 'error', listener: (error: Error) => void): unknown
   resume(): unknown
   pause(): unknown
 }
@@ -87,8 +93,19 @@ export const createKeySignIn = ({ serverName, keyLabel, fileName, verify }: IKey
   }
 
   const login = async (input: IKeyInput = process.stdin, output: IKeyOutput = process.stderr): Promise<void> => {
+    const setRawMode = input.setRawMode?.bind(input)
+
+    if (input.isTTY === true && setRawMode === undefined) {
+      throw new Error(
+        `This terminal cannot hide what is typed, so the ${keyLabel} is not read from it. Pipe it in instead: ` +
+          `<a command that prints the key> | ${loginCommand()}`
+      )
+    }
+
     output.write(`Paste the ${keyLabel} and press Enter (it is not shown): `)
-    const key = (input.isTTY === true ? await readHiddenLine(input) : await readAll(input)).trim()
+    const key = (
+      input.isTTY === true && setRawMode !== undefined ? await readHiddenLine(input, setRawMode) : await readAll(input)
+    ).trim()
     output.write('\n')
 
     if (key === '') {
@@ -104,14 +121,19 @@ export const createKeySignIn = ({ serverName, keyLabel, fileName, verify }: IKey
 }
 
 // One line typed or pasted into a terminal in raw mode, so nothing is echoed. Enter or Ctrl-D ends it, Backspace
-// removes the last character, Ctrl-C cancels.
-const readHiddenLine = (input: IKeyInput): Promise<string> =>
+// removes the last character, Ctrl-C cancels. A stream that ends, closes or fails first stores nothing. However it
+// settles, the terminal goes back to the mode it had.
+const readHiddenLine = (input: IKeyInput, setRawMode: (mode: boolean) => unknown): Promise<string> =>
   new Promise((resolve, reject) => {
+    const wasRaw = input.isRaw === true
     let characters: string[] = []
 
     const finish = (error?: Error): void => {
       input.off('data', onData)
-      input.setRawMode?.(false)
+      input.off('end', onEnded)
+      input.off('close', onEnded)
+      input.off('error', onFailed)
+      setRawMode(wasRaw)
       input.pause()
 
       if (error === undefined) {
@@ -119,6 +141,14 @@ const readHiddenLine = (input: IKeyInput): Promise<string> =>
       } else {
         reject(error)
       }
+    }
+
+    const onEnded = (): void => {
+      finish(new Error('The input ended before Enter; nothing was stored.'))
+    }
+
+    const onFailed = (error: Error): void => {
+      finish(new Error(`Reading the input failed: ${error.message}; nothing was stored.`, { cause: error }))
     }
 
     const onData = (chunk: Buffer | string): void => {
@@ -140,8 +170,11 @@ const readHiddenLine = (input: IKeyInput): Promise<string> =>
       }
     }
 
-    input.setRawMode?.(true)
+    setRawMode(true)
     input.on('data', onData)
+    input.on('end', onEnded)
+    input.on('close', onEnded)
+    input.on('error', onFailed)
     input.resume()
   })
 

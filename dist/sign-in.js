@@ -35,8 +35,13 @@ export const createKeySignIn = ({ serverName, keyLabel, fileName, verify }) => {
         return key;
     };
     const login = async (input = process.stdin, output = process.stderr) => {
+        const setRawMode = input.setRawMode?.bind(input);
+        if (input.isTTY === true && setRawMode === undefined) {
+            throw new Error(`This terminal cannot hide what is typed, so the ${keyLabel} is not read from it. Pipe it in instead: ` +
+                `<a command that prints the key> | ${loginCommand()}`);
+        }
         output.write(`Paste the ${keyLabel} and press Enter (it is not shown): `);
-        const key = (input.isTTY === true ? await readHiddenLine(input) : await readAll(input)).trim();
+        const key = (input.isTTY === true && setRawMode !== undefined ? await readHiddenLine(input, setRawMode) : await readAll(input)).trim();
         output.write('\n');
         if (key === '') {
             throw new Error(`No ${keyLabel} was entered; nothing was stored.`);
@@ -48,12 +53,17 @@ export const createKeySignIn = ({ serverName, keyLabel, fileName, verify }) => {
     return { path, readKey, login };
 };
 // One line typed or pasted into a terminal in raw mode, so nothing is echoed. Enter or Ctrl-D ends it, Backspace
-// removes the last character, Ctrl-C cancels.
-const readHiddenLine = (input) => new Promise((resolve, reject) => {
+// removes the last character, Ctrl-C cancels. A stream that ends, closes or fails first stores nothing. However it
+// settles, the terminal goes back to the mode it had.
+const readHiddenLine = (input, setRawMode) => new Promise((resolve, reject) => {
+    const wasRaw = input.isRaw === true;
     let characters = [];
     const finish = (error) => {
         input.off('data', onData);
-        input.setRawMode?.(false);
+        input.off('end', onEnded);
+        input.off('close', onEnded);
+        input.off('error', onFailed);
+        setRawMode(wasRaw);
         input.pause();
         if (error === undefined) {
             resolve(characters.join(''));
@@ -61,6 +71,12 @@ const readHiddenLine = (input) => new Promise((resolve, reject) => {
         else {
             reject(error);
         }
+    };
+    const onEnded = () => {
+        finish(new Error('The input ended before Enter; nothing was stored.'));
+    };
+    const onFailed = (error) => {
+        finish(new Error(`Reading the input failed: ${error.message}; nothing was stored.`, { cause: error }));
     };
     const onData = (chunk) => {
         for (const character of chunk.toString()) {
@@ -76,8 +92,11 @@ const readHiddenLine = (input) => new Promise((resolve, reject) => {
                 character === DELETE || character === BACKSPACE ? characters.slice(0, -1) : [...characters, character];
         }
     };
-    input.setRawMode?.(true);
+    setRawMode(true);
     input.on('data', onData);
+    input.on('end', onEnded);
+    input.on('close', onEnded);
+    input.on('error', onFailed);
     input.resume();
 });
 // A key piped in, for example `pbpaste | node dist/cli.js login`.

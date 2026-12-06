@@ -36,17 +36,31 @@ const signInFor = (verify?: (key: string) => Promise<void>) => {
   return signIn
 }
 
-// A terminal in raw mode: what the user types arrives as data, and the test records whether raw mode was on.
-const fakeTerminal = (typed: string) => {
+// A terminal: what the user types arrives as data, then the stream may end or fail; the test records each raw mode set.
+const fakeTerminal = (
+  typed: string,
+  { then, isRaw = false }: { then?: 'end' | 'error'; isRaw?: boolean } = {}
+): { input: IKeyInput; rawModes: boolean[] } => {
   const stream = new PassThrough()
   const rawModes: boolean[] = []
 
   const input = Object.assign(stream, {
     isTTY: true,
+    isRaw,
     setRawMode: (mode: boolean) => rawModes.push(mode),
   }) as unknown as IKeyInput
 
-  setImmediate(() => stream.write(typed))
+  setImmediate(() => {
+    stream.write(typed)
+
+    if (then === 'end') {
+      stream.end()
+    }
+
+    if (then === 'error') {
+      stream.destroy(new Error('EIO'))
+    }
+  })
 
   return { input, rawModes }
 }
@@ -95,6 +109,44 @@ describe('[sign-in] Key sign-in', () => {
 
     await expect(signIn.login(input, capture().output)).rejects.toThrow('Sign-in cancelled; nothing was stored.')
     expect(rawModes).toStrictEqual([true, false])
+    await expect(stat(signIn.path)).rejects.toThrow('ENOENT')
+  })
+
+  it('should put a terminal that was already in raw mode back in raw mode', async () => {
+    const signIn = signInFor()
+    const { input, rawModes } = fakeTerminal('secret\r', { isRaw: true })
+
+    await signIn.login(input, capture().output)
+
+    expect(rawModes).toStrictEqual([true, true])
+  })
+
+  it.for<[string, 'end' | 'error', string]>([
+    ['ends', 'end', 'The input ended before Enter; nothing was stored.'],
+    ['fails', 'error', 'Reading the input failed: EIO; nothing was stored.'],
+  ])('should store nothing and restore the terminal when its stream %s before Enter', async ([, then, message]) => {
+    const signIn = signInFor()
+    const { input, rawModes } = fakeTerminal('secr', { then })
+
+    await expect(signIn.login(input, capture().output)).rejects.toThrow(message)
+    expect(rawModes).toStrictEqual([true, false])
+    await expect(stat(signIn.path)).rejects.toThrow('ENOENT')
+  })
+
+  it('should refuse to prompt on a terminal that cannot hide what is typed, naming the piped form', async () => {
+    // Arrange - a TTY with no raw mode
+    const signIn = signInFor()
+    const stream = new PassThrough()
+    const input = Object.assign(stream, { isTTY: true }) as unknown as IKeyInput
+    setImmediate(() => stream.end('secret\n'))
+    const { output, written } = capture()
+
+    // Act
+    const login = signIn.login(input, output)
+
+    // Assert
+    await expect(login).rejects.toThrow(`Pipe it in instead: <a command that prints the key> | ${loginCommand()}`)
+    expect(written).toStrictEqual([])
     await expect(stat(signIn.path)).rejects.toThrow('ENOENT')
   })
 
