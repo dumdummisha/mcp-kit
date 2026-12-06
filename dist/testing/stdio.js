@@ -1,11 +1,11 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { cp, mkdtemp, rm, stat } from 'node:fs/promises';
+import { cp, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
-import { hasErrorCode } from '../errors.js';
+import { statIfPresent } from '../fs.js';
 // Starts a built server over real stdio and connects an SDK client with 'auto' negotiation, which catches stdout
 // pollution, a missing shebang or mode and startup errors. The child gets a private HOME, so it never reads or writes
 // the user's own state. A child that cannot be started rejects at once. The teardown, registered before the folder
@@ -54,13 +54,7 @@ export const stagePackage = async (root, onCleanup) => {
     const staged = await mkdtemp(join(tmpdir(), 'mcp-kit-staged-'));
     onCleanup(() => rm(staged, { recursive: true, force: true }));
     await cp(join(root, 'dist'), join(staged, 'dist'), { recursive: true });
-    const hasSkills = await stat(join(root, 'skills')).then(() => true, (error) => {
-        if (hasErrorCode(error, 'ENOENT')) {
-            return false;
-        }
-        throw error;
-    });
-    if (hasSkills) {
+    if ((await statIfPresent(join(root, 'skills'))) !== undefined) {
         await cp(join(root, 'skills'), join(staged, 'skills'), { recursive: true });
     }
     return staged;

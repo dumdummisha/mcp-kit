@@ -1,6 +1,6 @@
 import { type ChildProcessByStdio, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { cp, mkdtemp, rm, stat } from 'node:fs/promises'
+import { cp, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { type Readable, type Writable } from 'node:stream'
@@ -8,7 +8,7 @@ import { type Readable, type Writable } from 'node:stream'
 import { Client } from '@modelcontextprotocol/client'
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio'
 
-import { hasErrorCode } from '../errors.js'
+import { statIfPresent } from '../fs.js'
 import { type CleanupRegistrar } from './in-memory.js'
 
 export interface IStdioServerOptions {
@@ -88,18 +88,7 @@ export const stagePackage = async (root: string, onCleanup: CleanupRegistrar): P
   onCleanup(() => rm(staged, { recursive: true, force: true }))
   await cp(join(root, 'dist'), join(staged, 'dist'), { recursive: true })
 
-  const hasSkills = await stat(join(root, 'skills')).then(
-    () => true,
-    (error: unknown) => {
-      if (hasErrorCode(error, 'ENOENT')) {
-        return false
-      }
-
-      throw error
-    }
-  )
-
-  if (hasSkills) {
+  if ((await statIfPresent(join(root, 'skills'))) !== undefined) {
     await cp(join(root, 'skills'), join(staged, 'skills'), { recursive: true })
   }
 

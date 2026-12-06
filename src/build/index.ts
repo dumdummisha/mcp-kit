@@ -1,10 +1,10 @@
-import { chmod, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 import { build, type Metafile } from 'esbuild'
 import { z } from 'zod'
 
-import { hasErrorCode } from '../errors.js'
+import { statIfPresent } from '../fs.js'
 import { loadServedSkills } from '../skills.js'
 
 // The entry every package's bin runs; dist/ holds it and nothing that needs node_modules.
@@ -96,15 +96,6 @@ const assertMcpJson = async (path: string): Promise<void> => {
     throw new Error(`${path} is not { "mcpServers": { "<name>": { ... } } }: ${parsed.error.message}`)
   }
 }
-
-const statIfPresent = (path: string) =>
-  stat(path).catch((error: unknown) => {
-    if (hasErrorCode(error, 'ENOENT')) {
-      return undefined
-    }
-
-    throw error
-  })
 
 // Each bundled file of a package lives under one install folder per copy (node_modules/<name>/, inside .pnpm for
 // pnpm), so more than one folder for a name is more than one copy. esbuild writes input paths with forward slashes.
