@@ -74,6 +74,12 @@ describe('[results] Result helpers', () => {
     expect(stamped._meta).toStrictEqual({ [SERVER_INFO_META_KEY]: SERVER_INFO, ...meta })
     expect(sent._meta).toStrictEqual({ [SERVER_INFO_META_KEY]: SERVER_INFO, ...meta })
   })
+
+  it('should give a server info the handler left undefined the server info, so the SDK adds nothing after measurement', () => {
+    const stamped = stamp({ ...textResult(1), _meta: { [SERVER_INFO_META_KEY]: undefined } }, SERVER_INFO)
+
+    expect(stamped._meta).toStrictEqual({ [SERVER_INFO_META_KEY]: SERVER_INFO })
+  })
 })
 
 describe('[results] fitted - one stdio line per result', () => {
