@@ -43,12 +43,18 @@ export const createKeySignIn = ({ serverName, keyLabel, fileName, verify }) => {
     };
     const login = async (input = process.stdin, output = process.stderr) => {
         const setRawMode = input.setRawMode?.bind(input);
-        if (input.isTTY === true && setRawMode === undefined) {
+        const wasRaw = input.isRaw === true;
+        const isTerminal = input.isTTY === true;
+        // Raw mode goes on before the prompt, and a terminal that does not switch is refused like one that cannot.
+        if (isTerminal) {
+            setRawMode?.(true);
+        }
+        if (isTerminal && (setRawMode === undefined || input.isRaw !== true)) {
             throw new Error(`This terminal cannot hide what is typed, so the ${keyLabel} is not read from it. Pipe it in instead: ` +
                 `<a command that prints the key> | ${loginCommand()}`);
         }
         output.write(`Paste the ${keyLabel} and press Enter (it is not shown): `);
-        const key = (input.isTTY === true && setRawMode !== undefined ? await readHiddenLine(input, setRawMode) : await readAll(input)).trim();
+        const key = (isTerminal && setRawMode !== undefined ? await readHiddenLine(input, setRawMode, wasRaw) : await readAll(input)).trim();
         output.write('\n');
         if (key === '') {
             throw new Error(`No ${keyLabel} was entered; nothing was stored.`);
@@ -63,19 +69,25 @@ export const createKeySignIn = ({ serverName, keyLabel, fileName, verify }) => {
     };
     return { path, readKey, login };
 };
-// One line typed or pasted into a terminal in raw mode, so nothing is echoed. Enter or Ctrl-D ends it, Backspace
+// One line typed or pasted into a terminal already in raw mode, so nothing is echoed. Enter or Ctrl-D ends it, Backspace
 // removes the last character, Ctrl-C cancels. A stream that ends, closes or fails first stores nothing. However it
-// settles, the terminal goes back to the mode it had.
-const readHiddenLine = (input, setRawMode) => new Promise((resolve, reject) => {
-    const wasRaw = input.isRaw === true;
+// settles, the terminal goes back to the mode it had; a restore that fails settles it too, storing nothing.
+const readHiddenLine = (input, setRawMode, wasRaw) => new Promise((resolve, reject) => {
     let characters = [];
     const finish = (error) => {
         input.off('data', onData);
         input.off('end', onEnded);
         input.off('close', onEnded);
         input.off('error', onFailed);
-        setRawMode(wasRaw);
         input.pause();
+        try {
+            setRawMode(wasRaw);
+        }
+        catch (restoreError) {
+            const message = `Restoring the terminal failed: ${errorMessage(restoreError)}; nothing was stored.`;
+            reject(error ?? new Error(message, { cause: restoreError }));
+            return;
+        }
         if (error === undefined) {
             resolve(characters.join(''));
         }
@@ -103,7 +115,6 @@ const readHiddenLine = (input, setRawMode) => new Promise((resolve, reject) => {
                 character === DELETE || character === BACKSPACE ? characters.slice(0, -1) : [...characters, character];
         }
     };
-    setRawMode(true);
     input.on('data', onData);
     input.on('end', onEnded);
     input.on('close', onEnded);

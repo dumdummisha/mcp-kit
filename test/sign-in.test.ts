@@ -37,9 +37,11 @@ const signInFor = (verify?: (key: string) => Promise<void>) => {
 }
 
 // A terminal: what the user types arrives as data, then the stream may end or fail; the test records each raw mode set.
+// A failing switch into raw mode leaves the mode as it was, as Node's does when an error listener handles the failure;
+// a failing restore throws, as Node's does with no listener.
 const fakeTerminal = (
   typed: string,
-  { then, isRaw = false }: { then?: 'end' | 'error'; isRaw?: boolean } = {}
+  { then, isRaw = false, failing }: { then?: 'end' | 'error'; isRaw?: boolean; failing?: 'enter' | 'restore' } = {}
 ): { input: IKeyInput; rawModes: boolean[] } => {
   const stream = new PassThrough()
   const rawModes: boolean[] = []
@@ -47,7 +49,17 @@ const fakeTerminal = (
   const input = Object.assign(stream, {
     isTTY: true,
     isRaw,
-    setRawMode: (mode: boolean) => rawModes.push(mode),
+    setRawMode: (mode: boolean) => {
+      rawModes.push(mode)
+
+      if (failing === 'restore' && rawModes.length > 1) {
+        throw new Error('EIO')
+      }
+
+      if (failing !== 'enter') {
+        input.isRaw = mode
+      }
+    },
   }) as unknown as IKeyInput
 
   setImmediate(() => {
@@ -151,6 +163,26 @@ describe('[sign-in] Key sign-in', () => {
 
     await expect(signIn.login(input, capture().output)).rejects.toThrow(message)
     expect(rawModes).toStrictEqual([true, false])
+    await expect(stat(signIn.path)).rejects.toThrow('ENOENT')
+  })
+
+  it('should refuse, without prompting, a terminal that does not switch to raw mode, as one that cannot', async () => {
+    const signIn = signInFor()
+    const { input } = fakeTerminal('secret\r', { failing: 'enter' })
+    const { output, written } = capture()
+
+    await expect(signIn.login(input, output)).rejects.toThrow('This terminal cannot hide what is typed')
+    expect(written).toStrictEqual([])
+    await expect(stat(signIn.path)).rejects.toThrow('ENOENT')
+  })
+
+  it('should settle the login, storing nothing, when restoring the terminal fails', async () => {
+    const signIn = signInFor()
+    const { input } = fakeTerminal('secret\r', { failing: 'restore' })
+
+    await expect(signIn.login(input, capture().output)).rejects.toThrow(
+      'Restoring the terminal failed: EIO; nothing was stored.'
+    )
     await expect(stat(signIn.path)).rejects.toThrow('ENOENT')
   })
 
