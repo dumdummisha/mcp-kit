@@ -7,24 +7,41 @@ import { Client } from '@modelcontextprotocol/client';
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { hasErrorCode } from '../errors.js';
 // Starts a built server over real stdio and connects an SDK client with 'auto' negotiation, which catches stdout
-// pollution, a missing shebang and startup errors. The child gets a private HOME, so it never reads or writes the
-// user's own state. The teardown, registered before the first wait, kills a child still running and removes HOME
-// after it has exited.
-export const startStdioServer = async ({ script, cwd, env = {} }, onCleanup) => {
-    const home = await mkdtemp(join(tmpdir(), 'mcp-kit-home-'));
-    const child = spawn(process.execPath, [script], {
+// pollution, a missing shebang or mode and startup errors. The child gets a private HOME, so it never reads or writes
+// the user's own state. A child that cannot be started rejects at once. The teardown, registered before the folder
+// exists, kills a child still running and then always removes HOME.
+export const startStdioServer = async ({ executable, cwd, env = {} }, onCleanup) => {
+    if (Object.hasOwn(env, 'HOME')) {
+        throw new Error("HOME is the helper's private folder; arrange files under the home it returns instead");
+    }
+    let home;
+    let child;
+    let exited;
+    onCleanup(async () => {
+        try {
+            if (child?.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+                child.kill('SIGKILL');
+                await exited;
+            }
+        }
+        finally {
+            if (home !== undefined) {
+                await rm(home, { recursive: true, force: true });
+            }
+        }
+    });
+    home = await mkdtemp(join(tmpdir(), 'mcp-kit-home-'));
+    child = spawn(executable, [], {
         cwd,
-        env: { HOME: home, PATH: process.env.PATH ?? '', ...env },
+        env: { PATH: process.env.PATH ?? '', ...env, HOME: home },
         stdio: ['pipe', 'pipe', 'inherit'],
     });
-    const exited = once(child, 'exit');
-    onCleanup(async () => {
-        if (child.exitCode === null && child.signalCode === null) {
-            child.kill('SIGKILL');
-            await exited;
-        }
-        await rm(home, { recursive: true, force: true });
+    const started = child;
+    exited = new Promise((resolve) => {
+        started.once('exit', (code, signal) => resolve([code, signal]));
     });
+    // A child that cannot be started (a missing executable or cwd, no execute permission) emits error instead of spawn.
+    await once(child, 'spawn');
     // The SDK's stdio framing is the same in both directions, so its stdio transport over the child's pipes connects
     // the client while the test keeps the child process and its exit status.
     const client = new Client({ name: 'smoke', version: '1.0.0' }, { versionNegotiation: { mode: 'auto' } });

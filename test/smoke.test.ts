@@ -46,7 +46,10 @@ beforeAll(async () => {
   }
 })
 
-const start = (): Promise<IStdioServer> => startStdioServer({ script: join(staged, 'dist', 'cli.js') }, onTestFinished)
+const entry = (): string => join(staged, 'dist', 'cli.js')
+
+// The staged bin runs as an executable from the staged folder, as a client runs an installed package.
+const start = (): Promise<IStdioServer> => startStdioServer({ executable: entry(), cwd: staged }, onTestFinished)
 
 const firstText = (result: Awaited<ReturnType<IStdioServer['client']['callTool']>>): string => {
   const [block] = result.content
@@ -61,7 +64,8 @@ const runCommand = async (
   input: string,
   env: Record<string, string> = {}
 ): Promise<{ code: number | null; stderr: string }> => {
-  const child = spawn(process.execPath, [join(staged, 'dist', 'cli.js'), ...args], {
+  const child = spawn(entry(), args, {
+    cwd: staged,
     env: { ...env, HOME: home, PATH: process.env.PATH ?? '' },
     stdio: ['pipe', 'ignore', 'pipe'],
   })

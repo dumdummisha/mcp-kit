@@ -31,7 +31,11 @@ describe('built server over stdio, from a staged copy', () => {
     ['stdin EOF', 'eof'],
   ])('should answer discovery, list and call its tools, then exit on %s', async ([, trigger]) => {
     // Arrange
-    const { child, client, exited } = await startStdioServer({ script: join(staged, 'dist', 'cli.js') }, onTestFinished)
+    // The staged bin runs as an executable from the staged folder, as a client runs the installed package.
+    const { child, client, exited } = await startStdioServer(
+      { executable: join(staged, 'dist', 'cli.js'), cwd: staged },
+      onTestFinished
+    )
 
     // Act
     const { tools } = await client.listTools()
