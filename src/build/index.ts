@@ -124,11 +124,22 @@ const assertSingleCopies = (metafile: Metafile): void => {
   }
 }
 
-// A CommonJS dependency that requires the SDK pulls in its .cjs build beside the .mjs build an ES module imports.
+// A CommonJS dependency that requires the SDK pulls in its .cjs build beside the .mjs build an ES module imports. Only
+// the files that put bytes into the bundle count: esbuild also reads files whose code tree-shaking then drops.
 const assertOneBuild = (metafile: Metafile): void => {
+  const output = metafile.outputs[ENTRY_OUTPUT]
+
+  if (output === undefined) {
+    throw new Error(`esbuild reported no ${ENTRY_OUTPUT} in its metafile`)
+  }
+
+  const shipped = Object.entries(output.inputs)
+    .filter(([, input]) => input.bytesInOutput > 0)
+    .map(([path]) => path)
+
   for (const name of ONE_BUILD_PACKAGES) {
     const marker = `node_modules/${name}/`
-    const files = Object.keys(metafile.inputs).filter((input) => input.includes(marker))
+    const files = shipped.filter((input) => input.includes(marker))
 
     if (files.some((file) => file.endsWith('.cjs')) && files.some((file) => file.endsWith('.mjs'))) {
       throw new Error(

@@ -107,4 +107,29 @@ describe('[build] buildPackage - the package layout', () => {
       'The bundle holds both the ES module and the CommonJS build of @modelcontextprotocol/server'
     )
   })
+
+  it("should build when esbuild reads the SDK's CommonJS build but tree-shaking leaves none of it in the bundle", async () => {
+    // Arrange - a side-effect-free dependency re-exports, unused, a CommonJS file that requires the SDK
+    const sdk = 'node_modules/@modelcontextprotocol/server'
+    const root = await packageWith({
+      'package.json': JSON.stringify(VALID_PACKAGE),
+      'src/cli.ts':
+        "import { McpServer } from '@modelcontextprotocol/server'\nimport { used } from 'dep'\n\nprocess.stderr.write(`${McpServer}${used}`)\n",
+      [`${sdk}/package.json`]: JSON.stringify({
+        name: '@modelcontextprotocol/server',
+        exports: { '.': { import: './index.mjs', require: './index.cjs' } },
+      }),
+      [`${sdk}/index.mjs`]: 'export class McpServer {}\n',
+      [`${sdk}/index.cjs`]: 'exports.McpServer = class McpServer {}\n',
+      'node_modules/dep/package.json': JSON.stringify({ name: 'dep', main: 'index.js', sideEffects: false }),
+      'node_modules/dep/index.js': "export const used = 1\nexport { unused } from './legacy.cjs'\n",
+      'node_modules/dep/legacy.cjs': "exports.unused = require('@modelcontextprotocol/server').McpServer\n",
+    })
+
+    // Act
+    await buildPackage(root)
+
+    // Assert
+    expect(await readFile(join(root, 'dist', 'cli.js'), 'utf8')).not.toContain('exports.McpServer')
+  })
 })
