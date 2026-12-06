@@ -73,13 +73,15 @@ export const createKeySignIn = ({ serverName, keyLabel, fileName, verify }: IKey
   const path = join(stateDirectory(serverName), fileName)
   const shown = shownPath(path, homedir())
 
-  // What to remove names the refused object. A refused folder is removed itself, never through: when it is a link,
-  // a path inside it resolves to wherever the link points.
+  // What to remove names the refused object. A refused folder is moved aside whole, so the other files the server
+  // keeps there survive, and never reached through: when it is a link, a path inside it resolves to wherever the link
+  // points.
   const recovery = ({ path: refused, kind }: IRefusedObject): string => {
     const removal =
       kind === 'file'
         ? `Delete the file ${shownPath(refused, homedir())}`
-        : `Delete the folder ${shownPath(refused, homedir())} itself (if it is a link, the link, not what it points to)`
+        : `Move the folder ${shownPath(refused, homedir())} aside, renaming it so the other files in it are kept (if ` +
+          'it is a link, rename the link, not what it points to)'
 
     return (
       `If another account may have read the key, revoke it with its issuer. ${removal}, then sign in again by ` +

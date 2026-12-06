@@ -273,7 +273,7 @@ describe('[sign-in] Key sign-in', () => {
       'is not a regular directory',
     ],
   ])(
-    'should tell the user to remove a refused folder that %s itself, never a file through it',
+    'should tell the user to move aside a refused folder that %s whole, never a file through it',
     async ([, makeUnsafe, problem]) => {
       // Arrange
       const signIn = signInFor()
@@ -289,7 +289,7 @@ describe('[sign-in] Key sign-in', () => {
         code: 'AUTH_INVALID',
         message: expect.stringMatching(
           new RegExp(
-            `^${folder} ${problem}.*Delete the folder ~/\\.kit-test-\\d+ itself \\(if it is a link, the link, not what it points to\\), then sign in again`,
+            `^${folder} ${problem}.*Move the folder ~/\\.kit-test-\\d+ aside, renaming it so the other files in it are kept \\(if it is a link, rename the link, not what it points to\\), then sign in again`,
             'u'
           )
         ),
