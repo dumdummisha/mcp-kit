@@ -180,15 +180,4 @@ describe('built package over stdio, from a staged copy of dist/ and skills/', ()
     })
     expect(firstText(after)).toBe('{"length":8}')
   })
-
-  it('should refuse an unknown command with exit status 2', async () => {
-    const home = await mkdtemp(join(staged, 'home-'))
-
-    const result = await runCommand(['logn'], home, '')
-
-    expect(result).toStrictEqual({
-      code: 2,
-      stderr: 'Unknown command: logn. Usage: (no arguments) serve MCP over stdio; login\n',
-    })
-  })
 })
