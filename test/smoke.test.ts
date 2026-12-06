@@ -90,10 +90,8 @@ const runCommand = async (
 
 describe('built package over stdio, from a staged copy of dist/ and skills/', () => {
   it('should build an executable entry with its shebang first', async () => {
-    const entry = join(staged, 'dist', 'cli.js')
-
-    expect((await readFile(entry, 'utf8')).split('\n', 1)[0]).toBe('#!/usr/bin/env node')
-    expect((await stat(entry)).mode & 0o777).toBe(0o755)
+    expect((await readFile(entry(), 'utf8')).split('\n', 1)[0]).toBe('#!/usr/bin/env node')
+    expect((await stat(entry())).mode & 0o777).toBe(0o755)
   })
 
   it('should answer discovery on 2026-07-28, list its tools, call one and serve its skill', async () => {
