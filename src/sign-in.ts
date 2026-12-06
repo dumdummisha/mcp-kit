@@ -1,0 +1,159 @@
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+
+import { errorMessage, ToolError } from './errors.js'
+import { shownPath } from './format.js'
+import { readPrivateFile, stateDirectory, UnsafePrivateFileError, writePrivateFile } from './private-files.js'
+
+// Control characters a terminal in raw mode sends for Enter, Ctrl-D, Ctrl-C and Backspace.
+const CARRIAGE_RETURN = '\r'
+const LINE_FEED = '\n'
+const END_OF_TRANSMISSION = '\u0004'
+const END_OF_TEXT = '\u0003'
+const DELETE = '\u007f'
+const BACKSPACE = '\b'
+
+// A shell word that needs no quoting.
+const PLAIN_SHELL_WORD = /^[\w@%+=:,./-]+$/u
+
+export interface IKeySignInOptions {
+  // The server's name; the key lives in ~/.<serverName>/.
+  serverName: string
+  // What the key is, as the user knows it, for example "Fireflies API key".
+  keyLabel: string
+  // The file in the server's folder that holds the key, for example "api-key".
+  fileName: string
+  // Checks a pasted key before it is stored, for example with the cheapest API call it authorizes; throws to refuse it,
+  // with a message saying why.
+  verify?: (key: string) => Promise<void>
+}
+
+export interface IKeyInput extends AsyncIterable<Buffer | string> {
+  isTTY?: boolean
+  setRawMode?: (mode: boolean) => unknown
+  on(event: 'data', listener: (chunk: Buffer | string) => void): unknown
+  off(event: 'data', listener: (chunk: Buffer | string) => void): unknown
+  resume(): unknown
+  pause(): unknown
+}
+
+export interface IKeyOutput {
+  write(text: string): unknown
+}
+
+export interface IKeySignIn {
+  // Where the key is stored.
+  readonly path: string
+  // The stored key, read on every call so a new sign-in takes effect without a restart. Throws a ToolError naming the
+  // login command when no key is stored, and one with the recovery when the file is unsafe.
+  readKey: (signal: AbortSignal) => Promise<string>
+  // The `login` subcommand: reads the key without echo (or from a pipe), verifies it when the server can, and stores it
+  // in the private folder.
+  login: (input?: IKeyInput, output?: IKeyOutput) => Promise<void>
+}
+
+// The command that runs this very server's login, as the process was started: the same Node binary and entry script,
+// whether a client launched it with node, npx or an absolute path.
+export const loginCommand = (): string => `${shellWord(process.execPath)} ${shellWord(process.argv[1] ?? '')} login`
+
+// Sign-in for a server whose credential is a key the user pastes.
+export const createKeySignIn = ({ serverName, keyLabel, fileName, verify }: IKeySignInOptions): IKeySignIn => {
+  const path = join(stateDirectory(serverName), fileName)
+  const shown = shownPath(path, homedir())
+
+  const readKey = async (signal: AbortSignal): Promise<string> => {
+    const recovery =
+      `If another account may have read the key, revoke it with its issuer. Delete ${shown}, then sign in again ` +
+      `by running this in a terminal: ${loginCommand()}`
+
+    const stored = await readPrivateFile(path, { signal, recovery }).catch((error: unknown) => {
+      if (error instanceof UnsafePrivateFileError) {
+        throw new ToolError(error.message, 'AUTH_INVALID', { cause: error })
+      }
+
+      throw new ToolError(`Reading the ${keyLabel} failed: ${errorMessage(error)}`, 'INTERNAL_ERROR', { cause: error })
+    })
+
+    const key = stored?.trim() ?? ''
+
+    if (key === '') {
+      throw new ToolError(
+        `No ${keyLabel} is stored. Sign in by running this in a terminal: ${loginCommand()}`,
+        'AUTH_MISSING'
+      )
+    }
+
+    return key
+  }
+
+  const login = async (input: IKeyInput = process.stdin, output: IKeyOutput = process.stderr): Promise<void> => {
+    output.write(`Paste the ${keyLabel} and press Enter (it is not shown): `)
+    const key = (input.isTTY === true ? await readHiddenLine(input) : await readAll(input)).trim()
+    output.write('\n')
+
+    if (key === '') {
+      throw new Error(`No ${keyLabel} was entered; nothing was stored.`)
+    }
+
+    await verify?.(key)
+    await writePrivateFile(path, `${key}\n`, { signal: new AbortController().signal })
+    output.write(`Stored the ${keyLabel} in ${shown}. The server reads it on its next call; no restart is needed.\n`)
+  }
+
+  return { path, readKey, login }
+}
+
+// One line typed or pasted into a terminal in raw mode, so nothing is echoed. Enter or Ctrl-D ends it, Backspace
+// removes the last character, Ctrl-C cancels.
+const readHiddenLine = (input: IKeyInput): Promise<string> =>
+  new Promise((resolve, reject) => {
+    let characters: string[] = []
+
+    const finish = (error?: Error): void => {
+      input.off('data', onData)
+      input.setRawMode?.(false)
+      input.pause()
+
+      if (error === undefined) {
+        resolve(characters.join(''))
+      } else {
+        reject(error)
+      }
+    }
+
+    const onData = (chunk: Buffer | string): void => {
+      for (const character of chunk.toString()) {
+        if (character === CARRIAGE_RETURN || character === LINE_FEED || character === END_OF_TRANSMISSION) {
+          finish()
+
+          return
+        }
+
+        if (character === END_OF_TEXT) {
+          finish(new Error('Sign-in cancelled; nothing was stored.'))
+
+          return
+        }
+
+        characters =
+          character === DELETE || character === BACKSPACE ? characters.slice(0, -1) : [...characters, character]
+      }
+    }
+
+    input.setRawMode?.(true)
+    input.on('data', onData)
+    input.resume()
+  })
+
+// A key piped in, for example `pbpaste | node dist/cli.js login`.
+const readAll = async (input: IKeyInput): Promise<string> => {
+  let text = ''
+
+  for await (const chunk of input) {
+    text += chunk.toString()
+  }
+
+  return text
+}
+
+const shellWord = (word: string): string => (PLAIN_SHELL_WORD.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`)

@@ -1,0 +1,11 @@
+{
+  "name": "misha-fixture",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "misha-fixture": "dist/cli.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

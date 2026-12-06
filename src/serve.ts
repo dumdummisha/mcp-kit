@@ -1,0 +1,80 @@
+import { type McpServer } from '@modelcontextprotocol/server'
+import { serveStdio, StdioServerTransport } from '@modelcontextprotocol/server/stdio'
+
+import { errorMessage } from './errors.js'
+
+// Modern protocol only: a client that offers only the 2025 initialize handshake is refused.
+export const SERVE_OPTIONS = { legacy: 'reject' } as const
+
+export interface IServeOptions {
+  // Releases what the server holds beyond its MCP connection (sockets, ports, child processes); runs once, at shutdown.
+  close?: () => Promise<void>
+}
+
+// Serves over stdin and stdout, calling `createServer` once per client connection, and shuts the process down once on
+// SIGINT, SIGTERM, stdin's end or close, a stdout write error or a read buffer overflow: Claude Code and Codex signal
+// without closing stdin, OpenCode and Antigravity close stdin first. Call it before any slow setup, so discovery never
+// waits on it.
+export const serveOverStdio = (createServer: () => McpServer, { close }: IServeOptions = {}): void => {
+  const transport = new StdioServerTransport()
+  const handle = serveStdio(createServer, { ...SERVE_OPTIONS, transport })
+  let isShuttingDown = false
+
+  const shutdown = (): void => {
+    if (isShuttingDown) {
+      return
+    }
+
+    isShuttingDown = true
+    void Promise.all([handle.close(), close?.()]).then(() => process.exit(0))
+  }
+
+  // The transport closes itself on stdin's end or close, a stdout write error and a read buffer overflow; serveStdio
+  // sets onclose for its own teardown, so the process shutdown is chained after it.
+  const closeConnection = transport.onclose
+
+  transport.onclose = () => {
+    closeConnection?.()
+    shutdown()
+  }
+
+  process.on('SIGINT', shutdown)
+  process.on('SIGTERM', shutdown)
+}
+
+export interface ICliOptions {
+  // Runs when the server is started with no arguments, as every MCP client starts it.
+  serve: () => void | Promise<void>
+  // Subcommands a person runs in a terminal, such as `login`.
+  commands?: Record<string, () => Promise<void>>
+}
+
+// The server's command line: no arguments serves MCP over stdio; a known subcommand runs and exits; anything else is
+// refused with the usage on stderr and exit status 2, so a mistyped command never starts a server that waits on stdin.
+export const runCli = async ({ serve, commands = {} }: ICliOptions, args = process.argv.slice(2)): Promise<void> => {
+  const [command, ...rest] = args
+
+  if (command === undefined) {
+    await serve()
+
+    return
+  }
+
+  const run = commands[command]
+
+  if (run === undefined || rest.length > 0) {
+    const usage = ['(no arguments) serve MCP over stdio', ...Object.keys(commands)].join('; ')
+    process.stderr.write(`Unknown command: ${args.join(' ')}. Usage: ${usage}\n`)
+    process.exitCode = 2
+
+    return
+  }
+
+  // A command a person runs reports its failure as one line, not a stack trace.
+  try {
+    await run()
+  } catch (error) {
+    process.stderr.write(`${errorMessage(error)}\n`)
+    process.exitCode = 1
+  }
+}

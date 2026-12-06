@@ -1,0 +1,91 @@
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { errorMessage, ToolError } from './errors.js';
+import { shownPath } from './format.js';
+import { readPrivateFile, stateDirectory, UnsafePrivateFileError, writePrivateFile } from './private-files.js';
+// Control characters a terminal in raw mode sends for Enter, Ctrl-D, Ctrl-C and Backspace.
+const CARRIAGE_RETURN = '\r';
+const LINE_FEED = '\n';
+const END_OF_TRANSMISSION = '\u0004';
+const END_OF_TEXT = '\u0003';
+const DELETE = '\u007f';
+const BACKSPACE = '\b';
+// A shell word that needs no quoting.
+const PLAIN_SHELL_WORD = /^[\w@%+=:,./-]+$/u;
+// The command that runs this very server's login, as the process was started: the same Node binary and entry script,
+// whether a client launched it with node, npx or an absolute path.
+export const loginCommand = () => `${shellWord(process.execPath)} ${shellWord(process.argv[1] ?? '')} login`;
+// Sign-in for a server whose credential is a key the user pastes.
+export const createKeySignIn = ({ serverName, keyLabel, fileName, verify }) => {
+    const path = join(stateDirectory(serverName), fileName);
+    const shown = shownPath(path, homedir());
+    const readKey = async (signal) => {
+        const recovery = `If another account may have read the key, revoke it with its issuer. Delete ${shown}, then sign in again ` +
+            `by running this in a terminal: ${loginCommand()}`;
+        const stored = await readPrivateFile(path, { signal, recovery }).catch((error) => {
+            if (error instanceof UnsafePrivateFileError) {
+                throw new ToolError(error.message, 'AUTH_INVALID', { cause: error });
+            }
+            throw new ToolError(`Reading the ${keyLabel} failed: ${errorMessage(error)}`, 'INTERNAL_ERROR', { cause: error });
+        });
+        const key = stored?.trim() ?? '';
+        if (key === '') {
+            throw new ToolError(`No ${keyLabel} is stored. Sign in by running this in a terminal: ${loginCommand()}`, 'AUTH_MISSING');
+        }
+        return key;
+    };
+    const login = async (input = process.stdin, output = process.stderr) => {
+        output.write(`Paste the ${keyLabel} and press Enter (it is not shown): `);
+        const key = (input.isTTY === true ? await readHiddenLine(input) : await readAll(input)).trim();
+        output.write('\n');
+        if (key === '') {
+            throw new Error(`No ${keyLabel} was entered; nothing was stored.`);
+        }
+        await verify?.(key);
+        await writePrivateFile(path, `${key}\n`, { signal: new AbortController().signal });
+        output.write(`Stored the ${keyLabel} in ${shown}. The server reads it on its next call; no restart is needed.\n`);
+    };
+    return { path, readKey, login };
+};
+// One line typed or pasted into a terminal in raw mode, so nothing is echoed. Enter or Ctrl-D ends it, Backspace
+// removes the last character, Ctrl-C cancels.
+const readHiddenLine = (input) => new Promise((resolve, reject) => {
+    let characters = [];
+    const finish = (error) => {
+        input.off('data', onData);
+        input.setRawMode?.(false);
+        input.pause();
+        if (error === undefined) {
+            resolve(characters.join(''));
+        }
+        else {
+            reject(error);
+        }
+    };
+    const onData = (chunk) => {
+        for (const character of chunk.toString()) {
+            if (character === CARRIAGE_RETURN || character === LINE_FEED || character === END_OF_TRANSMISSION) {
+                finish();
+                return;
+            }
+            if (character === END_OF_TEXT) {
+                finish(new Error('Sign-in cancelled; nothing was stored.'));
+                return;
+            }
+            characters =
+                character === DELETE || character === BACKSPACE ? characters.slice(0, -1) : [...characters, character];
+        }
+    };
+    input.setRawMode?.(true);
+    input.on('data', onData);
+    input.resume();
+});
+// A key piped in, for example `pbpaste | node dist/cli.js login`.
+const readAll = async (input) => {
+    let text = '';
+    for await (const chunk of input) {
+        text += chunk.toString();
+    }
+    return text;
+};
+const shellWord = (word) => (PLAIN_SHELL_WORD.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`);

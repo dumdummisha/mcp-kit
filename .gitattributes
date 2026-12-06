@@ -1,0 +1,2 @@
+# Built output is committed so a git pin installs with no build step; diffs of it are not reviewed by hand.
+dist/** linguist-generated=true

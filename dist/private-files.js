@@ -1,0 +1,171 @@
+import { execFile } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { constants } from 'node:fs';
+import { link, lstat, mkdir, open, rename, unlink } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
+import { promisify } from 'node:util';
+import { errorMessage, hasErrorCode } from './errors.js';
+export const PRIVATE_DIRECTORY_MODE = 0o700;
+export const PRIVATE_FILE_MODE = 0o600;
+// Permission bits that give the group or other accounts any access.
+const SHARED_PERMISSIONS = 0o077;
+// 8 random bytes name a temporary file no other writer picks by chance.
+const TEMPORARY_NAME_BYTES = 8;
+// A server keeps its state and credentials in ~/.<server name>/, readable by the user only.
+export const stateDirectory = (serverName) => join(homedir(), `.${serverName}`);
+// A file or folder this module will not use: not what it should be (a link, a FIFO), another account's, or open to
+// other accounts through its mode or an access control list. Its content may already be exposed, so it is refused
+// rather than repaired.
+export class UnsafePrivateFileError extends Error {
+    path;
+    constructor(path, problem, recovery) {
+        super(recovery === undefined ? `${path} ${problem}.` : `${path} ${problem}. ${recovery}`);
+        this.path = path;
+        this.name = 'UnsafePrivateFileError';
+    }
+}
+// The content of a private file, or null when it or its folder does not exist yet. A file or folder that is not
+// private is refused with UnsafePrivateFileError; an ordinary filesystem failure names the step that failed.
+export const readPrivateFile = async (path, options) => {
+    const directory = dirname(path);
+    const stats = await lstat(directory).catch((error) => {
+        if (hasErrorCode(error, 'ENOENT')) {
+            return null;
+        }
+        throw failedStep(`Reading the folder ${directory}`, error);
+    });
+    if (stats === null) {
+        return null;
+    }
+    assertPrivate(stats, directory, 'directory', options.recovery);
+    await assertNoAccessList(directory, options);
+    return readFileIn(path, options);
+};
+// Replaces the file whole: the content goes to a private temporary file first and is renamed over the name, so a
+// reader sees the old content or the new, never part of it. The folder is created private when missing.
+export const writePrivateFile = async (path, content, options) => {
+    const temporary = await writeTemporary(path, content, options);
+    try {
+        await step(`Replacing the file ${path}`, () => rename(temporary, path));
+    }
+    catch (error) {
+        await step(`Removing the temporary file ${temporary}`, () => unlink(temporary));
+        throw error;
+    }
+};
+// Creates the file only when it does not exist yet and returns the content it holds then: `content` when this call
+// created it, the existing content otherwise. The temporary file is published with link(), which fails instead of
+// overwriting, so when two processes create it at once both return the winner's content.
+export const createPrivateFile = async (path, content, options) => {
+    const existing = await ensureDirectoryThen(path, options, () => readFileIn(path, options));
+    if (existing !== null) {
+        return existing;
+    }
+    const temporary = await writeTemporary(path, content, options);
+    // The exclusive open made the temporary file this call's own, so it is removed however publishing ends.
+    try {
+        const isPublished = await link(temporary, path).then(() => true, (error) => {
+            if (hasErrorCode(error, 'EEXIST')) {
+                return false;
+            }
+            throw failedStep(`Publishing the file ${path}`, error);
+        });
+        if (isPublished) {
+            return content;
+        }
+    }
+    finally {
+        await step(`Removing the temporary file ${temporary}`, () => unlink(temporary));
+    }
+    const winner = await readFileIn(path, options);
+    if (winner === null) {
+        throw new Error(`The file ${path} disappeared while it was being created.`);
+    }
+    return winner;
+};
+const ensureDirectoryThen = async (path, options, run) => {
+    const directory = dirname(path);
+    await step(`Creating the folder ${directory}`, () => mkdir(directory, { recursive: true, mode: PRIVATE_DIRECTORY_MODE }));
+    assertPrivate(await step(`Reading the folder ${directory}`, () => lstat(directory)), directory, 'directory', options.recovery);
+    await assertNoAccessList(directory, options);
+    return run();
+};
+// A private temporary file beside `path`, holding `content` in full, in a folder made private when missing.
+const writeTemporary = (path, content, options) => ensureDirectoryThen(path, options, async () => {
+    const temporary = join(dirname(path), `${basename(path)}.${randomBytes(TEMPORARY_NAME_BYTES).toString('hex')}.tmp`);
+    const file = await step(`Creating a temporary file in ${dirname(path)}`, () => open(temporary, 'wx', PRIVATE_FILE_MODE));
+    try {
+        await step(`Writing ${temporary}`, () => file.writeFile(content).finally(() => file.close()));
+    }
+    catch (error) {
+        await step(`Removing the temporary file ${temporary}`, () => unlink(temporary));
+        throw error;
+    }
+    return temporary;
+});
+const readFileIn = async (path, options) => {
+    let handle;
+    try {
+        // O_NOFOLLOW refuses a symbolic link in place of the file; O_NONBLOCK keeps a FIFO from blocking the open, so it
+        // reaches the regular-file check below.
+        handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    }
+    catch (error) {
+        if (hasErrorCode(error, 'ENOENT')) {
+            return null;
+        }
+        if (hasErrorCode(error, 'ELOOP')) {
+            throw new UnsafePrivateFileError(path, 'is a symbolic link', options.recovery);
+        }
+        throw failedStep(`Opening the file ${path}`, error);
+    }
+    try {
+        assertPrivate(await step(`Reading the file ${path}`, () => handle.stat()), path, 'file', options.recovery);
+        await assertNoAccessList(path, options);
+        return await step(`Reading the file ${path}`, () => handle.readFile('utf8'));
+    }
+    finally {
+        await handle.close();
+    }
+};
+const assertPrivate = (stats, path, kind, recovery) => {
+    if (process.getuid === undefined) {
+        throw new Error('Private files need POSIX file ownership and permissions; Windows is not supported');
+    }
+    const isExpectedKind = kind === 'file' ? stats.isFile() : stats.isDirectory();
+    if (!isExpectedKind) {
+        throw new UnsafePrivateFileError(path, `is not a regular ${kind}`, recovery);
+    }
+    if (stats.uid !== process.getuid()) {
+        throw new UnsafePrivateFileError(path, 'belongs to another account', recovery);
+    }
+    // Tightening the mode now would not take back what another account may already have read.
+    if ((stats.mode & SHARED_PERMISSIONS) !== 0) {
+        throw new UnsafePrivateFileError(path, 'is readable by other accounts, so what it holds may be exposed', recovery);
+    }
+};
+// Mode bits do not tell the whole story: an access control list can grant another account access to a file whose mode
+// is 0600. `ls -lde` (macOS) prints each ACL entry on its own line; an entry that allows anything is refused. Deny
+// entries, such as the "group:everyone deny delete" macOS puts on home folders, grant nothing. On Linux `ls -ld` marks a
+// file with an ACL by a "+" after the mode, and any ACL there is refused.
+const assertNoAccessList = async (path, { signal, recovery }) => {
+    const isMac = process.platform === 'darwin';
+    const { stdout } = await step(`Listing the access control list of ${path} with /bin/ls`, () => promisify(execFile)('/bin/ls', [isMac ? '-lde' : '-ld', path], { signal }));
+    const [modeLine = '', ...entries] = stdout.trimEnd().split('\n');
+    const grantsAccess = isMac ? entries.some((entry) => / allow /.test(entry)) : /^\S+\+/.test(modeLine);
+    if (grantsAccess) {
+        throw new UnsafePrivateFileError(path, 'has an access control list that can give other accounts access', recovery);
+    }
+};
+// An ordinary filesystem failure names the step that failed, so the user knows what to correct. The original error is
+// the cause, so its errno code stays readable.
+const failedStep = (description, error) => new Error(`${description} failed: ${errorMessage(error)}`, { cause: error });
+const step = async (description, run) => {
+    try {
+        return await run();
+    }
+    catch (error) {
+        throw failedStep(description, error);
+    }
+};

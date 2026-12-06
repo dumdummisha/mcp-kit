@@ -1,0 +1,156 @@
+import { execFile } from 'node:child_process'
+import { chmod, mkdir, mkdtemp, open, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { promisify } from 'node:util'
+
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+
+import {
+  createPrivateFile,
+  readPrivateFile,
+  stateDirectory,
+  UnsafePrivateFileError,
+  writePrivateFile,
+} from '../src/private-files.js'
+
+// A signal for calls no test cancels.
+const UNCANCELLED = { signal: new AbortController().signal }
+const RECOVERY = 'Delete it and sign in again.'
+
+afterEach(() => {
+  vi.restoreAllMocks()
+})
+
+// A private parent folder, with the state folder inside it not yet created; returns a file path in the state folder.
+const stateFile = async (name = 'secret'): Promise<string> => {
+  const parent = await mkdtemp(join(tmpdir(), 'mcp-kit-private-'))
+  onTestFinished(() => rm(parent, { recursive: true, force: true }))
+
+  return join(parent, 'state', name)
+}
+
+const modeOf = async (path: string): Promise<number> => (await stat(path)).mode & 0o777
+
+describe('[private-files] Private state files', () => {
+  it("should name the server's state folder in the home folder", () => {
+    expect(stateDirectory('misha-example')).toBe(join(homedir(), '.misha-example'))
+  })
+
+  it('should read null while the file or its folder does not exist, without creating either', async () => {
+    const path = await stateFile()
+
+    expect(await readPrivateFile(path, UNCANCELLED)).toBe(null)
+    await expect(stat(join(path, '..'))).rejects.toThrow('ENOENT')
+  })
+
+  it('should write a file 0600 in a folder created 0700, and replace it whole', async () => {
+    // Act
+    const path = await stateFile()
+    await writePrivateFile(path, 'first\n', UNCANCELLED)
+    await writePrivateFile(path, 'second\n', UNCANCELLED)
+
+    // Assert
+    expect(await readPrivateFile(path, UNCANCELLED)).toBe('second\n')
+    expect(await modeOf(path)).toBe(0o600)
+    expect(await modeOf(join(path, '..'))).toBe(0o700)
+    expect(await readdir(join(path, '..'))).toStrictEqual(['secret'])
+  })
+
+  it('should create a file once and give every later and concurrent creator the content that won', async () => {
+    // Arrange
+    const path = await stateFile()
+
+    // Act
+    const contents = await Promise.all(
+      Array.from({ length: 20 }, (_, index) => createPrivateFile(path, `${index}`, UNCANCELLED))
+    )
+    const later = await createPrivateFile(path, 'later', UNCANCELLED)
+
+    // Assert
+    expect(new Set(contents).size).toBe(1)
+    expect(later).toBe(contents[0])
+    expect(await readFile(path, 'utf8')).toBe(contents[0])
+    expect(await readdir(join(path, '..'))).toStrictEqual(['secret'])
+  })
+
+  it('should remove its temporary file when writing fails', async () => {
+    // Arrange - every file handle's writeFile fails once, as on a full disk
+    const path = await stateFile()
+    await mkdir(join(path, '..'), { mode: 0o700 })
+    const probe = await open(join(path, '..', 'probe'), 'w')
+    const fileHandle = Object.getPrototypeOf(probe) as { writeFile: () => Promise<void> }
+    await probe.close()
+    await rm(join(path, '..', 'probe'))
+    vi.spyOn(fileHandle, 'writeFile').mockRejectedValueOnce(Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' }))
+
+    // Act
+    const writing = writePrivateFile(path, 'content', UNCANCELLED)
+
+    // Assert
+    await expect(writing).rejects.toThrow(/^Writing .*\.tmp failed: ENOSPC$/u)
+    expect(await readdir(join(path, '..'))).toStrictEqual([])
+  })
+
+  it('should name the step that failed when the filesystem refuses', async () => {
+    const path = await stateFile()
+    await mkdir(join(path, '..', '..'), { recursive: true })
+    await writeFile(join(path, '..'), '')
+
+    await expect(writePrivateFile(path, 'content', UNCANCELLED)).rejects.toThrow(
+      `Creating the folder ${join(path, '..')} failed: `
+    )
+  })
+
+  it('should stop when its signal is aborted', async () => {
+    const path = await stateFile()
+    const cancel = new AbortController()
+
+    const writing = writePrivateFile(path, 'content', { signal: cancel.signal })
+    cancel.abort()
+
+    await expect(writing).rejects.toThrow('aborted')
+  })
+
+  it.for<[string, (path: string) => Promise<unknown>, string]>([
+    ['a file other accounts can read', (path) => chmod(path, 0o644), 'is readable by other accounts'],
+    ['a folder other accounts can enter', (path) => chmod(join(path, '..'), 0o755), 'is readable by other accounts'],
+    [
+      'a symbolic link in place of the file',
+      async (path) => {
+        await writeFile(`${path}.target`, 'elsewhere', { mode: 0o600 })
+        await rm(path)
+        await symlink(`${path}.target`, path)
+      },
+      'is a symbolic link',
+    ],
+    [
+      'a FIFO in place of the file, without blocking on it',
+      async (path) => {
+        await rm(path)
+        await promisify(execFile)('/usr/bin/mkfifo', ['-m', '600', path])
+      },
+      'is not a regular file',
+    ],
+  ])('should refuse %s, with the recovery', async ([, makeUnsafe, problem]) => {
+    // Arrange
+    const path = await stateFile()
+    await writePrivateFile(path, 'content', UNCANCELLED)
+    await makeUnsafe(path)
+
+    // Act
+    const reading = readPrivateFile(path, { ...UNCANCELLED, recovery: RECOVERY })
+
+    // Assert
+    await expect(reading).rejects.toThrow(UnsafePrivateFileError)
+    await expect(reading).rejects.toThrow(new RegExp(`${problem}.*\\. ${RECOVERY}$`, 'u'))
+  })
+
+  it.runIf(process.platform === 'darwin')('should refuse a file an access control list opens to others', async () => {
+    const path = await stateFile()
+    await writePrivateFile(path, 'content', UNCANCELLED)
+    await promisify(execFile)('/bin/chmod', ['+a', 'group:everyone allow read', path])
+
+    await expect(readPrivateFile(path, UNCANCELLED)).rejects.toThrow('access control list')
+  })
+})

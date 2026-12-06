@@ -1,0 +1,167 @@
+import { chmod, mkdtemp, readFile, rm, stat } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { PassThrough, Readable } from 'node:stream'
+
+import { afterAll, describe, expect, it, onTestFinished, vi } from 'vitest'
+
+import { ToolError } from '../src/errors.js'
+import { createKeySignIn, type IKeyInput, loginCommand } from '../src/sign-in.js'
+
+// The module reads the home folder through node:os; this file's home is a private temporary folder, so no test touches
+// the user's own state.
+const { home } = vi.hoisted(() => ({ home: { path: '' } }))
+
+vi.mock('node:os', async (importOriginal) => {
+  const os = await importOriginal<typeof import('node:os')>()
+
+  return { ...os, homedir: () => home.path }
+})
+
+home.path = await mkdtemp(join(tmpdir(), 'mcp-kit-sign-in-'))
+
+afterAll(() => rm(home.path, { recursive: true, force: true }))
+
+const UNCANCELLED = new AbortController().signal
+
+// Each test signs in to its own server name, so tests never share a key file.
+let serverCount = 0
+
+const signInFor = (verify?: (key: string) => Promise<void>) => {
+  serverCount += 1
+  const serverName = `kit-test-${serverCount}`
+  const signIn = createKeySignIn({ serverName, keyLabel: 'Example API key', fileName: 'api-key', verify })
+  onTestFinished(() => rm(join(home.path, `.${serverName}`), { recursive: true, force: true }))
+
+  return signIn
+}
+
+// A terminal in raw mode: what the user types arrives as data, and the test records whether raw mode was on.
+const fakeTerminal = (typed: string) => {
+  const stream = new PassThrough()
+  const rawModes: boolean[] = []
+
+  const input = Object.assign(stream, {
+    isTTY: true,
+    setRawMode: (mode: boolean) => rawModes.push(mode),
+  }) as unknown as IKeyInput
+
+  setImmediate(() => stream.write(typed))
+
+  return { input, rawModes }
+}
+
+const capture = () => {
+  const written: string[] = []
+
+  return { output: { write: (text: string) => written.push(text) }, written }
+}
+
+describe('[sign-in] Key sign-in', () => {
+  it('should store a piped key 0600 in the server folder and read it back trimmed', async () => {
+    // Arrange
+    const signIn = signInFor()
+    const { output, written } = capture()
+
+    // Act
+    await signIn.login(Readable.from(['  key-123\n']) as unknown as IKeyInput, output)
+    const key = await signIn.readKey(UNCANCELLED)
+
+    // Assert
+    expect(key).toBe('key-123')
+    expect(signIn.path).toMatch(new RegExp(`^${home.path}/\\.kit-test-\\d+/api-key$`, 'u'))
+    expect((await stat(signIn.path)).mode & 0o777).toBe(0o600)
+    expect(written.join('')).toMatch(/Stored the Example API key in ~\/\.kit-test-\d+\/api-key\./u)
+  })
+
+  it('should read a typed key in raw mode without echoing it, applying backspace', async () => {
+    // Arrange
+    const signIn = signInFor()
+    const { input, rawModes } = fakeTerminal('secrex\u007ft\r')
+    const { output, written } = capture()
+
+    // Act
+    await signIn.login(input, output)
+
+    // Assert
+    expect(await readFile(signIn.path, 'utf8')).toBe('secret\n')
+    expect(rawModes).toStrictEqual([true, false])
+    expect(written.join('')).not.toContain('secre')
+  })
+
+  it('should store nothing when the user cancels with Ctrl-C', async () => {
+    const signIn = signInFor()
+    const { input, rawModes } = fakeTerminal('secr\u0003')
+
+    await expect(signIn.login(input, capture().output)).rejects.toThrow('Sign-in cancelled; nothing was stored.')
+    expect(rawModes).toStrictEqual([true, false])
+    await expect(stat(signIn.path)).rejects.toThrow('ENOENT')
+  })
+
+  it.for<[string, string, ((key: string) => Promise<void>) | undefined, string]>([
+    ['an empty key', '  \n', undefined, 'No Example API key was entered; nothing was stored.'],
+    [
+      'a key the issuer refuses',
+      'bad\n',
+      () => Promise.reject(new Error('The key was refused.')),
+      'The key was refused.',
+    ],
+  ])('should store nothing for %s', async ([, typed, verify, message]) => {
+    const signIn = signInFor(verify)
+
+    await expect(signIn.login(Readable.from([typed]) as unknown as IKeyInput, capture().output)).rejects.toThrow(
+      message
+    )
+    await expect(stat(signIn.path)).rejects.toThrow('ENOENT')
+  })
+
+  it('should pass the key to verify before storing it', async () => {
+    const verify = vi.fn(() => Promise.resolve())
+    const signIn = signInFor(verify)
+
+    await signIn.login(Readable.from(['key-456\n']) as unknown as IKeyInput, capture().output)
+
+    expect(verify).toHaveBeenCalledWith('key-456')
+  })
+
+  it('should name the login command in a tool error when no key is stored', async () => {
+    const signIn = signInFor()
+
+    const reading = signIn.readKey(UNCANCELLED)
+
+    await expect(reading).rejects.toThrow(ToolError)
+    await expect(reading).rejects.toMatchObject({
+      code: 'AUTH_MISSING',
+      message: `No Example API key is stored. Sign in by running this in a terminal: ${loginCommand()}`,
+    })
+  })
+
+  it('should refuse a key file other accounts can read with the recovery and the login command', async () => {
+    // Arrange
+    const signIn = signInFor()
+    await signIn.login(Readable.from(['key\n']) as unknown as IKeyInput, capture().output)
+    await chmod(signIn.path, 0o644)
+
+    // Act
+    const reading = signIn.readKey(UNCANCELLED)
+
+    // Assert
+    await expect(reading).rejects.toMatchObject({
+      code: 'AUTH_INVALID',
+      message: expect.stringMatching(
+        /is readable by other accounts.*revoke it with its issuer\. Delete ~\/\.kit-test-\d+\/api-key/u
+      ),
+    })
+    await expect(reading).rejects.toThrow(loginCommand())
+  })
+
+  it('should build the login command from the running Node binary and entry script, quoting what the shell would split', () => {
+    const argv = process.argv
+    process.argv = [argv[0] ?? '', '/opt/my servers/cli.js']
+    onTestFinished(() => {
+      process.argv = argv
+    })
+
+    expect(loginCommand()).toBe(`${process.execPath} '/opt/my servers/cli.js' login`)
+  })
+})

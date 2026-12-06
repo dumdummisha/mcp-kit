@@ -1,0 +1,169 @@
+// Builds a fixture package with buildPackage, stages dist/ and skills/ alone, and drives the staged server over real
+// stdio. Run it with `pnpm test:smoke`.
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+import { STDIO_DEFAULT_MAX_BUFFER_SIZE } from '@modelcontextprotocol/server'
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest'
+
+import { buildPackage } from '../src/build/index.js'
+import { type IStdioServer, stagePackage, startStdioServer } from '../src/testing/stdio.js'
+
+const KIT_ROOT = fileURLToPath(new URL('..', import.meta.url))
+const FIXTURE = fileURLToPath(new URL('fixtures/package', import.meta.url))
+const SKILL_URI = 'skill://fixture-guide/SKILL.md'
+
+// Antigravity, the strictest measured client, sends SIGKILL about 300 ms after closing stdin (develop-mcp-servers,
+// clients.md), so every shutdown path finishes within that.
+const SHUTDOWN_BUDGET_MS = 300
+
+// The fixture is built inside the kit's node_modules/.cache, so its imports resolve the kit's own dependencies.
+let root: string
+let staged: string
+
+beforeAll(async () => {
+  await mkdir(join(KIT_ROOT, 'node_modules', '.cache'), { recursive: true })
+  root = await mkdtemp(join(KIT_ROOT, 'node_modules', '.cache', 'mcp-kit-smoke-'))
+  await cp(FIXTURE, root, { recursive: true })
+  const cli = await readFile(join(root, 'src', 'cli.ts'), 'utf8')
+  await writeFile(
+    join(root, 'src', 'cli.ts'),
+    cli.replace("'KIT_SOURCE'", JSON.stringify(join(KIT_ROOT, 'src', 'index.js')))
+  )
+  await buildPackage(root)
+  staged = await stagePackage(root, afterAll)
+})
+
+afterAll(() => rm(root, { recursive: true, force: true }))
+
+const start = (): Promise<IStdioServer> => startStdioServer({ script: join(staged, 'dist', 'cli.js') }, onTestFinished)
+
+const firstText = (result: Awaited<ReturnType<IStdioServer['client']['callTool']>>): string => {
+  const [block] = result.content
+
+  return block?.type === 'text' ? block.text : ''
+}
+
+// Runs the staged CLI with arguments and stdin, as a person runs a subcommand in a terminal.
+const runCommand = async (
+  args: string[],
+  home: string,
+  input: string
+): Promise<{ code: number | null; stderr: string }> => {
+  const child = spawn(process.execPath, [join(staged, 'dist', 'cli.js'), ...args], {
+    env: { HOME: home, PATH: process.env.PATH ?? '' },
+    stdio: ['pipe', 'ignore', 'pipe'],
+  })
+  const exited = once(child, 'exit') as Promise<[number | null, NodeJS.Signals | null]>
+  onTestFinished(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGKILL')
+      await exited
+    }
+  })
+  let stderr = ''
+  child.stderr.on('data', (data: Buffer) => {
+    stderr += data.toString()
+  })
+  child.stdin.end(input)
+  const [code] = await exited
+
+  return { code, stderr }
+}
+
+describe('built package over stdio, from a staged copy of dist/ and skills/', () => {
+  it('should build an executable entry with its shebang first', async () => {
+    const entry = join(staged, 'dist', 'cli.js')
+
+    expect((await readFile(entry, 'utf8')).split('\n', 1)[0]).toBe('#!/usr/bin/env node')
+    expect((await stat(entry)).mode & 0o777).toBe(0o755)
+  })
+
+  it('should answer discovery on 2026-07-28, list its tools, call one and serve its skill', async () => {
+    // Act
+    const { client } = await start()
+    const { tools } = await client.listTools()
+    const echoed = await client.callTool({ name: 'fixture_echo', arguments: { text: 'hello' } })
+    const { contents } = await client.readResource({ uri: SKILL_URI })
+
+    // Assert
+    expect(client.getNegotiatedProtocolVersion()).toBe('2026-07-28')
+    expect(tools.map((tool) => tool.name)).toStrictEqual(['fixture_echo', 'fixture_key_length'])
+    expect(firstText(echoed)).toBe('{"text":"hello"}')
+    expect(contents).toStrictEqual([
+      {
+        uri: SKILL_URI,
+        mimeType: 'text/markdown',
+        text: await readFile(join(FIXTURE, 'skills', 'fixture-guide', 'SKILL.md'), 'utf8'),
+      },
+    ])
+  })
+
+  it.for<[string, (server: IStdioServer) => void, boolean]>([
+    ['SIGINT', ({ child }) => child.kill('SIGINT'), true],
+    ['SIGTERM', ({ child }) => child.kill('SIGTERM'), true],
+    ['stdin EOF', ({ child }) => child.stdin.end(), true],
+    [
+      'a stdin line longer than the read buffer',
+      ({ child }) => child.stdin.write(Buffer.alloc(STDIO_DEFAULT_MAX_BUFFER_SIZE + 1, ' ')),
+      false,
+    ],
+  ])('should exit 0 on %s, releasing its resources once', async ([, trigger, isTimed]) => {
+    // Arrange
+    const server = await start()
+    await server.client.listTools()
+
+    // Act
+    const started = performance.now()
+    trigger(server)
+    const exit = await server.exited
+    const elapsed = performance.now() - started
+
+    // Assert - the fixture's close appends one mark to $HOME/closed per call
+    expect(exit).toStrictEqual([0, null])
+    expect(await readFile(join(server.home, 'closed'), 'utf8')).toBe('closed\n')
+
+    // An oversized line is detected only once enough of it has arrived, a moment the test cannot observe.
+    if (isTimed) {
+      expect(elapsed).toBeLessThan(SHUTDOWN_BUDGET_MS)
+    }
+  })
+
+  it('should name the login command until a key is stored with it, then use the key without a restart', async () => {
+    // Arrange
+    const { client, home } = await start()
+    const before = await client.callTool({ name: 'fixture_key_length', arguments: {} })
+
+    // Act
+    const login = await runCommand(['login'], home, 'key-1234\n')
+    const after = await client.callTool({ name: 'fixture_key_length', arguments: {} })
+
+    // Assert
+    expect(before.isError).toBe(true)
+    expect(JSON.parse(firstText(before))).toStrictEqual({
+      error: {
+        message: `No Fixture API key is stored. Sign in by running this in a terminal: ${process.execPath} ${join(staged, 'dist', 'cli.js')} login`,
+        code: 'AUTH_MISSING',
+      },
+    })
+    expect(login).toStrictEqual({
+      code: 0,
+      stderr: expect.stringContaining('Stored the Fixture API key in ~/.misha-fixture/api-key.'),
+    })
+    expect(firstText(after)).toBe('{"length":8}')
+  })
+
+  it('should refuse an unknown command with exit status 2', async () => {
+    const home = await mkdtemp(join(staged, 'home-'))
+
+    const result = await runCommand(['logn'], home, '')
+
+    expect(result).toStrictEqual({
+      code: 2,
+      stderr: 'Unknown command: logn. Usage: (no arguments) serve MCP over stdio; login\n',
+    })
+  })
+})

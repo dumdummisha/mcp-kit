@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      # Installs the pnpm version package.json pins in packageManager.
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          # Inside the range Vitest 5 supports (^22.12.0 || ^24.0.0 || >=26.0.0).
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm format:check
+      # dist/ is committed so a git pin installs with no build script; a fresh build must leave it unchanged.
+      - run: pnpm build
+      - name: dist/ matches the sources
+        run: |
+          git diff --exit-code -- dist
+          test -z "$(git status --porcelain -- dist)" || { git status --porcelain -- dist; exit 1; }
+      # Builds a fixture package with the kit and drives the staged copy over stdio; CI sets CI, so nothing skips.
+      - run: pnpm test:smoke
+
+  # The private-file access-list check reads macOS `ls -le` output, which only a macOS runner exercises.
+  private-files-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm vitest run test/private-files.test.ts

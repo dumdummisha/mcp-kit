@@ -1,0 +1,28 @@
+// What kind of failure a tool met, for the server's own code and for the model, which gets it beside the message.
+export const ERROR_CODES = [
+    'AUTH_MISSING',
+    'AUTH_INVALID',
+    'AUTH_EXPIRED',
+    'FORBIDDEN',
+    'NOT_FOUND',
+    'RATE_LIMITED',
+    'VALIDATION_ERROR',
+    'CONNECTION_ERROR',
+    'TIMEOUT',
+    'ABORTED',
+    'EXTERNAL_API_ERROR',
+    'INTERNAL_ERROR',
+];
+// An expected failure of a tool, with a message the model can act on. `fitted` turns one thrown from a handler into an
+// error result carrying the message and the code.
+export class ToolError extends Error {
+    code;
+    constructor(message, code, options) {
+        super(message, options);
+        this.code = code;
+        this.name = 'ToolError';
+    }
+}
+export const errorMessage = (error) => (error instanceof Error ? error.message : String(error));
+// A Node system error carries its errno name (ENOENT, EEXIST) in `code`.
+export const hasErrorCode = (error, code) => typeof error === 'object' && error !== null && 'code' in error && error.code === code;
