@@ -67,7 +67,7 @@ describe('[private-files] Private state files', () => {
       'is readable by other accounts',
     ],
     ['a symbolic link', (path) => symlink(`${path}.target`, path), 'is a symbolic link'],
-  ])('should replace %s, returning what was unsafe about it', async ([, arrange, problem]) => {
+  ])('should replace %s, returning what was unsafe about it with the recovery', async ([, arrange, problem]) => {
     // Arrange - the folder exists private, with the given file in place
     const path = await stateFile()
     await mkdir(dirname(path), { mode: 0o700 })
@@ -75,10 +75,11 @@ describe('[private-files] Private state files', () => {
     await arrange(path)
 
     // Act
-    const replaced = await writePrivateFile(path, 'new\n', UNCANCELLED)
+    const replaced = await writePrivateFile(path, 'new\n', { ...UNCANCELLED, recovery: RECOVERY })
 
     // Assert
     expect(replaced?.problem ?? null).toStrictEqual(problem === null ? null : expect.stringContaining(problem))
+    expect(replaced?.message.endsWith(` Remove the file ${path}.`) ?? true).toBe(true)
     expect(await readPrivateFile(path, UNCANCELLED)).toBe('new\n')
     expect(await modeOf(path)).toBe(0o600)
     expect(await readFile(`${path}.target`, 'utf8')).toBe('elsewhere')

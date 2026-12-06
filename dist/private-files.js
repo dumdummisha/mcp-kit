@@ -149,10 +149,10 @@ const unsafeExisting = async (path, options) => {
         return null;
     }
     if (stats.isSymbolicLink()) {
-        return new UnsafePrivateFileError(refused, 'is a symbolic link', undefined);
+        return new UnsafePrivateFileError(refused, 'is a symbolic link', options.recovery);
     }
     try {
-        assertPrivate(stats, refused, undefined);
+        assertPrivate(stats, refused, options.recovery);
         await assertNoAccessList(refused, options);
         return null;
     }
