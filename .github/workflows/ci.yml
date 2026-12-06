@@ -21,7 +21,8 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm test
       - run: pnpm format:check
-      # dist/ is committed so a git pin installs with no build script; a fresh build must leave it unchanged.
+      # dist/ is committed so a git pin installs with no build script. The build empties dist/ first, so a module whose
+      # source was removed or renamed shows up as a deleted file, and the fresh build must leave dist/ unchanged.
       - run: pnpm build
       - name: dist/ matches the sources
         run: |
