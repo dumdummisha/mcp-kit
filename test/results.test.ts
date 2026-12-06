@@ -1,4 +1,4 @@
-import { type CallToolResult, McpServer, SERVER_INFO_META_KEY } from '@modelcontextprotocol/server'
+import { type CallToolResult, McpServer, SERVER_INFO_META_KEY, type ServerContext } from '@modelcontextprotocol/server'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { z } from 'zod'
 
@@ -26,6 +26,15 @@ const callProbe = async (handler: (args: { size: number }) => Promise<CallToolRe
   const client = await connectInMemory(serverWith(handler), onTestFinished, { sent })
 
   return client.callTool({ name: 'kit_probe', arguments: { size } })
+}
+
+// The part of a handler's context fitted reads: the request id it measures the response line with.
+const contextWith = (id: string): ServerContext => ({ mcpReq: { id } }) as unknown as ServerContext
+
+const firstText = (result: CallToolResult): string => {
+  const [block] = result.content
+
+  return block?.type === 'text' ? block.text : ''
 }
 
 describe('[results] Result helpers', () => {
@@ -106,10 +115,67 @@ describe('[results] fitted - one stdio line per result', () => {
     ])
   })
 
-  it('should leave any other exception to the SDK, which answers it as an error result', async () => {
-    const result = await callProbe(() => Promise.reject(new Error('unexpected')))
+  it.for<[string, unknown, string]>([
+    ['an Error', new Error('unexpected'), 'unexpected'],
+    ['a value that is not an Error', 'plain text thrown', 'plain text thrown'],
+  ])('should answer %s thrown by the handler as an error result with its message', async ([, thrown, message]) => {
+    const result = await callProbe(() => Promise.reject(thrown))
 
     expect(result).toMatchObject({ isError: true })
-    expect(result.content).toStrictEqual([{ type: 'text', text: expect.stringContaining('unexpected') }])
+    expect(result.content).toStrictEqual([{ type: 'text', text: JSON.stringify({ error: { message } }) }])
+  })
+
+  it('should replace a thrown error whose message is too large with the advice for errors', async () => {
+    const result = await callProbe(() => Promise.reject(new Error('e'.repeat(MAX_LINE_BYTES))))
+
+    expect(result.content).toStrictEqual([{ type: 'text', text: expect.stringContaining('The error is too large.') }])
+  })
+
+  it('should count a non-object structuredContent twice, as the SDK also sends it as a text block', async () => {
+    // Arrange - once the value fits a line, twice it does not
+    const value = ['x'.repeat(Math.ceil(MAX_LINE_BYTES * 0.6))]
+
+    // Act
+    const result = await callProbe(() => Promise.resolve({ content: [], structuredContent: value }))
+
+    // Assert
+    expect(result).toMatchObject({ isError: true })
+    expect(result.content).toStrictEqual([{ type: 'text', text: expect.stringContaining('The result is too large.') }])
+  })
+
+  it('should cut the advice so the replacement fits beside a long request id', async () => {
+    // Arrange - the advice and the id together hold more than a line; quotes and accents grow in escaping and UTF-8
+    const id = 'i'.repeat(MAX_LINE_BYTES / 2)
+    const advice = '"\u00e9'.repeat(MAX_LINE_BYTES / 2)
+    const handler = fitted(
+      SERVER_INFO,
+      () => advice,
+      () => Promise.resolve(textResult('x'.repeat(MAX_LINE_BYTES)))
+    )
+
+    // Act
+    const result = await handler({}, contextWith(id))
+
+    // Assert - the line is full to within one character's encoding (a quote takes 4 bytes there)
+    const bytes = Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id, result })) + 1
+    const { error } = JSON.parse(firstText(result)) as { error: { message: string } }
+    expect(bytes).toBeLessThanOrEqual(MAX_LINE_BYTES)
+    expect(bytes).toBeGreaterThan(MAX_LINE_BYTES - 4)
+    expect(advice.startsWith(error.message.slice(0, error.message.indexOf(' It comes to ')))).toBe(true)
+    expect(error.message).toMatch(/ It comes to \d+ bytes; one response carries \d+\.$/u)
+  })
+
+  it('should send the sizes alone when the request id leaves no room for any response', async () => {
+    // Arrange
+    const id = 'i'.repeat(MAX_LINE_BYTES)
+    const handler = fitted(SERVER_INFO, TOO_LARGE, () => Promise.resolve(textResult('')))
+
+    // Act
+    const result = await handler({}, contextWith(id))
+
+    // Assert
+    expect(JSON.parse(firstText(result))).toStrictEqual({
+      error: { message: expect.stringMatching(/^It comes to \d+ bytes; one response carries \d+\.$/u) },
+    })
   })
 })

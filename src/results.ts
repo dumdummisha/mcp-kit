@@ -5,7 +5,7 @@ import {
   STDIO_DEFAULT_MAX_BUFFER_SIZE,
 } from '@modelcontextprotocol/server'
 
-import { ToolError } from './errors.js'
+import { errorMessage, ToolError } from './errors.js'
 
 export interface IServerInfo {
   name: string
@@ -35,10 +35,9 @@ export const stamp = (result: CallToolResult, serverInfo: IServerInfo): CallTool
   _meta: { [SERVER_INFO_META_KEY]: serverInfo },
 })
 
-// Wraps a tool handler so every result fits in one stdio line, and a ToolError it throws becomes an error result with
-// its message and code. A result too large becomes an error carrying the tool's advice and the sizes, never caller
-// input, so the replacement is small whatever the request held. Any other exception passes to the SDK, which answers
-// it as an error result too.
+// Wraps a tool handler so what the SDK sends for every call fits in one stdio line. A ToolError the handler throws
+// becomes an error result with its message and code, and any other exception one with its message, so errors are
+// measured too. A result too large becomes an error carrying the tool's advice and the sizes, never caller input.
 export const fitted =
   <TArguments>(
     serverInfo: IServerInfo,
@@ -46,17 +45,17 @@ export const fitted =
     handler: (args: TArguments, ctx: ServerContext) => Promise<CallToolResult>
   ) =>
   async (args: TArguments, ctx: ServerContext): Promise<CallToolResult> => {
-    const result = stamp(await settle(handler, args, ctx), serverInfo)
-    const bytes = Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id: ctx.mcpReq.id, result })) + 1
+    const result = stamp(withTextFallback(await settle(handler, args, ctx)), serverInfo)
+    const bytes = lineBytes(ctx.mcpReq.id, result)
 
     if (bytes <= MAX_LINE_BYTES) {
       return result
     }
 
-    const message = `${tooLarge(result.isError === true)} It comes to ${bytes} bytes; one response carries ${MAX_LINE_BYTES}.`
-
-    return stamp(errorResult(message), serverInfo)
+    return replacement(ctx.mcpReq.id, tooLarge(result.isError === true), bytes, serverInfo)
   }
+
+type RequestId = ServerContext['mcpReq']['id']
 
 // The handler runs inside the try, so a ToolError it throws before returning its promise is caught like a rejection.
 const settle = async <TArguments>(
@@ -67,10 +66,63 @@ const settle = async <TArguments>(
   try {
     return await handler(args, ctx)
   } catch (error) {
-    if (error instanceof ToolError) {
-      return errorResult(error.message, { code: error.code })
-    }
-
-    throw error
+    return error instanceof ToolError
+      ? errorResult(error.message, { code: error.code })
+      : errorResult(errorMessage(error))
   }
+}
+
+// SDK 2.4.0's 2026-07-28 codec gives a result whose structuredContent is not an object, and that has no text block, a
+// text block holding that value's JSON after the handler returns (appendTextFallbackForNonObject). Adding it here makes
+// the measured result the one sent; the SDK then finds the text block and adds nothing.
+const withTextFallback = (result: CallToolResult): CallToolResult => {
+  const value: unknown = result.structuredContent
+  const isObject = typeof value === 'object' && value !== null && !Array.isArray(value)
+
+  if (value === undefined || isObject || result.content.some((block) => block.type === 'text')) {
+    return result
+  }
+
+  return { ...result, content: [...result.content, { type: 'text', text: JSON.stringify(value) }] }
+}
+
+// The bytes of the line the SDK sends: the JSON-RPC response and its newline. The id is measured apart from the rest,
+// in place of a placeholder id that encodes as one byte, so a long id is encoded once.
+const lineBytes = (id: RequestId, result: CallToolResult): number =>
+  Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id: 0, result })) - 1 + Buffer.byteLength(JSON.stringify(id)) + 1
+
+// The error that replaces a result too large to send, measured like any result: the advice is cut to the room the
+// request id and the sizes leave, so the replacement fits whatever either holds. An id that leaves no room for any
+// response gets the shortest replacement, the sizes alone: every response echoes the id, so none would fit.
+const replacement = (id: RequestId, advice: string, bytes: number, serverInfo: IServerInfo): CallToolResult => {
+  const sizes = `It comes to ${bytes} bytes; one response carries ${MAX_LINE_BYTES}.`
+  const characters = Array.from(advice)
+
+  const withAdvice = (count: number): CallToolResult => {
+    const kept = characters.slice(0, count).join('')
+
+    return stamp(errorResult(kept === '' ? sizes : `${kept} ${sizes}`), serverInfo)
+  }
+
+  const fits = (count: number): boolean => lineBytes(id, withAdvice(count)) <= MAX_LINE_BYTES
+
+  if (fits(characters.length)) {
+    return withAdvice(characters.length)
+  }
+
+  // The line grows with every character kept, so a binary search finds the longest advice that fits.
+  let fitting = 0
+  let tooLong = characters.length
+
+  while (tooLong - fitting > 1) {
+    const middle = Math.floor((fitting + tooLong) / 2)
+
+    if (fits(middle)) {
+      fitting = middle
+    } else {
+      tooLong = middle
+    }
+  }
+
+  return withAdvice(fitting)
 }
