@@ -1,0 +1,174 @@
+diff --git a/dist/index.cjs b/dist/index.cjs
+index 992804c72b7ff5ef0871f4f618caed380770740a..cee4e4713b4f08a263bf67be5cd258550d85b579 100644
+--- a/dist/index.cjs
++++ b/dist/index.cjs
+@@ -24614,10 +24614,10 @@ var ASTBuilder = class {
+       },
+       // Standalone date: YYYY-MM-DD (must be word-bounded to avoid partial matches)
+       {
+-        regex: /(^|[^\w-])(\d{4}-\d{2}-\d{2})(?![\w-])/,
++        regex: /(?<![\w-])(\d{4}-\d{2}-\d{2})(?![\w-])/,
+         type: "date",
+         process: (match) => {
+-          const dateString = match[2];
++          const dateString = match[1];
+           const date = /* @__PURE__ */ new Date(dateString + "T00:00:00.000Z");
+           const timestamp = date.getTime().toString();
+           return {
+diff --git a/dist/index.mjs b/dist/index.mjs
+index 5a670a63d9bedee17b4d2c0e4cddad63119570c5..dec62a471bcf6b9bd2f5482801cc57e313d66ca8 100644
+--- a/dist/index.mjs
++++ b/dist/index.mjs
+@@ -2665,10 +2665,10 @@ var ASTBuilder = class {
+       },
+       // Standalone date: YYYY-MM-DD (must be word-bounded to avoid partial matches)
+       {
+-        regex: /(^|[^\w-])(\d{4}-\d{2}-\d{2})(?![\w-])/,
++        regex: /(?<![\w-])(\d{4}-\d{2}-\d{2})(?![\w-])/,
+         type: "date",
+         process: (match) => {
+-          const dateString = match[2];
++          const dateString = match[1];
+           const date = /* @__PURE__ */ new Date(dateString + "T00:00:00.000Z");
+           const timestamp = date.getTime().toString();
+           return {
+diff --git a/dist/streaming.cjs b/dist/streaming.cjs
+index a185011c1070b48528798ae165e185eadbea0f2e..4d465ebd98111ffbd454183d811741d812134b50 100644
+--- a/dist/streaming.cjs
++++ b/dist/streaming.cjs
+@@ -24605,10 +24605,10 @@ var ASTBuilder = class {
+       },
+       // Standalone date: YYYY-MM-DD (must be word-bounded to avoid partial matches)
+       {
+-        regex: /(^|[^\w-])(\d{4}-\d{2}-\d{2})(?![\w-])/,
++        regex: /(?<![\w-])(\d{4}-\d{2}-\d{2})(?![\w-])/,
+         type: "date",
+         process: (match) => {
+-          const dateString = match[2];
++          const dateString = match[1];
+           const date = /* @__PURE__ */ new Date(dateString + "T00:00:00.000Z");
+           const timestamp = date.getTime().toString();
+           return {
+diff --git a/dist/streaming.mjs b/dist/streaming.mjs
+index c34261a5223df90719a031c9b934e44422efbbb1..1ccc997d5706c437fc84b8dc7144bdf34a5ac281 100644
+--- a/dist/streaming.mjs
++++ b/dist/streaming.mjs
+@@ -5471,10 +5471,10 @@ var ASTBuilder = class {
+       },
+       // Standalone date: YYYY-MM-DD (must be word-bounded to avoid partial matches)
+       {
+-        regex: /(^|[^\w-])(\d{4}-\d{2}-\d{2})(?![\w-])/,
++        regex: /(?<![\w-])(\d{4}-\d{2}-\d{2})(?![\w-])/,
+         type: "date",
+         process: (match) => {
+-          const dateString = match[2];
++          const dateString = match[1];
+           const date = /* @__PURE__ */ new Date(dateString + "T00:00:00.000Z");
+           const timestamp = date.getTime().toString();
+           return {
+diff --git a/NOTICE b/NOTICE
+new file mode 100644
+index 0000000..0311b64
+--- /dev/null
++++ b/NOTICE
+@@ -0,0 +1,100 @@
++dist/js-yaml-GWBS3D3U.mjs and dist/streaming.mjs bundle js-yaml 3.14.1 (the version this release's lockfile resolves, yarn.lock
++at tag v2.4.0), which carries this licence (nodeca/js-yaml LICENSE at tag 3.14.1):
++
++(The MIT License)
++
++Copyright (C) 2011-2015 by Vitaly Puzrin
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in
++all copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++THE SOFTWARE.
++
++dist/index.mjs and dist/streaming.mjs bundle unist-util-is 6.0.0, unist-util-visit 5.0.0 and unist-util-visit-parents 6.0.1
++(the versions this release's lockfile resolves, yarn.lock at tag v2.4.0; dist/index.mjs.map carries their lib files
++identical to those tags). Their licences, from the syntax-tree repositories at those tags:
++
++--- unist-util-is 6.0.0 license (syntax-tree/unist-util-is tag 6.0.0) ---
++(The MIT license)
++
++Copyright (c) 2015 Titus Wormer <tituswormer@gmail.com>
++
++Permission is hereby granted, free of charge, to any person obtaining
++a copy of this software and associated documentation files (the
++'Software'), to deal in the Software without restriction, including
++without limitation the rights to use, copy, modify, merge, publish,
++distribute, sublicense, and/or sell copies of the Software, and to
++permit persons to whom the Software is furnished to do so, subject to
++the following conditions:
++
++The above copyright notice and this permission notice shall be
++included in all copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED 'AS IS', WITHOUT WARRANTY OF ANY KIND,
++EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
++IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
++CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
++TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
++SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
++
++--- unist-util-visit 5.0.0 license (syntax-tree/unist-util-visit tag 5.0.0) ---
++(The MIT License)
++
++Copyright (c) 2015 Titus Wormer <tituswormer@gmail.com>
++
++Permission is hereby granted, free of charge, to any person obtaining
++a copy of this software and associated documentation files (the
++'Software'), to deal in the Software without restriction, including
++without limitation the rights to use, copy, modify, merge, publish,
++distribute, sublicense, and/or sell copies of the Software, and to
++permit persons to whom the Software is furnished to do so, subject to
++the following conditions:
++
++The above copyright notice and this permission notice shall be
++included in all copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED 'AS IS', WITHOUT WARRANTY OF ANY KIND,
++EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
++IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
++CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
++TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
++SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
++
++--- unist-util-visit-parents 6.0.1 license (syntax-tree/unist-util-visit-parents tag 6.0.1) ---
++(The MIT License)
++
++Copyright (c) 2016 Titus Wormer <tituswormer@gmail.com>
++
++Permission is hereby granted, free of charge, to any person obtaining
++a copy of this software and associated documentation files (the
++'Software'), to deal in the Software without restriction, including
++without limitation the rights to use, copy, modify, merge, publish,
++distribute, sublicense, and/or sell copies of the Software, and to
++permit persons to whom the Software is furnished to do so, subject to
++the following conditions:
++
++The above copyright notice and this permission notice shall be
++included in all copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED 'AS IS', WITHOUT WARRANTY OF ANY KIND,
++EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
++IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
++CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
++TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
++SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

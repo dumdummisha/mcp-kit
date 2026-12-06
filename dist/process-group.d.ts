@@ -1,0 +1,32 @@
+import { type ChildProcess, type StdioOptions } from 'node:child_process';
+export declare const KILL_GRACE_MS = 2000;
+export declare const GROUP_POLL_MS = 50;
+export interface IGroupSpawn {
+    readonly program: string;
+    readonly args: readonly string[];
+    readonly cwd: string;
+    readonly env: NodeJS.ProcessEnv;
+    readonly stdio: StdioOptions;
+    readonly timeoutMs: number;
+    readonly killGraceMs: number;
+}
+export type StopReason = 'timeout' | 'abort' | 'overflow' | 'release';
+export interface IGroupExit {
+    readonly code: number | null;
+    readonly signalName: NodeJS.Signals | null;
+    readonly stopReason: StopReason | null;
+}
+export interface IGroupProcess {
+    readonly child: ChildProcess;
+    readonly closed: Promise<IGroupExit>;
+    readonly stop: (reason: StopReason) => void;
+    readonly issuedStop: () => StopReason | null;
+}
+export declare const spawnGroup: ({ program, args, cwd, env, stdio, timeoutMs, killGraceMs }: IGroupSpawn, signal: AbortSignal) => IGroupProcess;
+export interface IGroupLeader {
+    readonly child: ChildProcess;
+    readonly exited: Promise<unknown>;
+    readonly streamsClosed: Promise<void>;
+}
+export declare const terminateGroup: (pid: number, killGraceMs: number, onGone: () => void) => Promise<void>;
+export declare const confirmGroupEnded: ({ child, exited, streamsClosed }: IGroupLeader, isGone: boolean, killGraceMs: number) => Promise<void>;

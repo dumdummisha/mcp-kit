@@ -1,7 +1,34 @@
+export {
+  BROWSER_COMMAND,
+  type IBrowserLogin,
+  LOGIN_TIMEOUT_MS,
+  type LoopbackHandler,
+  runBrowserLogin,
+} from './browser-login.js'
+export { readJsonConfig } from './config-file.js'
 export { ERROR_CODES, type ErrorCode, errorMessage, hasErrorCode, ToolError } from './errors.js'
-export { shownPath } from './format.js'
+export { fillTemplate, formatBytes, shownPath, sleep } from './format.js'
+export {
+  createGoogleChallenge,
+  exchangeGoogleCode,
+  GOOGLE_AUTH_URL,
+  GOOGLE_CALLBACK_PATH,
+  GOOGLE_TOKEN_TIMEOUT_MS,
+  GOOGLE_TOKEN_URL,
+  googleAuthorizationUrl,
+  googleCallbackCode,
+  GoogleClientSchema,
+  type IGoogleChallenge,
+  type IGoogleClient,
+  type IGoogleTokens,
+  refreshGoogleToken,
+  requireGoogleClient,
+  signInWithGoogle,
+} from './google-oauth.js'
 export { fetchWithDeadline, type IDeadline, readErrorJson, statusErrorCode } from './http.js'
+export { type ILoadOnce, loadOnce } from './load-once.js'
 export { Logger } from './logger.js'
+export { type ILoginSteps, loginRequiredHint, STOP_LOOKING_FOR_CREDENTIAL } from './login-hint.js'
 export { MarkdownBuilder } from './markdown.js'
 export {
   createPrivateFile,
@@ -14,6 +41,18 @@ export {
   UnsafePrivateFileError,
   writePrivateFile,
 } from './private-files.js'
+export {
+  confirmGroupEnded,
+  GROUP_POLL_MS,
+  type IGroupExit,
+  type IGroupLeader,
+  type IGroupProcess,
+  type IGroupSpawn,
+  KILL_GRACE_MS,
+  spawnGroup,
+  type StopReason,
+  terminateGroup,
+} from './process-group.js'
 export {
   LineRedactor,
   PRIVATE_KEY_WITHHELD,
@@ -34,3 +73,12 @@ export {
   loginCommand,
 } from './sign-in.js'
 export { loadServedSkills, skillsDirectory } from './skills.js'
+export {
+  assertMigrationsNumbered,
+  assertSupportedSchema,
+  type ISqliteMigration,
+  migrateSqlite,
+  rollBackOpenTransaction,
+} from './sqlite-migrations.js'
+export { type IRunSubprocessOptions, type ISubprocessResult, runSubprocess, stderrDetail } from './subprocess.js'
+export { hasContent, removeTempPath, tempPath } from './temp-file.js'

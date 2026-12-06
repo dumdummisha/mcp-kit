@@ -1,2 +1,4 @@
 allowBuilds:
   esbuild: true
+patchedDependencies:
+  extended-markdown-adf-parser@2.4.0: patches/extended-markdown-adf-parser@2.4.0.patch

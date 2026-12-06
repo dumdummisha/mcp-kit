@@ -1,0 +1,149 @@
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { describe, expect, it, onTestFinished } from 'vitest'
+
+import { sleep } from '../src/format.js'
+import { runSubprocess, stderrDetail } from '../src/subprocess.js'
+import { isProcessRunning, killRecorded, recordedPid, writeDeafScript } from '../src/testing/process-fixture.js'
+
+// Far longer than any child here takes, so only the cases that wait on purpose meet a deadline.
+const LONG_TIMEOUT_MS = 30_000
+const MISSING_BINARY = 'mcp-kit-missing-binary-for-test'
+// How often and how long a test polls for a killed child to be gone: the kill is sent before the promise settles, the
+// exit is noticed a moment later.
+const POLL_MS = 20
+const GONE_WITHIN_MS = 5_000
+
+const fixtureRoot = async (): Promise<string> => {
+  const root = await mkdtemp(join(tmpdir(), 'mcp-kit-subprocess-'))
+  onTestFinished(() => rm(root, { recursive: true, force: true }))
+
+  return root
+}
+
+const untilGone = async (pid: number): Promise<boolean> => {
+  for (let waited = 0; waited < GONE_WITHIN_MS; waited += POLL_MS) {
+    if (!isProcessRunning(pid)) {
+      return true
+    }
+
+    await sleep(POLL_MS)
+  }
+
+  return false
+}
+
+describe('[subprocess] runSubprocess', () => {
+  it('should resolve with the output and the exit code of a failing child, after writing its input', async () => {
+    // Act
+    const result = await runSubprocess({
+      command: 'sh',
+      args: ['-c', 'cat; echo problem >&2; exit 3'],
+      timeoutMs: LONG_TIMEOUT_MS,
+      label: 'sh',
+      input: 'given',
+    })
+
+    // Assert
+    expect(result).toStrictEqual({ stdout: 'given', stderr: 'problem\n', exitCode: 3 })
+  })
+
+  it('should kill a child whose output passes the bound and cut it between characters', async () => {
+    // Act
+    const result = await runSubprocess({
+      command: 'sh',
+      args: ['-c', 'printf "aéééé"; exec sleep 30'],
+      timeoutMs: LONG_TIMEOUT_MS,
+      label: 'sh',
+      maxOutputBytes: 4,
+    })
+
+    // Assert
+    expect(result).toStrictEqual({ stdout: 'aé', stderr: '', exitCode: -1, isCut: true })
+  })
+
+  it('should reject with TIMEOUT when the child outlives the deadline', async () => {
+    // Act
+    const attempt = runSubprocess({ command: 'sleep', args: ['30'], timeoutMs: 50, label: 'sleeper' })
+
+    // Assert
+    await expect(attempt).rejects.toMatchObject({ code: 'TIMEOUT', message: 'sleeper timed out after 0.05s.' })
+  })
+
+  it('should reject with ABORTED and kill a child that ignores SIGTERM when the signal aborts', async () => {
+    // Arrange
+    const root = await fixtureRoot()
+    const script = join(root, 'deaf.mjs')
+    const pidFile = join(root, 'pid')
+    writeDeafScript(script, pidFile)
+    onTestFinished(async () => killRecorded(pidFile))
+    const controller = new AbortController()
+    const attempt = runSubprocess({
+      command: process.execPath,
+      args: [script],
+      timeoutMs: LONG_TIMEOUT_MS,
+      label: 'deaf',
+      signal: controller.signal,
+    })
+    const pid = await recordedPid(pidFile, attempt)
+
+    // Act
+    controller.abort()
+
+    // Assert
+    await expect(attempt).rejects.toMatchObject({ code: 'ABORTED', message: 'deaf was aborted.' })
+    expect(await untilGone(pid)).toBe(true)
+  })
+
+  it('should reject with ABORTED without spawning when the signal already fired', async () => {
+    // Act
+    const attempt = runSubprocess({
+      command: MISSING_BINARY,
+      args: [],
+      timeoutMs: LONG_TIMEOUT_MS,
+      label: 'tool',
+      signal: AbortSignal.abort(),
+    })
+
+    // Assert
+    await expect(attempt).rejects.toMatchObject({ code: 'ABORTED', message: 'tool was aborted before it started.' })
+  })
+
+  it.for([
+    ['the install hint', 'Install it with brew.', /^tool is not installed or not on PATH\. Install it with brew\.$/u],
+    ['the spawn error', undefined, /^Failed to spawn tool: /u],
+  ] as const)('should name %s when the binary is missing', async ([, notFoundHint, message]) => {
+    // Act
+    const attempt = runSubprocess({
+      command: MISSING_BINARY,
+      args: [],
+      timeoutMs: LONG_TIMEOUT_MS,
+      label: 'tool',
+      ...(notFoundHint === undefined ? {} : { notFoundHint }),
+    })
+
+    // Assert
+    await expect(attempt).rejects.toMatchObject({ code: 'INTERNAL_ERROR', message })
+  })
+})
+
+describe('[subprocess] stderrDetail', () => {
+  it.for([
+    ['the last three non-empty lines, trimmed', 'one\n two \n\nthree\nfour\n', 'Details: two | three | four'],
+    [
+      'the message a stack trace follows',
+      'Error: broken\n    at run (file.js:1:2)\n    at main (file.js:3:4)\n',
+      'Details: Error: broken',
+    ],
+    [
+      'a diagnostic that starts with "at" but is no frame',
+      'at home.mp4: no such file\n',
+      'Details: at home.mp4: no such file',
+    ],
+    ['that there is no detail', ' \n\n', '(no detail)'],
+  ] as const)('should keep %s', ([, stderr, detail]) => {
+    expect(stderrDetail(stderr)).toBe(detail)
+  })
+})
