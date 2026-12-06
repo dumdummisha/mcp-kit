@@ -18,7 +18,7 @@ const connect = (mode: 'auto' | 'legacy' = 'auto') =>
   connectInMemory(() => createServer(skills), onTestFinished, { mode })
 
 describe('[server] MCP surface', () => {
-  it('should serve protocol 2026-07-28 as the package, with brief instructions naming the guide', async () => {
+  it('should serve protocol 2026-07-28 as the package, with brief instructions', async () => {
     const client = await connect()
 
     expect(client.getNegotiatedProtocolVersion()).toBe('2026-07-28')
@@ -26,10 +26,14 @@ describe('[server] MCP surface', () => {
     expect(SERVER_INFO.name).toBe(PACKAGE.name)
     // 512 characters is the part of the instructions every client keeps.
     expect(client.getInstructions()?.length).toBeLessThanOrEqual(512)
+  })
 
-    if (skills !== undefined) {
-      expect(client.getInstructions()).toContain(SKILL_URI)
-    }
+  it('should name the guide in the instructions exactly when the package serves it', async () => {
+    const withGuide = await connect()
+    const withoutGuide = await connectInMemory(() => createServer(undefined), onTestFinished)
+
+    expect(withGuide.getInstructions()?.includes(SKILL_URI)).toBe(skills !== undefined)
+    expect(withoutGuide.getInstructions()).not.toContain(SKILL_URI)
   })
 
   it('should name every tool within 63 characters as mcp__<server>__<tool>, in lowercase [a-z0-9_]', async () => {
