@@ -14,6 +14,9 @@ const DIST_PACKAGE = { type: 'module' };
 // Packages a server bundle must hold exactly one copy of: two copies of the SDK or zod would mean two class identities
 // and two schema registries in one process.
 export const SINGLE_COPY_PACKAGES = ['@modelcontextprotocol/server', '@modelcontextprotocol/core', 'zod'];
+// Packages that ship an ES module build (.mjs) and a CommonJS build (.cjs) of the same classes: a bundle holding both
+// has two McpServer classes in one install folder, and serveStdio's instanceof check fails for one of them.
+const ONE_BUILD_PACKAGES = ['@modelcontextprotocol/server', '@modelcontextprotocol/core'];
 // Mode of the built entry: executable by its owner, readable and executable by everyone, as npm installs a bin.
 const ENTRY_MODE = 0o755;
 // Some bundled dependencies are CommonJS and call require(); an ESM bundle gets one from createRequire.
@@ -52,6 +55,7 @@ export const buildPackage = async (root) => {
         logLevel: 'warning',
     });
     assertSingleCopies(metafile);
+    assertOneBuild(metafile);
     await chmod(join(root, ENTRY_OUTPUT), ENTRY_MODE);
     await writeFile(join(root, DIST_PACKAGE_JSON), `${JSON.stringify(DIST_PACKAGE)}\n`);
 };
@@ -87,6 +91,17 @@ const assertSingleCopies = (metafile) => {
             .map((input) => input.slice(0, input.lastIndexOf(marker) + marker.length)));
         if (copies.size > 1) {
             throw new Error(`The bundle holds ${copies.size} copies of ${name}: ${[...copies].join(', ')}`);
+        }
+    }
+};
+// A CommonJS dependency that requires the SDK pulls in its .cjs build beside the .mjs build an ES module imports.
+const assertOneBuild = (metafile) => {
+    for (const name of ONE_BUILD_PACKAGES) {
+        const marker = `node_modules/${name}/`;
+        const files = Object.keys(metafile.inputs).filter((input) => input.includes(marker));
+        if (files.some((file) => file.endsWith('.cjs')) && files.some((file) => file.endsWith('.mjs'))) {
+            throw new Error(`The bundle holds both the ES module and the CommonJS build of ${name}; a dependency requires it from ` +
+                'CommonJS, so the server would run two copies of its classes');
         }
     }
 };

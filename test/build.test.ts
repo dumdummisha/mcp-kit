@@ -84,4 +84,27 @@ describe('[build] buildPackage - the package layout', () => {
       'The bundle holds 2 copies of zod: node_modules/zod/, node_modules/dep/node_modules/zod/'
     )
   })
+
+  it("should fail when the bundle would hold the SDK's CommonJS build beside its ES module build", async () => {
+    // Arrange - the entry imports the SDK, and a CommonJS dependency requires the same install folder
+    const sdk = 'node_modules/@modelcontextprotocol/server'
+    const root = await packageWith({
+      'package.json': JSON.stringify(VALID_PACKAGE),
+      'src/cli.ts':
+        "import { McpServer } from '@modelcontextprotocol/server'\nimport dep from 'dep'\n\nprocess.stderr.write(`${McpServer}${dep}`)\n",
+      [`${sdk}/package.json`]: JSON.stringify({
+        name: '@modelcontextprotocol/server',
+        exports: { '.': { import: './index.mjs', require: './index.cjs' } },
+      }),
+      [`${sdk}/index.mjs`]: 'export class McpServer {}\n',
+      [`${sdk}/index.cjs`]: 'exports.McpServer = class McpServer {}\n',
+      'node_modules/dep/package.json': JSON.stringify({ name: 'dep', main: 'index.cjs' }),
+      'node_modules/dep/index.cjs': "module.exports = require('@modelcontextprotocol/server').McpServer\n",
+    })
+
+    // Act + Assert
+    await expect(buildPackage(root)).rejects.toThrow(
+      'The bundle holds both the ES module and the CommonJS build of @modelcontextprotocol/server'
+    )
+  })
 })

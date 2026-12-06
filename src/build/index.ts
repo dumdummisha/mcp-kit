@@ -20,6 +20,10 @@ const DIST_PACKAGE = { type: 'module' }
 // and two schema registries in one process.
 export const SINGLE_COPY_PACKAGES = ['@modelcontextprotocol/server', '@modelcontextprotocol/core', 'zod'] as const
 
+// Packages that ship an ES module build (.mjs) and a CommonJS build (.cjs) of the same classes: a bundle holding both
+// has two McpServer classes in one install folder, and serveStdio's instanceof check fails for one of them.
+const ONE_BUILD_PACKAGES = ['@modelcontextprotocol/server', '@modelcontextprotocol/core'] as const
+
 // Mode of the built entry: executable by its owner, readable and executable by everyone, as npm installs a bin.
 const ENTRY_MODE = 0o755
 
@@ -66,6 +70,7 @@ export const buildPackage = async (root: string): Promise<void> => {
   })
 
   assertSingleCopies(metafile)
+  assertOneBuild(metafile)
   await chmod(join(root, ENTRY_OUTPUT), ENTRY_MODE)
   await writeFile(join(root, DIST_PACKAGE_JSON), `${JSON.stringify(DIST_PACKAGE)}\n`)
 }
@@ -115,6 +120,21 @@ const assertSingleCopies = (metafile: Metafile): void => {
 
     if (copies.size > 1) {
       throw new Error(`The bundle holds ${copies.size} copies of ${name}: ${[...copies].join(', ')}`)
+    }
+  }
+}
+
+// A CommonJS dependency that requires the SDK pulls in its .cjs build beside the .mjs build an ES module imports.
+const assertOneBuild = (metafile: Metafile): void => {
+  for (const name of ONE_BUILD_PACKAGES) {
+    const marker = `node_modules/${name}/`
+    const files = Object.keys(metafile.inputs).filter((input) => input.includes(marker))
+
+    if (files.some((file) => file.endsWith('.cjs')) && files.some((file) => file.endsWith('.mjs'))) {
+      throw new Error(
+        `The bundle holds both the ES module and the CommonJS build of ${name}; a dependency requires it from ` +
+          'CommonJS, so the server would run two copies of its classes'
+      )
     }
   }
 }
