@@ -91,6 +91,7 @@ describe('[http] fetchWithDeadline - the deadline and the caller signal', () => 
       { label: LABEL, timeoutMs: LONG_TIMEOUT_MS, signal: controller.signal },
       readText
     )
+
     controller.abort()
 
     await expect(response).rejects.toMatchObject({ code: 'ABORTED', message: 'Test API request was cancelled.' })
@@ -132,6 +133,7 @@ describe('[http] fetchWithDeadline - the deadline and the caller signal', () => 
       { label: LABEL, timeoutMs: LONG_TIMEOUT_MS },
       readText
     )
+
     controller.abort()
 
     await expect(response).rejects.toMatchObject({ code: 'ABORTED', message: 'Test API request was cancelled.' })
@@ -203,6 +205,7 @@ describe('[http] Status codes and error bodies', () => {
 
   it('should read a JSON error body, and one that is not JSON as undefined', async () => {
     const json = await readErrorJson(new Response('{"error":"nope"}'))
+
     const text = await fetchWithDeadline(
       `${origin}/text`,
       {},

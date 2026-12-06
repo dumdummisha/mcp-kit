@@ -60,12 +60,15 @@ export const startStdioServer = async (
   })
 
   home = await mkdtemp(join(tmpdir(), 'mcp-kit-home-'))
+
   child = spawn(executable, [], {
     cwd,
     env: { PATH: process.env.PATH ?? '', ...env, HOME: home },
     stdio: ['pipe', 'pipe', 'inherit'],
   })
+
   const started = child
+
   exited = new Promise((resolve) => {
     started.once('exit', (code, signal) => resolve([code, signal]))
   })

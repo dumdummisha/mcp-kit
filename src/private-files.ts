@@ -145,14 +145,17 @@ const ensureDirectoryThen = async <T>(
   run: () => Promise<T>
 ): Promise<T> => {
   const directory = dirname(path)
+
   await step(`Creating the folder ${directory}`, () =>
     mkdir(directory, { recursive: true, mode: PRIVATE_DIRECTORY_MODE })
   )
+
   assertPrivate(
     await step(`Reading the folder ${directory}`, () => lstat(directory)),
     { path: directory, kind: 'directory' },
     options.recovery
   )
+
   await assertNoAccessList({ path: directory, kind: 'directory' }, options)
 
   return run()
@@ -162,6 +165,7 @@ const ensureDirectoryThen = async <T>(
 const writeTemporary = (path: string, content: string, options: IPrivateFileOptions): Promise<string> =>
   ensureDirectoryThen(path, options, async () => {
     const temporary = join(dirname(path), `${basename(path)}.${randomBytes(TEMPORARY_NAME_BYTES).toString('hex')}.tmp`)
+
     const file = await step(`Creating a temporary file in ${dirname(path)}`, () =>
       open(temporary, 'wx', PRIVATE_FILE_MODE)
     )

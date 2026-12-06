@@ -93,6 +93,7 @@ describe('[private-files] Private state files', () => {
     const contents = await Promise.all(
       Array.from({ length: 20 }, (_, index) => createPrivateFile(path, `${index}`, UNCANCELLED))
     )
+
     const later = await createPrivateFile(path, 'later', UNCANCELLED)
 
     // Assert

@@ -48,6 +48,7 @@ describe('[results] Result helpers', () => {
       isError: false,
       content: [{ type: 'text', text: '{"a":[1,2]}' }],
     })
+
     expect(errorResult('Nope', { code: 'NOT_FOUND' })).toStrictEqual({
       isError: true,
       content: [{ type: 'text', text: '{"error":{"message":"Nope","code":"NOT_FOUND"}}' }],
@@ -94,6 +95,7 @@ describe('[results] fitted - one stdio line per result', () => {
 
     // Act
     const whole = await callProbe((args) => Promise.resolve(textResult('x'.repeat(args.size))), atBudget, sentAtBudget)
+
     const replaced = await callProbe(
       (args) => Promise.resolve(textResult('x'.repeat(args.size))),
       atBudget + 1,
@@ -104,6 +106,7 @@ describe('[results] fitted - one stdio line per result', () => {
     expect(Buffer.byteLength(sentAtBudget.find((line) => line.includes('"content"')) ?? '')).toBe(MAX_LINE_BYTES)
     expect(whole.isError).toBe(false)
     expect(replaced).toMatchObject({ isError: true })
+
     expect(replaced.content).toStrictEqual([
       {
         type: 'text',
@@ -134,6 +137,7 @@ describe('[results] fitted - one stdio line per result', () => {
     const result = await callProbe(handler)
 
     expect(result).toMatchObject({ isError: true })
+
     expect(result.content).toStrictEqual([
       { type: 'text', text: '{"error":{"message":"No such meeting","code":"NOT_FOUND"}}' },
     ])
@@ -181,6 +185,7 @@ describe('[results] fitted - one stdio line per result', () => {
     // Arrange - the advice and the id together hold more than a line; quotes and accents grow in escaping and UTF-8
     const id = 'i'.repeat(MAX_LINE_BYTES / 2)
     const advice = '"\u00e9'.repeat(MAX_LINE_BYTES / 2)
+
     const handler = fitted(
       SERVER_INFO,
       () => advice,

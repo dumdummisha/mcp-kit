@@ -55,6 +55,7 @@ describe('[scripts] new-package - a package from the template', () => {
       const files = await filesUnder(target)
       const contents = await Promise.all(files.map((file) => readFile(file, 'utf8')))
       const guide = await readFile(join(target, 'skills', concern, 'SKILL.md'), 'utf8')
+
       expect(files.filter((file) => PLACEHOLDER.test(file))).toStrictEqual([])
       expect(files.filter((_file, index) => PLACEHOLDER.test(contents[index] ?? ''))).toStrictEqual([])
       expect(guide).toContain(`\n# misha-${concern}\n`)

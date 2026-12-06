@@ -18,9 +18,11 @@ const BOUND = 64
 // Feeds the chunks to a redactor in order and returns everything it emitted once the stream ended.
 const streamed = (chunks: readonly Buffer[], end: 'eof' | 'abort' = 'eof', bound = BOUND): string => {
   let output = ''
+
   const redactor = new LineRedactor(bound, (text) => {
     output += text
   })
+
   for (const chunk of chunks) {
     redactor.push(chunk)
   }
@@ -95,6 +97,7 @@ describe('[redaction] Output redaction - known secret shapes in output', () => {
   it('should withhold the key body after a BEGIN marker on an oversized line, and release it at an END on one', () => {
     // Arrange
     const padding = 'x'.repeat(BOUND)
+
     const text = [
       `${padding} -----BEGIN PRIVATE KEY-----`,
       'MIIEvQIBADANBgkqhkiG9w0BAQEFAASC',
@@ -132,6 +135,7 @@ describe('[redaction] Output redaction - known secret shapes in output', () => {
     // Arrange
     const marker = `-----BEGIN ${'LONGLABEL '.repeat(40)}PRIVATE KEY-----`
     const line = Buffer.from(`${'x'.repeat(BOUND * 2)}${marker}\n`, 'utf8')
+
     const chunks = Array.from({ length: Math.ceil(line.length / 50) }, (_, index) =>
       line.subarray(index * 50, (index + 1) * 50)
     )
@@ -155,6 +159,7 @@ describe('[redaction] Output redaction - known secret shapes in output', () => {
     if (guard === undefined) {
       throw new Error('SECRET_PATTERNS has no private key shape')
     }
+
     const texts = [
       '-----BEGIN PRIVATE KEY-----',
       '------BEGIN PRIVATE KEY-----',

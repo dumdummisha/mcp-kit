@@ -54,6 +54,7 @@ describe('[serve] runCli - the server command line', () => {
       // Assert
       expect(serve).not.toHaveBeenCalled()
       expect(process.exitCode).toBe(2)
+
       expect(written).toStrictEqual([
         `Unknown command: ${args.join(' ')}. Usage: (no arguments) serve MCP over stdio; login\n`,
       ])

@@ -117,6 +117,7 @@ describe('[sign-in] Key sign-in', () => {
     const warning =
       'The file it replaced was unsafe: it is readable by other accounts, so what it holds may be exposed. If you ' +
       'pasted the same key, rotate it with its issuer and sign in with the new one.\n'
+
     expect(written.includes(warning)).toBe(isWarned)
     expect(await signIn.readKey(UNCANCELLED)).toBe('old-key')
   })
@@ -183,6 +184,7 @@ describe('[sign-in] Key sign-in', () => {
     await expect(signIn.login(input, capture().output)).rejects.toThrow(
       'Restoring the terminal failed: EIO; nothing was stored.'
     )
+
     await expect(stat(signIn.path)).rejects.toThrow('ENOENT')
   })
 
@@ -217,6 +219,7 @@ describe('[sign-in] Key sign-in', () => {
     await expect(signIn.login(Readable.from([typed]) as unknown as IKeyInput, capture().output)).rejects.toThrow(
       message
     )
+
     await expect(stat(signIn.path)).rejects.toThrow('ENOENT')
   })
 
@@ -235,6 +238,7 @@ describe('[sign-in] Key sign-in', () => {
     const reading = signIn.readKey(UNCANCELLED)
 
     await expect(reading).rejects.toThrow(ToolError)
+
     await expect(reading).rejects.toMatchObject({
       code: 'AUTH_MISSING',
       message: `No Example API key is stored. Sign in by running this in a terminal: ${loginCommand()}`,
@@ -257,6 +261,7 @@ describe('[sign-in] Key sign-in', () => {
         /is readable by other accounts.*revoke it with its issuer\. Delete the file ~\/\.kit-test-\d+\/api-key, /u
       ),
     })
+
     await expect(reading).rejects.toThrow(loginCommand())
   })
 
@@ -294,6 +299,7 @@ describe('[sign-in] Key sign-in', () => {
           )
         ),
       })
+
       await expect(reading).rejects.not.toThrow('Delete the file')
     }
   )
@@ -301,6 +307,7 @@ describe('[sign-in] Key sign-in', () => {
   it('should build the login command from the running Node binary and entry script, quoting what the shell would split', () => {
     const argv = process.argv
     process.argv = [argv[0] ?? '', '/opt/my servers/cli.js']
+
     onTestFinished(() => {
       process.argv = argv
     })

@@ -63,6 +63,7 @@ describe('[skills] Served skills', () => {
     // Arrange
     const folder = await temporaryFolder()
     await mkdir(join(folder, 'skills', 'guide'), { recursive: true })
+
     await writeFile(
       join(folder, 'skills', 'guide', 'SKILL.md'),
       '---\nname: other\ndescription: Mismatched.\n---\n\nBody\n'

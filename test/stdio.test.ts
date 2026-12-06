@@ -61,8 +61,10 @@ describe('[testing] startStdioServer', () => {
 
     // Assert
     await expect(starting).rejects.toThrow(code)
+
     const [home] = await homesMade()
     await runCleanups()
+
     expect(home).toMatch(/mcp-kit-home-/u)
     await expect(stat(home ?? '')).rejects.toThrow('ENOENT')
   })

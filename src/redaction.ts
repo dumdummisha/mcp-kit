@@ -196,6 +196,7 @@ export class LineRedactor {
 
   public end(reason: StreamEnd): void {
     this.take(this.decoder.end())
+
     if (this.isDiscarding) {
       this.emit(this.discardNote(false))
     } else if (this.pending !== '') {
@@ -215,9 +216,11 @@ export class LineRedactor {
 
   private take(text: string): void {
     let rest = text
+
     for (let newline = rest.indexOf('\n'); newline !== -1; newline = rest.indexOf('\n')) {
       const line = rest.slice(0, newline)
       rest = rest.slice(newline + 1)
+
       if (this.isDiscarding) {
         this.followMarkers(line)
         this.isDiscarding = false
@@ -228,6 +231,7 @@ export class LineRedactor {
       const whole = this.pending + line
       this.pending = ''
       this.marker.reset()
+
       if (Buffer.byteLength(whole) > this.maxLineBytes) {
         this.followMarkers(whole)
         this.emit(this.discardNote(true))
@@ -236,6 +240,7 @@ export class LineRedactor {
 
       const wasInPrivateKey = this.isInPrivateKey
       const filtered = this.filterLine(whole)
+
       // A line wholly inside a private key block, its END marker included, leaves nothing, not even its newline.
       if (!(wasInPrivateKey && filtered === '')) {
         this.emit(`${filtered}\n`)
@@ -280,8 +285,10 @@ export class LineRedactor {
   private filterLine(line: string): string {
     let output = ''
     let start = 0
+
     for (let index = 0; index < line.length; index += 1) {
       const length = this.marker.feed(line[index] ?? '', this.keyword())
+
       if (length === 0) {
         continue
       }
@@ -301,6 +308,7 @@ export class LineRedactor {
 // A whole text through the same filter: labels, progress, validation and error messages.
 export const redactText = (text: string, maxLineBytes: number): string => {
   let output = ''
+
   const redactor = new LineRedactor(maxLineBytes, (part) => {
     output += part
   })

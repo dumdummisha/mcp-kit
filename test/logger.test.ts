@@ -28,6 +28,7 @@ describe('[logger] Logger', () => {
       `ERROR [fetcher] failed ${error.stack}\n`,
       'WARN  [fetcher] odd { status: 500 }\n',
     ])
+
     expect(stdout).not.toHaveBeenCalled()
   })
 })

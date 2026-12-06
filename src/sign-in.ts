@@ -128,9 +128,11 @@ export const createKeySignIn = ({ serverName, keyLabel, fileName, verify }: IKey
     }
 
     output.write(`Paste the ${keyLabel} and press Enter (it is not shown): `)
+
     const key = (
       isTerminal && setRawMode !== undefined ? await readHiddenLine(input, setRawMode, wasRaw) : await readAll(input)
     ).trim()
+
     output.write('\n')
 
     if (key === '') {

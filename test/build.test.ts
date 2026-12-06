@@ -88,6 +88,7 @@ describe('[build] buildPackage - the package layout', () => {
   it("should fail when the bundle would hold the SDK's CommonJS build beside its ES module build", async () => {
     // Arrange - the entry imports the SDK, and a CommonJS dependency requires the same install folder
     const sdk = 'node_modules/@modelcontextprotocol/server'
+
     const root = await packageWith({
       'package.json': JSON.stringify(VALID_PACKAGE),
       'src/cli.ts':
@@ -111,6 +112,7 @@ describe('[build] buildPackage - the package layout', () => {
   it("should build when esbuild reads the SDK's CommonJS build but tree-shaking leaves none of it in the bundle", async () => {
     // Arrange - a side-effect-free dependency re-exports, unused, a CommonJS file that requires the SDK
     const sdk = 'node_modules/@modelcontextprotocol/server'
+
     const root = await packageWith({
       'package.json': JSON.stringify(VALID_PACKAGE),
       'src/cli.ts':

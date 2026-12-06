@@ -59,9 +59,11 @@ describe('[testing] Listeners', () => {
     const listener = await listenSilently()
     onTestFinished(() => listener.close())
     const socket = createConnection(listener.port, '127.0.0.1')
+
     onTestFinished(() => {
       socket.destroy()
     })
+
     const received: Buffer[] = []
     socket.on('data', (data: Buffer) => received.push(data))
 

@@ -105,6 +105,7 @@ describe('built package over stdio, from a staged copy of dist/ and skills/', ()
     expect(client.getNegotiatedProtocolVersion()).toBe('2026-07-28')
     expect(tools.map((tool) => tool.name)).toStrictEqual(['fixture_echo', 'fixture_key_length'])
     expect(firstText(echoed)).toBe('{"text":"hello"}')
+
     expect(contents).toStrictEqual([
       {
         uri: SKILL_URI,
@@ -166,16 +167,19 @@ describe('built package over stdio, from a staged copy of dist/ and skills/', ()
 
     // Assert
     expect(before.isError).toBe(true)
+
     expect(JSON.parse(firstText(before))).toStrictEqual({
       error: {
         message: `No Fixture API key is stored. Sign in by running this in a terminal: ${process.execPath} ${join(staged, 'dist', 'cli.js')} login`,
         code: 'AUTH_MISSING',
       },
     })
+
     expect(login).toStrictEqual({
       code: 0,
       stderr: expect.stringContaining('Stored the Fixture API key in ~/.misha-fixture/api-key.'),
     })
+
     expect(firstText(after)).toBe('{"length":8}')
   })
 })
