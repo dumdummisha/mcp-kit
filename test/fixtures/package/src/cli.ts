@@ -52,8 +52,14 @@ await runCli({
 
         return server
       },
-      // One mark per call, so the test can see that shutdown released the resources exactly once.
-      { close: () => Promise.resolve(appendFileSync(join(process.env.HOME ?? '', 'closed'), 'closed\n')) }
+      // One mark per call, so the test can see that shutdown released the resources exactly once; FIXTURE_CLOSE=reject
+      // makes the release fail instead.
+      {
+        close: () =>
+          process.env.FIXTURE_CLOSE === 'reject'
+            ? Promise.reject(new Error('the fixture could not release its resources'))
+            : Promise.resolve(appendFileSync(join(process.env.HOME ?? '', 'closed'), 'closed\n')),
+      }
     )
   },
   commands: { login: () => signIn.login() },

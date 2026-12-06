@@ -58,10 +58,11 @@ const firstText = (result: Awaited<ReturnType<IStdioServer['client']['callTool']
 const runCommand = async (
   args: string[],
   home: string,
-  input: string
+  input: string,
+  env: Record<string, string> = {}
 ): Promise<{ code: number | null; stderr: string }> => {
   const child = spawn(process.execPath, [join(staged, 'dist', 'cli.js'), ...args], {
-    env: { HOME: home, PATH: process.env.PATH ?? '' },
+    env: { ...env, HOME: home, PATH: process.env.PATH ?? '' },
     stdio: ['pipe', 'ignore', 'pipe'],
   })
   const exited = once(child, 'exit') as Promise<[number | null, NodeJS.Signals | null]>
@@ -137,6 +138,17 @@ describe('built package over stdio, from a staged copy of dist/ and skills/', ()
     if (isTimed) {
       expect(elapsed).toBeLessThan(SHUTDOWN_BUDGET_MS)
     }
+  })
+
+  it('should still exit, with status 1 and one line on stderr, when releasing its resources fails', async () => {
+    const home = await mkdtemp(join(staged, 'home-'))
+
+    const result = await runCommand([], home, '', { FIXTURE_CLOSE: 'reject' })
+
+    expect(result).toStrictEqual({
+      code: 1,
+      stderr: 'Shutdown failed: the fixture could not release its resources\n',
+    })
   })
 
   it('should name the login command until a key is stored with it, then use the key without a restart', async () => {

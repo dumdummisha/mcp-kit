@@ -15,7 +15,15 @@ export const serveOverStdio = (createServer, { close } = {}) => {
             return;
         }
         isShuttingDown = true;
-        void Promise.all([handle.close(), close?.()]).then(() => process.exit(0));
+        // Both closes settle before the exit, a synchronous throw included, and a failed one still ends the process: with
+        // status 1 and one line on stderr.
+        void Promise.allSettled([(async () => handle.close())(), (async () => close?.())()]).then((outcomes) => {
+            const failures = outcomes.flatMap((outcome) => outcome.status === 'rejected' ? [errorMessage(outcome.reason).replaceAll('\n', ' ')] : []);
+            if (failures.length > 0) {
+                process.stderr.write(`Shutdown failed: ${failures.join('; ')}\n`);
+            }
+            process.exit(failures.length > 0 ? 1 : 0);
+        });
     };
     // The transport closes itself on stdin's end or close, a stdout write error and a read buffer overflow; serveStdio
     // sets onclose for its own teardown, so the process shutdown is chained after it.
