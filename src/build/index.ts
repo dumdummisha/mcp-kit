@@ -1,4 +1,4 @@
-import { chmod, readFile, rm, stat } from 'node:fs/promises'
+import { chmod, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 import { build, type Metafile } from 'esbuild'
@@ -10,6 +10,11 @@ import { loadServedSkills } from '../skills.js'
 // The entry every package's bin runs; dist/ holds it and nothing that needs node_modules.
 export const ENTRY_SOURCE = 'src/cli.ts'
 export const ENTRY_OUTPUT = 'dist/cli.js'
+
+// dist/ declares its .js files ES modules itself, so the entry loads the same under any package scope above it, an
+// explicit CommonJS one included.
+const DIST_PACKAGE_JSON = 'dist/package.json'
+const DIST_PACKAGE = { type: 'module' }
 
 // Packages a server bundle must hold exactly one copy of: two copies of the SDK or zod would mean two class identities
 // and two schema registries in one process.
@@ -26,15 +31,15 @@ const PackageJsonSchema = z.object({
     .string()
     .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/u, 'must be the server name: lowercase letters and digits joined by hyphens'),
   bin: z.record(z.string(), z.string()),
-  engines: z.object({ node: z.string().regex(/^>=\d+$/u, 'must be a Node floor such as ">=20"') }),
+  engines: z.object({ node: z.string().regex(/^>=\d+$/u, 'must be a Node floor such as ">=24"') }),
 })
 
 // The wrapped official servers keep their vendor's names; each entry is the client configuration of one.
 const McpJsonSchema = z.object({ mcpServers: z.record(z.string(), z.record(z.string(), z.unknown())) })
 
 // Builds a package of the kit's layout (C1): validates the optional parts that are present (skills/, hooks/,
-// mcp.json) and bundles src/cli.ts with every dependency into dist/cli.js, so a copy of dist/ and skills/ alone runs
-// with no sources and no node_modules. A missing optional part is skipped; a malformed one fails the build.
+// mcp.json) and bundles src/cli.ts with every dependency into dist/cli.js, beside a dist/package.json marking it an ES
+// module, so a copy of dist/ and skills/ alone runs with no sources and no node_modules. A missing optional part is skipped; a malformed one fails the build.
 export const buildPackage = async (root: string): Promise<void> => {
   const packageJson = PackageJsonSchema.parse(JSON.parse(await readFile(join(root, 'package.json'), 'utf8')))
 
@@ -62,6 +67,7 @@ export const buildPackage = async (root: string): Promise<void> => {
 
   assertSingleCopies(metafile)
   await chmod(join(root, ENTRY_OUTPUT), ENTRY_MODE)
+  await writeFile(join(root, DIST_PACKAGE_JSON), `${JSON.stringify(DIST_PACKAGE)}\n`)
 }
 
 const assertHooks = async (path: string): Promise<void> => {

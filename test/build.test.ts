@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -6,7 +6,7 @@ import { describe, expect, it, onTestFinished } from 'vitest'
 
 import { buildPackage } from '../src/build/index.js'
 
-const VALID_PACKAGE = { name: 'misha-fixture', bin: { 'misha-fixture': 'dist/cli.js' }, engines: { node: '>=20' } }
+const VALID_PACKAGE = { name: 'misha-fixture', bin: { 'misha-fixture': 'dist/cli.js' }, engines: { node: '>=24' } }
 
 // A package folder outside the kit, so nothing resolves from the kit's own node_modules; `files` maps relative paths to
 // their content.
@@ -53,6 +53,17 @@ describe('[build] buildPackage - the package layout', () => {
     const root = await packageWith(files)
 
     await expect(buildPackage(root)).rejects.toThrow(message)
+  })
+
+  it('should write dist/package.json declaring the bundle an ES module', async () => {
+    const root = await packageWith({
+      'package.json': JSON.stringify(VALID_PACKAGE),
+      'src/cli.ts': "process.stderr.write('built')\n",
+    })
+
+    await buildPackage(root)
+
+    expect(JSON.parse(await readFile(join(root, 'dist', 'package.json'), 'utf8'))).toStrictEqual({ type: 'module' })
   })
 
   it('should fail when the bundle would hold two copies of zod', async () => {

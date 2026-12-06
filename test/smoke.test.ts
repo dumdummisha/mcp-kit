@@ -38,6 +38,8 @@ beforeAll(async () => {
   )
   await buildPackage(root)
   staged = await stagePackage(root, (cleanup) => cleanups.unshift(cleanup))
+  // An explicit CommonJS package scope above the staged copy: dist/ must still load as ES modules.
+  await writeFile(join(staged, 'package.json'), JSON.stringify({ type: 'commonjs' }))
 
   return async () => {
     for (const cleanup of cleanups) {
