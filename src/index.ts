@@ -26,10 +26,30 @@ export {
   signInWithGoogle,
 } from './google-oauth.js'
 export { fetchWithDeadline, type IDeadline, readErrorJson, statusErrorCode } from './http.js'
+export { readImageMetadata, type IImageMetadata } from './image-metadata.js'
+export {
+  DEFAULT_IMAGE_PROMPT,
+  IMAGE_MIME_TO_EXTENSION,
+  type IImageReading,
+  type IMediaSource,
+  type IVisionRequest,
+  readImage,
+  readImageBytes,
+  readImages,
+} from './image-reader.js'
+export { parseJsonLines, parseJsonObject } from './json-lines.js'
 export { type ILoadOnce, loadOnce } from './load-once.js'
 export { Logger } from './logger.js'
 export { type ILoginSteps, loginRequiredHint, STOP_LOOKING_FOR_CREDENTIAL } from './login-hint.js'
 export { MarkdownBuilder } from './markdown.js'
+export { firstVideoStream, type IMediaProbe, probeMedia } from './media-probe.js'
+export {
+  CLAUDE_HOOKS_OFF_SETTINGS,
+  CLAUDE_MEMORY_OFF_ENV,
+  type IModelPromptRequest,
+  isClaudeModel,
+  runModelPrompt,
+} from './model-prompt.js'
 export {
   createPrivateFile,
   type IPrivateFileOptions,
@@ -82,3 +102,17 @@ export {
 } from './sqlite-migrations.js'
 export { type IRunSubprocessOptions, type ISubprocessResult, runSubprocess, stderrDetail } from './subprocess.js'
 export { hasContent, removeTempPath, tempPath } from './temp-file.js'
+export {
+  DEFAULT_VIDEO_PROMPT,
+  type IVideoReading,
+  MAX_VIDEO_DURATION_SECONDS,
+  readVideo,
+  readVideoBytes,
+} from './video-reader.js'
+export {
+  clientName,
+  type IVisionModel,
+  VISION_DEFAULTS_DESCRIPTION,
+  VISION_VARIANT,
+  visionModel,
+} from './vision-model.js'

@@ -1,0 +1,173 @@
+import { existsSync } from 'node:fs'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+
+import { describe, expect, it, onTestFinished } from 'vitest'
+
+import { readImage, readImageBytes, readImages } from '../src/image-reader.js'
+import {
+  createCliStubs,
+  ECHO_OPENCODE,
+  FAILING,
+  FRAME_FFMPEG,
+  HANGING,
+  type ICliStubs,
+  PNG_BYTES,
+} from '../src/testing/media-cli-stubs.js'
+
+// A provider-prefixed model runs through opencode, whose --file arguments name the files the model saw.
+const VISION = { prompt: 'Read it.', model: 'openai/gpt-6-astra', variant: 'medium' }
+
+// A PNG whose header says 2000x1000: over the 1080 px edge the reader scales down to. Only the header is read.
+const oversizedPng = (): Buffer => {
+  const header = Buffer.alloc(33)
+  PNG_BYTES.copy(header, 0, 0, 16)
+  header.writeUInt32BE(2000, 16)
+  header.writeUInt32BE(1000, 20)
+
+  return header
+}
+
+// opencode whose run replies with the permission bits of the folder its first --file is in.
+const FOLDER_MODE_OPENCODE = `const args = process.argv.slice(2)
+if (args[0] === 'run') {
+  const folder = require('node:path').dirname(args[args.indexOf('--file') + 1])
+  const text = (require('node:fs').statSync(folder).mode & 0o777).toString(8)
+  process.stdout.write(JSON.stringify({ type: 'text', part: { text } }) + '\\n')
+}`
+
+const attachedFiles = (stubs: ICliStubs): string[] => {
+  const args = stubs.calls('opencode')[0] ?? []
+
+  return args.flatMap((arg, index) => (args[index - 1] === '--file' ? [arg] : []))
+}
+
+const fixtureRoot = async (): Promise<string> => {
+  const root = await mkdtemp(join(tmpdir(), 'mcp-kit-image-reader-'))
+  onTestFinished(() => rm(root, { recursive: true, force: true }))
+
+  return root
+}
+
+describe('[image-reader] readImageBytes - the private folder of the bytes', () => {
+  it('should send the bytes from a folder only the user can read and remove it once the model answered', async () => {
+    // Arrange
+    const stubs = createCliStubs(onTestFinished)
+    stubs.install('opencode', FOLDER_MODE_OPENCODE)
+
+    // Act
+    const reading = await readImageBytes(PNG_BYTES, '.png', { ...VISION, source: 'capture.png' })
+
+    // Assert
+    const [attached = ''] = attachedFiles(stubs)
+    expect(reading).toStrictEqual({ source: 'capture.png', model: VISION.model, reply: '700' })
+    expect(attached.endsWith('/source.png')).toBe(true)
+    expect(existsSync(dirname(attached))).toBe(false)
+  })
+
+  it('should remove the folder when the vision call fails', async () => {
+    // Arrange
+    const stubs = createCliStubs(onTestFinished)
+    stubs.install('opencode', FAILING)
+
+    // Act
+    const attempt = readImageBytes(PNG_BYTES, '.png', { ...VISION, source: 'capture.png' })
+
+    // Assert
+    await expect(attempt).rejects.toThrow(/Vision subprocess exited with code 1/u)
+    expect(existsSync(dirname(attachedFiles(stubs)[0] ?? ''))).toBe(false)
+  })
+
+  it('should remove the folder when the vision call is cancelled', async () => {
+    // Arrange
+    const stubs = createCliStubs(onTestFinished)
+    stubs.install('opencode', HANGING)
+    const controller = new AbortController()
+    const running = readImageBytes(PNG_BYTES, '.png', { ...VISION, source: 'capture.png', signal: controller.signal })
+    onTestFinished(async () => {
+      controller.abort()
+      await running.catch(() => undefined)
+    })
+    await stubs.whenCalled('opencode', running)
+
+    // Act
+    controller.abort()
+
+    // Assert
+    await expect(running).rejects.toMatchObject({ code: 'ABORTED' })
+    expect(existsSync(dirname(attachedFiles(stubs)[0] ?? ''))).toBe(false)
+  })
+})
+
+describe('[image-reader] readImage - oversized images', () => {
+  it('should send a scaled-down copy of an image over the edge limit, never the original', async () => {
+    // Arrange
+    const root = await fixtureRoot()
+    const original = join(root, 'screen.png')
+    await writeFile(original, oversizedPng())
+    const stubs = createCliStubs(onTestFinished)
+    stubs.install('ffmpeg', FRAME_FFMPEG)
+    stubs.install('opencode', ECHO_OPENCODE)
+
+    // Act
+    const reading = await readImage({ ...VISION, source: 'screen.png', directory: root })
+
+    // Assert
+    const [attached = ''] = attachedFiles(stubs)
+    expect(reading.source).toBe(original)
+    expect(stubs.calls('ffmpeg')[0]).toStrictEqual([
+      '-v',
+      'error',
+      '-i',
+      original,
+      '-vf',
+      'scale=1080:1080:force_original_aspect_ratio=decrease',
+      '-frames:v',
+      '1',
+      '-y',
+      attached,
+    ])
+    expect(attached.endsWith('/resized-1.png')).toBe(true)
+  })
+
+  it('should fail without calling the model when the image cannot be scaled down', async () => {
+    // Arrange
+    const root = await fixtureRoot()
+    await writeFile(join(root, 'screen.png'), oversizedPng())
+    const stubs = createCliStubs(onTestFinished)
+    stubs.install('ffmpeg', FAILING)
+    stubs.install('opencode', ECHO_OPENCODE)
+
+    // Act
+    const attempt = readImage({ ...VISION, source: join(root, 'screen.png') })
+
+    // Assert
+    await expect(attempt).rejects.toMatchObject({
+      code: 'EXTERNAL_API_ERROR',
+      message: expect.stringContaining('ffmpeg failed to downscale image'),
+    })
+    expect(stubs.calls('opencode')).toStrictEqual([])
+  })
+})
+
+describe('[image-reader] Sources the reader refuses', () => {
+  it('should refuse a relative path when no folder was named', async () => {
+    // Act
+    const attempt = readImage({ ...VISION, source: 'screen.png' })
+
+    // Assert
+    await expect(attempt).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+      message: '"screen.png" is a relative path; pass the absolute path of the file.',
+    })
+  })
+
+  it('should refuse an empty list of images', async () => {
+    // Act
+    const attempt = readImages([], VISION)
+
+    // Assert
+    await expect(attempt).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+  })
+})
