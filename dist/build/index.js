@@ -1,7 +1,7 @@
 import { once } from 'node:events';
 import { chmod, cp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { join, posix } from 'node:path';
+import { join, posix, sep } from 'node:path';
 import { z } from 'zod';
 import { errorMessage } from '../errors.js';
 import { sleep } from '../format.js';
@@ -123,7 +123,7 @@ export const buildPackage = async (root) => {
         assertSingleCopies(metafile, output);
         assertOneBuild(metafile, output);
         if (!isUnderDist(output)) {
-            assertNoExternalInlined(metafile, output, external);
+            await assertNoExternalInlined(root, metafile, output, external, shipped);
         }
     }
     // Each install is copied whole with links resolved, apart from a node_modules/ of its own: what it needs at run time
@@ -375,13 +375,19 @@ const assertSingleCopies = (metafile, output) => {
     }
 };
 // A package is declared external because a bundle cannot hold it (it reads files of its own install folder), and only
-// dist/ ships it, so a hook bundle that would hold one is refused rather than shipped broken.
-const assertNoExternalInlined = (metafile, output, external) => {
-    const inlined = Object.entries(metafile.outputs[output]?.inputs ?? {})
+// dist/ ships it, so a hook bundle that would hold one is refused rather than shipped broken. A package's code is known
+// by its install folder with links resolved, the folder the build ships, so a linked install counts the same as a
+// copied one. esbuild writes input paths relative to the working directory.
+const assertNoExternalInlined = async (root, metafile, output, external, shipped) => {
+    const inlined = await Promise.all(Object.entries(metafile.outputs[output]?.inputs ?? {})
         .filter(([, input]) => input.bytesInOutput > 0)
-        .map(([path]) => path);
-    for (const name of external) {
-        if (inlined.some((input) => input.includes(`node_modules/${name}/`))) {
+        .map(([path]) => realpath(join(root, path))));
+    // runtimePackages has an install for every declared name, or the build failed before bundling.
+    for (const [name, { directory }] of shipped) {
+        if (!external.includes(name)) {
+            continue;
+        }
+        if (inlined.some((input) => input.startsWith(`${directory}${sep}`))) {
             throw new Error(`The hook bundle ${output} would inline ${name}, which mcpKit.external declares; hooks cannot use externals, ` +
                 `since only the bundles under dist/ get ${SHIPPED_PACKAGES_FOLDER}/`);
         }

@@ -300,7 +300,10 @@ describe('[build] buildPackage - the package layout', () => {
     expect((await lstat(join(root, 'dist', 'node_modules', 'dep'))).isDirectory()).toBe(true)
   })
 
-  it('should fail when a hook bundle would inline a package declared external', async () => {
+  it.for<[string, string]>([
+    ['installed in node_modules', 'node_modules/dep'],
+    ['linked into node_modules from a folder of the package', 'packages/dep'],
+  ])('should fail when a hook bundle would inline a package declared external, %s', async ([, install]) => {
     // Arrange - the server and a hook both import dep, which mcpKit.external declares
     const root = await packageWith({
       'package.json': JSON.stringify({
@@ -310,9 +313,14 @@ describe('[build] buildPackage - the package layout', () => {
       }),
       'src/cli.ts': "import { word } from 'dep'\n\nprocess.stdout.write(word)\n",
       'src/hooks/stop.ts': "import { word } from 'dep'\n\nprocess.stdout.write(word)\n",
-      'node_modules/dep/package.json': JSON.stringify({ name: 'dep', type: 'module', main: 'index.js' }),
-      'node_modules/dep/index.js': "export const word = 'external'\n",
+      [`${install}/package.json`]: JSON.stringify({ name: 'dep', type: 'module', main: 'index.js' }),
+      [`${install}/index.js`]: "export const word = 'external'\n",
     })
+
+    if (install !== 'node_modules/dep') {
+      await mkdir(join(root, 'node_modules'))
+      await symlink(join(root, install), join(root, 'node_modules', 'dep'))
+    }
 
     // Act + Assert
     await expect(buildPackage(root)).rejects.toThrow(
