@@ -13,9 +13,9 @@ const LINE_START_CHARS = 80;
 // Starts a built server over real stdio and connects an SDK client with 'auto' negotiation, which catches a missing
 // shebang or mode and startup errors; a line on stdout that is not a protocol message before the client connects
 // rejects the start, and one after it rejects strayOutput. The child gets a private HOME, so it never reads or writes
-// the user's own state. A child that cannot be started rejects at once. The teardown, registered before the folder
-// exists, ends the child's process group (SIGTERM, then SIGKILL after the kit's kill grace) and then always removes
-// HOME.
+// the user's own state. A child that cannot be started rejects at once. The child's process group is ended (SIGTERM,
+// then SIGKILL after the kit's kill grace) when the child exits or at the teardown, whichever comes first; the
+// teardown, registered before the folder exists, waits for that and for the exit, and then always removes HOME.
 export const startStdioServer = async ({ executable, args = [], cwd, env = {} }, onCleanup) => {
     if (Object.hasOwn(env, 'HOME')) {
         throw new Error("HOME is the helper's private folder; arrange files under the home it returns instead");
@@ -23,12 +23,18 @@ export const startStdioServer = async ({ executable, args = [], cwd, env = {} },
     let home;
     let child;
     let exited;
+    let groupEnded;
+    // The child leads its own group, so what it started (a helper holding its stdout, a tunnel) ends with it. The group
+    // is ended once, by whichever comes first, the leader's exit or the teardown; the other joins that cleanup, so no
+    // signal goes to the group's id once it was seen gone and could name another group.
+    const endGroup = (pid) => {
+        groupEnded ??= terminateGroup(pid, KILL_GRACE_MS, () => undefined);
+        return groupEnded;
+    };
     onCleanup(async () => {
         try {
-            // The child leads its own group, so what it started (a helper holding its stdout, a tunnel) ends with it, even
-            // once the child itself has exited.
             if (child?.pid !== undefined) {
-                await terminateGroup(child.pid, KILL_GRACE_MS, () => undefined);
+                await endGroup(child.pid);
                 await exited;
             }
         }
@@ -47,7 +53,13 @@ export const startStdioServer = async ({ executable, args = [], cwd, env = {} },
     });
     const started = child;
     exited = new Promise((resolve) => {
-        started.once('exit', (code, signal) => resolve([code, signal]));
+        started.once('exit', (code, signal) => {
+            // The teardown awaits the same cleanup and reports its failure.
+            if (started.pid !== undefined) {
+                void endGroup(started.pid).catch(() => undefined);
+            }
+            resolve([code, signal]);
+        });
     });
     // A child that cannot be started (a missing executable or cwd, no execute permission) emits error instead of spawn.
     await once(child, 'spawn');
