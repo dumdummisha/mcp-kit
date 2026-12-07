@@ -12,24 +12,27 @@ const DELETE = '\u007f';
 const BACKSPACE = '\b';
 // A shell word that needs no quoting.
 const PLAIN_SHELL_WORD = /^[\w@%+=:,./-]+$/u;
-// The command that runs this very server's login, as the process was started: the same Node binary and entry script,
-// whether a client launched it with node, npx or an absolute path.
-export const loginCommand = () => `${shellWord(process.execPath)} ${shellWord(process.argv[1] ?? '')} login`;
+// The subcommand a key sign-in runs as unless the server names another.
+const DEFAULT_LOGIN_COMMAND = 'login';
+// The command that runs this very server's sign-in subcommand, as the process was started: the same Node binary and
+// entry script, whether a client launched it with node, npx or an absolute path.
+export const loginCommand = (command = DEFAULT_LOGIN_COMMAND) => `${shellWord(process.execPath)} ${shellWord(process.argv[1] ?? '')} ${shellWord(command)}`;
 // Sign-in for a server whose credential is a key the user pastes.
-export const createKeySignIn = ({ serverName, keyLabel, fileName, verify, keySource, }) => {
+export const createKeySignIn = ({ serverName, keyLabel, fileName, verify, keySource, command = DEFAULT_LOGIN_COMMAND, recovery: recoveryOption, }) => {
     const path = join(stateDirectory(serverName), fileName);
     const shown = shownPath(path, homedir());
-    // What to remove names the refused object. A refused folder is moved aside whole, so the other files the server
-    // keeps there survive, and never reached through: when it is a link, a path inside it resolves to wherever the link
-    // points.
-    const recovery = ({ path: refused, kind }) => {
+    // What to remove names the refused object. A refused folder is moved aside whole, never deleted, so the other files
+    // the server keeps there survive, and never reached through: when it is a link, a path inside it resolves to wherever
+    // the link points.
+    const defaultRecovery = ({ path: refused, kind }) => {
         const removal = kind === 'file'
             ? `Delete the file ${shownPath(refused, homedir())}`
             : `Move the folder ${shownPath(refused, homedir())} aside, renaming it so the other files in it are kept (if ` +
                 'it is a link, rename the link, not what it points to)';
         return (`If another account may have read the key, revoke it with its issuer. ${removal}, then sign in again by ` +
-            `running this in a terminal: ${loginCommand()}`);
+            `running this in a terminal: ${loginCommand(command)}`);
     };
+    const recovery = recoveryOption ?? defaultRecovery;
     const readKey = async (signal) => {
         const stored = await readPrivateFile(path, { signal, recovery }).catch((error) => {
             if (error instanceof UnsafePrivateFileError) {
@@ -39,7 +42,7 @@ export const createKeySignIn = ({ serverName, keyLabel, fileName, verify, keySou
         });
         const key = stored?.trim() ?? '';
         if (key === '') {
-            throw new ToolError(`No ${keyLabel} is stored. Sign in by running this in a terminal: ${loginCommand()}`, 'AUTH_MISSING');
+            throw new ToolError(`No ${keyLabel} is stored. Sign in by running this in a terminal: ${loginCommand(command)}`, 'AUTH_MISSING');
         }
         return key;
     };
@@ -53,7 +56,7 @@ export const createKeySignIn = ({ serverName, keyLabel, fileName, verify, keySou
         }
         if (isTerminal && (setRawMode === undefined || input.isRaw !== true)) {
             throw new Error(`This terminal cannot hide what is typed, so the ${keyLabel} is not read from it. Pipe it in instead: ` +
-                `<a command that prints the key> | ${loginCommand()}`);
+                `<a command that prints the key> | ${loginCommand(command)}`);
         }
         if (keySource !== undefined) {
             output.write(`${keySource}\n`);

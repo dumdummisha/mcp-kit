@@ -22,6 +22,9 @@ const BACKSPACE = '\b'
 // A shell word that needs no quoting.
 const PLAIN_SHELL_WORD = /^[\w@%+=:,./-]+$/u
 
+// The subcommand a key sign-in runs as unless the server names another.
+const DEFAULT_LOGIN_COMMAND = 'login'
+
 export interface IKeySignInOptions {
   // The server's name; the key lives in ~/.<serverName>/.
   serverName: string
@@ -35,6 +38,12 @@ export interface IKeySignInOptions {
   // Where the user gets the key, a line login prints before its prompt, for example "Create a key at
   // https://example.com/settings/api."
   keySource?: string
+  // The subcommand that runs this sign-in, as the server registers it with runCli (default "login"); every message of
+  // the sign-in names it.
+  command?: string
+  // What to do about a refused key file or folder, in place of the default text, for example for a folder that holds
+  // other credentials the default does not know of.
+  recovery?: (refused: IRefusedObject) => string
 }
 
 export interface IKeyInput extends AsyncIterable<Buffer | string> {
@@ -62,14 +71,15 @@ export interface IKeySignIn {
   // The stored key, read on every call so a new sign-in takes effect without a restart. Throws a ToolError naming the
   // login command when no key is stored, and one with the recovery when the file is unsafe.
   readKey: (signal: AbortSignal) => Promise<string>
-  // The `login` subcommand: reads the key without echo (or from a pipe), verifies it when the server can, and stores it
+  // The sign-in subcommand: reads the key without echo (or from a pipe), verifies it when the server can, and stores it
   // in the private folder, replacing an unsafe key file with a one-line warning to rotate the key.
   login: (input?: IKeyInput, output?: IKeyOutput) => Promise<void>
 }
 
-// The command that runs this very server's login, as the process was started: the same Node binary and entry script,
-// whether a client launched it with node, npx or an absolute path.
-export const loginCommand = (): string => `${shellWord(process.execPath)} ${shellWord(process.argv[1] ?? '')} login`
+// The command that runs this very server's sign-in subcommand, as the process was started: the same Node binary and
+// entry script, whether a client launched it with node, npx or an absolute path.
+export const loginCommand = (command = DEFAULT_LOGIN_COMMAND): string =>
+  `${shellWord(process.execPath)} ${shellWord(process.argv[1] ?? '')} ${shellWord(command)}`
 
 // Sign-in for a server whose credential is a key the user pastes.
 export const createKeySignIn = ({
@@ -78,14 +88,16 @@ export const createKeySignIn = ({
   fileName,
   verify,
   keySource,
+  command = DEFAULT_LOGIN_COMMAND,
+  recovery: recoveryOption,
 }: IKeySignInOptions): IKeySignIn => {
   const path = join(stateDirectory(serverName), fileName)
   const shown = shownPath(path, homedir())
 
-  // What to remove names the refused object. A refused folder is moved aside whole, so the other files the server
-  // keeps there survive, and never reached through: when it is a link, a path inside it resolves to wherever the link
-  // points.
-  const recovery = ({ path: refused, kind }: IRefusedObject): string => {
+  // What to remove names the refused object. A refused folder is moved aside whole, never deleted, so the other files
+  // the server keeps there survive, and never reached through: when it is a link, a path inside it resolves to wherever
+  // the link points.
+  const defaultRecovery = ({ path: refused, kind }: IRefusedObject): string => {
     const removal =
       kind === 'file'
         ? `Delete the file ${shownPath(refused, homedir())}`
@@ -94,9 +106,11 @@ export const createKeySignIn = ({
 
     return (
       `If another account may have read the key, revoke it with its issuer. ${removal}, then sign in again by ` +
-      `running this in a terminal: ${loginCommand()}`
+      `running this in a terminal: ${loginCommand(command)}`
     )
   }
+
+  const recovery = recoveryOption ?? defaultRecovery
 
   const readKey = async (signal: AbortSignal): Promise<string> => {
     const stored = await readPrivateFile(path, { signal, recovery }).catch((error: unknown) => {
@@ -111,7 +125,7 @@ export const createKeySignIn = ({
 
     if (key === '') {
       throw new ToolError(
-        `No ${keyLabel} is stored. Sign in by running this in a terminal: ${loginCommand()}`,
+        `No ${keyLabel} is stored. Sign in by running this in a terminal: ${loginCommand(command)}`,
         'AUTH_MISSING'
       )
     }
@@ -132,7 +146,7 @@ export const createKeySignIn = ({
     if (isTerminal && (setRawMode === undefined || input.isRaw !== true)) {
       throw new Error(
         `This terminal cannot hide what is typed, so the ${keyLabel} is not read from it. Pipe it in instead: ` +
-          `<a command that prints the key> | ${loginCommand()}`
+          `<a command that prints the key> | ${loginCommand(command)}`
       )
     }
 

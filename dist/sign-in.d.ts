@@ -1,9 +1,12 @@
+import { type IRefusedObject } from './private-files.js';
 export interface IKeySignInOptions {
     serverName: string;
     keyLabel: string;
     fileName: string;
     verify?: (key: string) => Promise<void>;
     keySource?: string;
+    command?: string;
+    recovery?: (refused: IRefusedObject) => string;
 }
 export interface IKeyInput extends AsyncIterable<Buffer | string> {
     isTTY?: boolean;
@@ -26,5 +29,5 @@ export interface IKeySignIn {
     readKey: (signal: AbortSignal) => Promise<string>;
     login: (input?: IKeyInput, output?: IKeyOutput) => Promise<void>;
 }
-export declare const loginCommand: () => string;
-export declare const createKeySignIn: ({ serverName, keyLabel, fileName, verify, keySource, }: IKeySignInOptions) => IKeySignIn;
+export declare const loginCommand: (command?: string) => string;
+export declare const createKeySignIn: ({ serverName, keyLabel, fileName, verify, keySource, command, recovery: recoveryOption, }: IKeySignInOptions) => IKeySignIn;

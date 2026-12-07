@@ -5,8 +5,9 @@ import { PassThrough, Readable } from 'node:stream'
 
 import { afterAll, describe, expect, it, onTestFinished, vi } from 'vitest'
 
-import { ToolError } from '../src/errors.js'
-import { createKeySignIn, type IKeyInput, loginCommand } from '../src/sign-in.js'
+import { errorMessage, ToolError } from '../src/errors.js'
+import { type IRefusedObject } from '../src/private-files.js'
+import { createKeySignIn, type IKeyInput, type IKeySignInOptions, loginCommand } from '../src/sign-in.js'
 
 // The module reads the home folder through node:os; this file's home is a private temporary folder, so no test touches
 // the user's own state.
@@ -27,10 +28,13 @@ const UNCANCELLED = new AbortController().signal
 // Each test signs in to its own server name, so tests never share a key file.
 let serverCount = 0
 
-const signInFor = (verify?: (key: string) => Promise<void>) => {
+const signInFor = (
+  verify?: (key: string) => Promise<void>,
+  options: Pick<IKeySignInOptions, 'command' | 'recovery'> = {}
+) => {
   serverCount += 1
   const serverName = `kit-test-${serverCount}`
-  const signIn = createKeySignIn({ serverName, keyLabel: 'Example API key', fileName: 'api-key', verify })
+  const signIn = createKeySignIn({ serverName, keyLabel: 'Example API key', fileName: 'api-key', verify, ...options })
   onTestFinished(() => rm(join(home.path, `.${serverName}`), { recursive: true, force: true }))
 
   return signIn
@@ -325,9 +329,62 @@ describe('[sign-in] Key sign-in', () => {
         ),
       })
 
-      await expect(reading).rejects.not.toThrow('Delete the file')
+      await expect(reading).rejects.not.toThrow('Delete')
     }
   )
+
+  it('should name the subcommand the server gave it in every message of the sign-in', async () => {
+    // Arrange - one sign-in with no key stored, one with an unsafe key file, and a terminal that cannot hide input
+    const command = 'login-nirvana'
+    // The default command ends in "login", so this is the expected command without asking loginCommand for it.
+    const expected = `${loginCommand()}-nirvana`
+    const missing = signInFor(undefined, { command })
+    const unsafe = signInFor(undefined, { command })
+    await unsafe.login(Readable.from(['key\n']) as unknown as IKeyInput, capture().output)
+    await chmod(unsafe.path, 0o644)
+    const stream = new PassThrough()
+    setImmediate(() => stream.end('secret\n'))
+    const terminal = Object.assign(stream, { isTTY: true }) as unknown as IKeyInput
+
+    // Act
+    const results = await Promise.allSettled([
+      missing.readKey(UNCANCELLED),
+      unsafe.readKey(UNCANCELLED),
+      missing.login(terminal, capture().output),
+    ])
+
+    // Assert
+    const messages = results.map((result) => (result.status === 'rejected' ? errorMessage(result.reason) : ''))
+    expect(messages).toStrictEqual([
+      `No Example API key is stored. Sign in by running this in a terminal: ${expected}`,
+      expect.stringContaining(`then sign in again by running this in a terminal: ${expected}`),
+      expect.stringContaining(`Pipe it in instead: <a command that prints the key> | ${expected}`),
+    ])
+  })
+
+  it.for<[string, (folder: string, path: string) => Promise<unknown>, 'readKey' | 'login']>([
+    ['reading a key file other accounts can read', (_folder, path) => chmod(path, 0o644), 'readKey'],
+    ['storing a key in a folder other accounts can enter', (folder) => chmod(folder, 0o755), 'login'],
+  ])('should give the recovery the server passed when %s', async ([, makeUnsafe, step]) => {
+    // Arrange
+    const recovery = vi.fn(({ path, kind }: IRefusedObject) => `Server recovery for the ${kind} ${path}.`)
+    const signIn = signInFor(undefined, { recovery })
+    await signIn.login(Readable.from(['key\n']) as unknown as IKeyInput, capture().output)
+    await makeUnsafe(dirname(signIn.path), signIn.path)
+
+    // Act
+    const attempt =
+      step === 'readKey'
+        ? signIn.readKey(UNCANCELLED)
+        : signIn.login(Readable.from(['new-key\n']) as unknown as IKeyInput, capture().output)
+
+    // Assert
+    const refused =
+      step === 'readKey' ? { path: signIn.path, kind: 'file' } : { path: dirname(signIn.path), kind: 'directory' }
+    await expect(attempt).rejects.toThrow(`Server recovery for the ${refused.kind} ${refused.path}.`)
+    await expect(attempt).rejects.not.toThrow('revoke it with its issuer')
+    expect(recovery).toHaveBeenCalledWith(refused)
+  })
 
   it('should build the login command from the running Node binary and entry script, quoting what the shell would split', () => {
     const argv = process.argv
@@ -338,5 +395,6 @@ describe('[sign-in] Key sign-in', () => {
     })
 
     expect(loginCommand()).toBe(`${process.execPath} '/opt/my servers/cli.js' login`)
+    expect(loginCommand('login-nirvana')).toBe(`${process.execPath} '/opt/my servers/cli.js' login-nirvana`)
   })
 })
