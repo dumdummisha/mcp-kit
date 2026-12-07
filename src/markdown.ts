@@ -1,13 +1,26 @@
-// A pipe with an even run of backslashes before it (none included) would end the cell, since GFM reads a backslash
-// before a backslash or a pipe as an escape; one more backslash makes it text. A pipe already escaped stays as it is.
-const UNESCAPED_PIPE = /(?<backslashes>\\*)\|/gu
 const LINE_BREAK = /\r\n|\r|\n/gu
 
+// A pipe with an even run of backslashes before it (none included) would end the cell, since GFM reads a backslash
+// before a backslash or a pipe as an escape; one more backslash makes it text. A pipe already escaped stays as it is.
+// One pass that counts the run, so a long run of backslashes costs linear time, not a rescan from each of them.
+const escapePipes = (value: string): string => {
+  let escaped = ''
+  let backslashes = 0
+
+  for (const character of value) {
+    if (character === '|' && backslashes % 2 === 0) {
+      escaped += '\\'
+    }
+
+    backslashes = character === '\\' ? backslashes + 1 : 0
+    escaped += character
+  }
+
+  return escaped
+}
+
 // A row holds one line, and a cell ends only at its own pipe, whatever the value holds.
-const tableCell = (value: string): string =>
-  value
-    .replace(LINE_BREAK, ' ')
-    .replace(UNESCAPED_PIPE, (pipe, backslashes: string) => (backslashes.length % 2 === 0 ? `${backslashes}\\|` : pipe))
+const tableCell = (value: string): string => escapePipes(value.replace(LINE_BREAK, ' '))
 
 const tableRow = (cells: string[]): string => `| ${cells.map(tableCell).join(' | ')} |`
 

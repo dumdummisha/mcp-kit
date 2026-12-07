@@ -3,6 +3,11 @@ import { describe, expect, it } from 'vitest'
 import { markdownToAdf } from '../src/adf.js'
 import { MarkdownBuilder } from '../src/markdown.js'
 
+// Measured on a developer machine: escaping a cell of this many backslashes before text took about 4 s with a regular
+// expression that rescans the run from each backslash, and about 2 ms in one pass. The budget sits far from both.
+const LONG_BACKSLASH_RUN = 100_000
+const LINEAR_BUDGET_MS = 500
+
 describe('[markdown] MarkdownBuilder', () => {
   it('should build headings, fields, text, bullets, italics, separators and tables line by line', () => {
     const text = MarkdownBuilder.create()
@@ -58,6 +63,22 @@ describe('[markdown] MarkdownBuilder', () => {
         '',
       ].join('\n')
     )
+  })
+
+  it('should escape a cell with a long run of backslashes before text in one pass', () => {
+    // Arrange - a run of backslashes that ends in text, not a pipe
+    const run = '\\'.repeat(LONG_BACKSLASH_RUN)
+
+    // Act
+    const started = performance.now()
+    const text = MarkdownBuilder.create()
+      .table(['Run'], [[`${run}a`]])
+      .build()
+    const elapsed = performance.now() - started
+
+    // Assert
+    expect(text).toBe(['| Run |', '| --- |', `| ${run}a |`, ''].join('\n'))
+    expect(elapsed).toBeLessThan(LINEAR_BUDGET_MS)
   })
 
   it('should give a GFM parser the cells it was given', () => {
