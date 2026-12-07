@@ -129,6 +129,7 @@ describe('built package over stdio, from a staged copy of dist/, skills/ and hoo
       claudeCode: [{ event: 'Stop', matcher: null, file: 'hooks/stop.js', args: [], timeoutSeconds: 20 }],
       opencodePlugin: null,
     })
+
     expect(output).toBe('stop hook ran')
   })
 

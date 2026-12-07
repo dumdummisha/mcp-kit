@@ -444,8 +444,10 @@ describe('[build] buildPackage - the package layout', () => {
         'dist/node_modules/ holds one install per name, and mcpKit.external needs two of mini'
       ),
     })
+
     expect(execFileSync(process.execPath, [join(staged, 'dist', 'cli.js')], { encoding: 'utf8' })).toBe('addon alone')
     expect(await readdir(join(alone, 'dist', 'node_modules'))).toStrictEqual(['addon'])
+
     expect((await readdir(join(alone, 'dist', 'node_modules', 'addon'))).sort()).toStrictEqual([
       'index.js',
       'package.json',
