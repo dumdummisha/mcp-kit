@@ -10,6 +10,7 @@ export interface IRunSubprocessOptions {
     input?: string;
     maxOutputBytes?: number;
     onStdout?: (chunk: string) => void;
+    onSpawn?: () => void;
 }
 export interface ISubprocessResult {
     stdout: string;
@@ -17,5 +18,5 @@ export interface ISubprocessResult {
     exitCode: number;
     isCut?: boolean;
 }
-export declare const runSubprocess: ({ command, args, timeoutMs, label, signal, notFoundHint, env, cwd, input, maxOutputBytes, onStdout, }: IRunSubprocessOptions) => Promise<ISubprocessResult>;
+export declare const runSubprocess: ({ command, args, timeoutMs, label, signal, notFoundHint, env, cwd, input, maxOutputBytes, onStdout, onSpawn, }: IRunSubprocessOptions) => Promise<ISubprocessResult>;
 export declare const stderrDetail: (stderr: string) => string;

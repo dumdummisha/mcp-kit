@@ -3,7 +3,7 @@ import { hasErrorCode, ToolError } from './errors.js';
 // Tools print the reason for a failure last, after any banner or progress lines.
 const STDERR_DETAIL_LINES = 3;
 const STACK_FRAME = /^at .*:\d+:\d+\)?$/u;
-export const runSubprocess = ({ command, args, timeoutMs, label, signal, notFoundHint, env, cwd, input, maxOutputBytes = Infinity, onStdout, }) => {
+export const runSubprocess = ({ command, args, timeoutMs, label, signal, notFoundHint, env, cwd, input, maxOutputBytes = Infinity, onStdout, onSpawn, }) => {
     if (signal?.aborted) {
         return Promise.reject(new ToolError(`${label} was aborted before it started.`, 'ABORTED'));
     }
@@ -37,6 +37,9 @@ export const runSubprocess = ({ command, args, timeoutMs, label, signal, notFoun
                 resolve({ stdout, stderr, exitCode: error.code ?? -1 });
             }
         });
+        if (onSpawn !== undefined) {
+            child.once('spawn', onSpawn);
+        }
         if (onStdout !== undefined) {
             // execFile decodes stdout with the encoding it was given, so each piece is a string.
             child.stdout?.on('data', (chunk) => onStdout(chunk));

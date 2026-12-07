@@ -90,11 +90,13 @@ const runClaudePrompt = async ({ purpose, prompt, systemPrompt, model, variant, 
 };
 // --standalone runs a private server instead of the shared background service. OpenCode 2 has no --variant flag, so
 // the effort rides on the model reference. The prompt follows `--`, so no prompt text is read as an option (measured
-// on OpenCode 2.4.5). The run's session is the one this call names, so it is deleted however the run ends, even when it
-// is cancelled before OpenCode wrote a line, and no other session is.
+// on OpenCode 2.4.5). The run's session is the one this call names, so it is deleted however a started run ends, even
+// when it is cancelled before OpenCode wrote a line, and no other session is. A run that never started (an aborted
+// signal, a missing opencode) made no session, so nothing is deleted and its refusal is not held up.
 const runOpenCodePrompt = async ({ purpose, prompt, systemPrompt, model, variant, files = [], timeoutMs, signal, }) => {
     const config = runConfig(systemPrompt);
     const sessionId = `${SESSION_ID_PREFIX}${randomBytes(SESSION_ID_RANDOM_BYTES).toString('hex')}`;
+    let didStart = false;
     try {
         const { stdout, stderr, exitCode } = await runSubprocess({
             command: OPENCODE_PROGRAM,
@@ -118,6 +120,9 @@ const runOpenCodePrompt = async ({ purpose, prompt, systemPrompt, model, variant
             label: OPENCODE_PROGRAM,
             notFoundHint: OPENCODE_NOT_FOUND_HINT,
             signal,
+            onSpawn: () => {
+                didStart = true;
+            },
         });
         if (exitCode !== 0) {
             throw new ToolError(`${purpose} subprocess exited with code ${exitCode}. ${openCodeErrorDetail(stdout, stderr)}`, 'EXTERNAL_API_ERROR');
@@ -129,7 +134,9 @@ const runOpenCodePrompt = async ({ purpose, prompt, systemPrompt, model, variant
         return reply;
     }
     finally {
-        await deleteSession(sessionId);
+        if (didStart) {
+            await deleteSession(sessionId);
+        }
     }
 };
 // The server's own OPENCODE_CONFIG_CONTENT (a custom model, a disabled MCP server) with the tool-free agent added: it is
@@ -153,11 +160,12 @@ const runConfig = (systemPrompt) => {
 };
 const parseInheritedConfig = (inherited) => {
     let value;
+    // The parser's message is left out: it can quote the value, and a provider's credentials may be in it.
     try {
         value = JSON.parse(inherited);
     }
-    catch (error) {
-        throw new ToolError(`${OPENCODE_CONFIG_VARIABLE} in the server's environment is not valid JSON: ${errorMessage(error)}`, 'VALIDATION_ERROR');
+    catch {
+        throw new ToolError(`${OPENCODE_CONFIG_VARIABLE} in the server's environment is not valid JSON.`, 'VALIDATION_ERROR');
     }
     const parsed = INHERITED_CONFIG_SCHEMA.safeParse(value);
     if (!parsed.success) {
@@ -167,8 +175,8 @@ const parseInheritedConfig = (inherited) => {
     return parsed.data;
 };
 // A cleanup: a delete that fails is logged, not thrown, so the reply the caller already has is not lost to it. A run
-// stopped before OpenCode created the session leaves nothing to delete, and its delete is refused as "Session not
-// found" (measured), which is logged like any other refusal.
+// stopped after it started but before OpenCode created the session leaves nothing to delete, and its delete is refused
+// as "Session not found" (measured), which is logged like any other refusal.
 const deleteSession = async (sessionId) => {
     try {
         const { exitCode, stderr } = await runSubprocess({

@@ -2,7 +2,7 @@ import childProcess from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 // The programs the model call and the media readers start.
 const STUBBED_PROGRAMS = ['claude', 'opencode', 'ffmpeg', 'ffprobe'];
 // A 1x1 PNG: small enough that a vision call sends it as it is.
@@ -46,16 +46,18 @@ export const createCliStubs = (onCleanup) => {
     const { execFile } = childProcess;
     const callsPath = (program) => join(dir, `${program}.calls`);
     const fake = (command, args, options, callback) => {
-        const script = scripts.get(command);
-        if (script === undefined) {
-            if (isStubbedProgram(command)) {
-                throw new Error(`${command} has no fake in this test: install one or remove it through createCliStubs; the real ${command} ` +
-                    'does not run under the fakes.');
-            }
+        // A path to one of the programs is the program too, so `/usr/local/bin/opencode` does not reach the real one.
+        const program = basename(command);
+        if (!isStubbedProgram(program)) {
             return execFile(command, args, options, callback);
         }
+        const script = scripts.get(program);
+        if (script === undefined) {
+            throw new Error(`${program} has no fake in this test: install one or remove it through createCliStubs; the real ${program} ` +
+                'does not run under the fakes.');
+        }
         return script === null
-            ? execFile(join(dir, `missing-${command}`), args, options, callback)
+            ? execFile(join(dir, `missing-${program}`), args, options, callback)
             : execFile(process.execPath, [script, ...args], options, callback);
     };
     Object.assign(childProcess, { execFile: fake });

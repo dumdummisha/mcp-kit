@@ -24,23 +24,31 @@ export const resolveLocalPath = (path, directory) => {
     }
     return resolve(directory, path);
 };
-// The bytes at a URL and the file extension `toExtension` gives them from the URL and the response's content type.
-export const download = (url, kind, signal, toExtension) => fetchWithDeadline(url, { redirect: 'follow', headers: { 'User-Agent': DOWNLOAD_USER_AGENT } }, { label: `${kind} download from "${downloadLabel(url)}"`, timeoutMs: DOWNLOAD_TIMEOUT_MS[kind], signal }, async (response) => {
-    if (!response.ok) {
-        throw new ToolError(`${kind} host returned ${response.status} ${response.statusText} for "${url}".`, statusErrorCode(response.status));
+// The bytes at a URL and the file extension `toExtension` gives them from the URL and the response's content type. Every
+// message names the URL as downloadLabel gives it, and `toExtension` gets that form too, since its errors name it.
+export const download = (url, kind, signal, toExtension) => {
+    const named = downloadLabel(url, kind);
+    return fetchWithDeadline(url, { redirect: 'follow', headers: { 'User-Agent': DOWNLOAD_USER_AGENT } }, { label: `${kind} download from "${named}"`, timeoutMs: DOWNLOAD_TIMEOUT_MS[kind], signal }, async (response) => {
+        if (!response.ok) {
+            throw new ToolError(`${kind} host returned ${response.status} ${response.statusText} for "${named}".`, statusErrorCode(response.status));
+        }
+        const extension = toExtension(named, response.headers.get('content-type'));
+        const buffer = Buffer.from(await response.arrayBuffer());
+        if (buffer.length === 0) {
+            throw new ToolError(`Downloaded ${kind.toLowerCase()} from "${named}" was empty.`, 'EXTERNAL_API_ERROR');
+        }
+        return { buffer, extension };
+    });
+};
+// The URL a download's messages name: without the query string and fragment, where a signed URL carries its
+// credentials, and without any user info, since the message reaches the calling model. A redirect is named by the URL
+// the caller gave, in this form. A URL that does not parse is refused without quoting it, for the same reason.
+const downloadLabel = (url, kind) => {
+    const parsed = URL.parse(url);
+    if (parsed === null) {
+        throw new ToolError(`${kind} download URL is not a valid URL.`, 'VALIDATION_ERROR');
     }
-    const extension = toExtension(url, response.headers.get('content-type'));
-    const buffer = Buffer.from(await response.arrayBuffer());
-    if (buffer.length === 0) {
-        throw new ToolError(`Downloaded ${kind.toLowerCase()} from "${url}" was empty.`, 'EXTERNAL_API_ERROR');
-    }
-    return { buffer, extension };
-});
-// The URL a download's timeout, cancel and connection errors name: without the query string and fragment, where a signed
-// URL carries its credentials, and without any user info, since the message reaches the calling model.
-const downloadLabel = (url) => {
-    const { origin, pathname } = new URL(url);
-    return `${origin}${pathname}`;
+    return `${parsed.origin}${parsed.pathname}`;
 };
 // A fresh folder in the system's temporary folder, readable by the user only, since what goes in it (an attachment, the
 // frames of a video) may be private. The caller removes it with removeTempPath.
