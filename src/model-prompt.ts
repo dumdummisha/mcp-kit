@@ -2,6 +2,8 @@ import { randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { extname } from 'node:path'
 
+import { z } from 'zod'
+
 import { errorMessage, ToolError } from './errors.js'
 import { parseJsonLines } from './json-lines.js'
 import { Logger } from './logger.js'
@@ -58,6 +60,11 @@ const OPENCODE_NOT_FOUND_HINT =
 // an inline agent applies to that process alone, its `system` prompt takes effect and nothing is written to the user's
 // configuration. Every permission is denied, so the user's tools and MCP servers, which still load, stay out of reach.
 const TOOL_FREE_AGENT = 'mcp-kit-prompt'
+const OPENCODE_CONFIG_VARIABLE = 'OPENCODE_CONFIG_CONTENT'
+
+// The part of an inherited OPENCODE_CONFIG_CONTENT the call reads: the agents it adds its own beside. Every other key
+// passes through as it is.
+const INHERITED_CONFIG_SCHEMA = z.looseObject({ agents: z.record(z.string(), z.unknown()).optional() })
 
 // A bound on the cleanup that deletes a run's OpenCode session, so a hung opencode cannot hold the tool call: a delete
 // answered in 0.13 s on OpenCode 2.4.5 (measured), and this leaves room for a slow disk without waiting on a hang.
@@ -166,6 +173,7 @@ const runOpenCodePrompt = async ({
   timeoutMs,
   signal,
 }: IModelPromptRequest): Promise<string> => {
+  const config = runConfig(systemPrompt)
   const sessionId = `${SESSION_ID_PREFIX}${randomBytes(SESSION_ID_RANDOM_BYTES).toString('hex')}`
 
   try {
@@ -186,7 +194,7 @@ const runOpenCodePrompt = async ({
         '--',
         prompt,
       ],
-      env: { ...process.env, OPENCODE_CONFIG_CONTENT: toolFreeConfig(systemPrompt) },
+      env: { ...process.env, [OPENCODE_CONFIG_VARIABLE]: config },
       timeoutMs,
       label: OPENCODE_PROGRAM,
       notFoundHint: OPENCODE_NOT_FOUND_HINT,
@@ -215,9 +223,17 @@ const runOpenCodePrompt = async ({
   }
 }
 
-const toolFreeConfig = (systemPrompt: string): string =>
-  JSON.stringify({
+// The server's own OPENCODE_CONFIG_CONTENT (a custom model, a disabled MCP server) with the tool-free agent added: it is
+// the last configuration source OpenCode reads, so a value the server was started with is kept, and only an agent of
+// the same name is replaced.
+const runConfig = (systemPrompt: string): string => {
+  const inherited = process.env[OPENCODE_CONFIG_VARIABLE]
+  const config = inherited === undefined ? {} : parseInheritedConfig(inherited)
+
+  return JSON.stringify({
+    ...config,
     agents: {
+      ...config.agents,
       [TOOL_FREE_AGENT]: {
         description: 'Answers one prompt with no tools',
         mode: 'primary',
@@ -226,6 +242,32 @@ const toolFreeConfig = (systemPrompt: string): string =>
       },
     },
   })
+}
+
+const parseInheritedConfig = (inherited: string): z.infer<typeof INHERITED_CONFIG_SCHEMA> => {
+  let value: unknown
+
+  try {
+    value = JSON.parse(inherited)
+  } catch (error) {
+    throw new ToolError(
+      `${OPENCODE_CONFIG_VARIABLE} in the server's environment is not valid JSON: ${errorMessage(error)}`,
+      'VALIDATION_ERROR'
+    )
+  }
+
+  const parsed = INHERITED_CONFIG_SCHEMA.safeParse(value)
+
+  if (!parsed.success) {
+    throw new ToolError(
+      `${OPENCODE_CONFIG_VARIABLE} in the server's environment must be a JSON object whose agents, if any, are an ` +
+        `object:\n${z.prettifyError(parsed.error)}`,
+      'VALIDATION_ERROR'
+    )
+  }
+
+  return parsed.data
+}
 
 // A cleanup: a delete that fails is logged, not thrown, so the reply the caller already has is not lost to it. A run
 // stopped before OpenCode created the session leaves nothing to delete, and its delete is refused as "Session not

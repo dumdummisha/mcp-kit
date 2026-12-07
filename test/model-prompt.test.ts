@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { describe, expect, it, onTestFinished } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { CLAUDE_HOOKS_OFF_SETTINGS, isClaudeModel, runModelPrompt } from '../src/model-prompt.js'
 import { createCliStubs, ECHO_OPENCODE } from '../src/testing/media-cli-stubs.js'
@@ -56,6 +56,22 @@ const OTHER_SESSION_OPENCODE = `if (process.argv[2] === 'run') {
 const SILENT_HANGING_OPENCODE = `if (process.argv[2] === 'run') {
   setTimeout(() => {}, 60_000)
 }`
+
+// The kit's agent as the run configuration holds it.
+const TOOL_FREE_AGENT_CONFIG = {
+  description: 'Answers one prompt with no tools',
+  mode: 'primary',
+  system: SYSTEM_PROMPT,
+  permissions: [{ action: '*', resource: '*', effect: 'deny' }],
+}
+
+// Sets the server's own OPENCODE_CONFIG_CONTENT for this test alone (undefined unsets it); vitest restores the value.
+const serverConfigContent = (value: string | undefined): void => {
+  vi.stubEnv('OPENCODE_CONFIG_CONTENT', value)
+  onTestFinished(() => {
+    vi.unstubAllEnvs()
+  })
+}
 
 // The session id a recorded `opencode run` was started with.
 const sessionOf = (run: readonly string[] | undefined): string | undefined => run?.[run.indexOf('--session') + 1]
@@ -271,6 +287,32 @@ describe('[model-prompt] runModelPrompt through opencode', () => {
 
   it('should define the tool-free agent for the run alone, with the request system prompt', async () => {
     // Arrange
+    serverConfigContent(undefined)
+    const stubs = createCliStubs(onTestFinished)
+    stubs.install('opencode', CONFIG_OPENCODE)
+
+    // Act
+    const reply = await runModelPrompt({
+      purpose: 'Summary',
+      prompt: 'Summarise.',
+      systemPrompt: SYSTEM_PROMPT,
+      model: OPENCODE_MODEL,
+      timeoutMs: STUB_TIMEOUT_MS,
+    })
+
+    // Assert
+    expect(JSON.parse(reply)).toStrictEqual({ agents: { 'mcp-kit-prompt': TOOL_FREE_AGENT_CONFIG } })
+  })
+
+  it('should keep the configuration the server was started with and replace only an agent of its own name', async () => {
+    // Arrange
+    serverConfigContent(
+      JSON.stringify({
+        providers: { custom: { models: { vision: { name: 'Vision' } } } },
+        mcp: { servers: { heavy: { disabled: true } } },
+        agents: { reviewer: { mode: 'subagent' }, 'mcp-kit-prompt': { system: 'theirs', permissions: [] } },
+      })
+    )
     const stubs = createCliStubs(onTestFinished)
     stubs.install('opencode', CONFIG_OPENCODE)
 
@@ -285,15 +327,33 @@ describe('[model-prompt] runModelPrompt through opencode', () => {
 
     // Assert
     expect(JSON.parse(reply)).toStrictEqual({
-      agents: {
-        'mcp-kit-prompt': {
-          description: 'Answers one prompt with no tools',
-          mode: 'primary',
-          system: SYSTEM_PROMPT,
-          permissions: [{ action: '*', resource: '*', effect: 'deny' }],
-        },
-      },
+      providers: { custom: { models: { vision: { name: 'Vision' } } } },
+      mcp: { servers: { heavy: { disabled: true } } },
+      agents: { reviewer: { mode: 'subagent' }, 'mcp-kit-prompt': TOOL_FREE_AGENT_CONFIG },
     })
+  })
+
+  it('should refuse a server configuration that is not valid JSON before starting opencode', async () => {
+    // Arrange
+    serverConfigContent('{"model": ')
+    const stubs = createCliStubs(onTestFinished)
+    stubs.install('opencode', CONFIG_OPENCODE)
+
+    // Act
+    const attempt = runModelPrompt({
+      purpose: 'Summary',
+      prompt: 'Summarise.',
+      systemPrompt: SYSTEM_PROMPT,
+      model: OPENCODE_MODEL,
+      timeoutMs: STUB_TIMEOUT_MS,
+    })
+
+    // Assert
+    await expect(attempt).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+      message: expect.stringMatching(/^OPENCODE_CONFIG_CONTENT in the server's environment is not valid JSON: /u),
+    })
+    expect(stubs.calls('opencode')).toStrictEqual([])
   })
 
   it('should report the stderr diagnostics and the error event of a failed run, and still delete its session', async () => {
