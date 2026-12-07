@@ -5,11 +5,28 @@ import { sleep } from './format.js';
 import { Logger } from './logger.js';
 const logger = new Logger('ProcessGroup');
 // How long a process group gets after SIGTERM before SIGKILL. Carried over unchanged from the code this was extracted
-// from, where check runs and database tunnels use it; no measurement is recorded behind it.
+// from, where check runs and database tunnels use it; no measurement is recorded behind it. skipKillGrace ends it once
+// the server shuts down.
 export const KILL_GRACE_MS = 2_000;
 // How often a terminating process group is checked for members still alive. Carried over unchanged from the code this
 // was extracted from: it bounds how late an ended group is noticed, and no measurement is recorded behind it.
 export const GROUP_POLL_MS = 50;
+// Set for the rest of the process once skipKillGrace runs; graceSkipped resolves at that moment, which wakes the stops
+// waiting out their grace.
+let isGraceSkipped = false;
+let endGraces = () => undefined;
+const graceSkipped = new Promise((resolve) => {
+    endGraces = resolve;
+});
+// From now on every group the kit ends (spawnGroup, terminateGroup) gets SIGKILL right after SIGTERM, and a stop that is
+// waiting out its grace sends it at once. serveOverStdio calls it when the server shuts down: the measured clients kill
+// the server 300 to 500 ms after asking it to stop (develop-mcp-servers, clients.md), which would take a two-second
+// escalation with it and leave the group running. A server with a shutdown of its own calls it before releasing its
+// groups. It holds until the process exits.
+export const skipKillGrace = () => {
+    isGraceSkipped = true;
+    endGraces();
+};
 // The program leads its own process group. A timeout, an abort or a stop sends the group SIGTERM, then SIGKILL after
 // the grace; the group is also killed once the leader exits, so a process it left in the background does not outlive
 // the call. One path settles the call, whichever comes first, the leader's exit or a stop, and every wait on it is
@@ -72,7 +89,8 @@ const endGroup = async (leader, killGraceMs) => {
     }
     await confirmGroupEnded(leader, isGone, killGraceMs);
 };
-// SIGTERM, then SIGKILL for whatever is still in the group once the grace has passed. Calls onGone once the group is
+// SIGTERM, then SIGKILL for whatever is still in the group once the grace has passed, or at once after skipKillGrace.
+// Calls onGone once the group is
 // observed gone: a signal or an existence check found no process with that group id (ESRCH). The id is only a number:
 // from that observation on, it can name another group, so the caller must not signal it again. onGone runs
 // synchronously at the observation, before anything else does (a signal listener later in the same dispatch, the
@@ -83,7 +101,7 @@ export const terminateGroup = async (pid, killGraceMs, onGone) => {
             onGone();
             return;
         }
-        if (await waitForGroupExit(pid, killGraceMs, onGone)) {
+        if (await waitForGroupExit(pid, killGraceMs, onGone, signalName === 'SIGTERM')) {
             return;
         }
     }
@@ -119,14 +137,15 @@ const within = async (promise, timeoutMs) => {
         clearTimeout(timer);
     }
 };
-// True once the group is gone, with onGone called at the check that found it gone; false when the time ran out first.
-const waitForGroupExit = async (pid, timeoutMs, onGone) => {
+// True once the group is gone, with onGone called at the check that found it gone; false when the time ran out first,
+// or, for a grace, when skipKillGrace ended it.
+const waitForGroupExit = async (pid, timeoutMs, onGone, isGrace) => {
     const deadline = performance.now() + timeoutMs;
     while (isGroupAlive(pid)) {
-        if (performance.now() >= deadline) {
+        if (performance.now() >= deadline || (isGrace && isGraceSkipped)) {
             return false;
         }
-        await sleep(GROUP_POLL_MS);
+        await (isGrace ? Promise.race([sleep(GROUP_POLL_MS), graceSkipped]) : sleep(GROUP_POLL_MS));
     }
     onGone();
     return true;

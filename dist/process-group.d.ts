@@ -1,6 +1,7 @@
 import { type ChildProcess, type StdioOptions } from 'node:child_process';
 export declare const KILL_GRACE_MS = 2000;
 export declare const GROUP_POLL_MS = 50;
+export declare const skipKillGrace: () => void;
 export interface IGroupSpawn {
     readonly program: string;
     readonly args: readonly string[];

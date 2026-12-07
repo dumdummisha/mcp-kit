@@ -2,12 +2,14 @@ import { type McpServer } from '@modelcontextprotocol/server'
 import { serveStdio, StdioServerTransport } from '@modelcontextprotocol/server/stdio'
 
 import { errorMessage } from './errors.js'
+import { skipKillGrace } from './process-group.js'
 
 // Modern protocol only: a client that offers only the 2025 initialize handshake is refused.
 export const SERVE_OPTIONS = { legacy: 'reject' } as const
 
 export interface IServeOptions {
-  // Releases what the server holds beyond its MCP connection (sockets, ports, child processes); runs once, at shutdown.
+  // Releases what the server holds beyond its MCP connection (sockets, ports, child processes); runs once, at shutdown,
+  // after skipKillGrace, so a process group it ends through spawnGroup or terminateGroup gets SIGKILL with no grace.
   close?: () => Promise<void>
 }
 
@@ -27,6 +29,8 @@ export const serveOverStdio = (createServer: () => McpServer, { close }: IServeO
     }
 
     isShuttingDown = true
+    // The client kills the server within about 500 ms of asking it to stop, so the groups close releases get no grace.
+    skipKillGrace()
 
     // Both closes settle before the exit, a synchronous throw included, and a failed one still ends the process: with
     // status 1 and one line on stderr.

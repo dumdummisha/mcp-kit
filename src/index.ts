@@ -50,6 +50,7 @@ export {
   type IGroupProcess,
   type IGroupSpawn,
   KILL_GRACE_MS,
+  skipKillGrace,
   spawnGroup,
   type StopReason,
   terminateGroup,

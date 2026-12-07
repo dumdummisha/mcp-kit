@@ -9,7 +9,7 @@ export { Logger } from './logger.js';
 export { type ILoginSteps, loginRequiredHint, STOP_LOOKING_FOR_CREDENTIAL } from './login-hint.js';
 export { MarkdownBuilder } from './markdown.js';
 export { createPrivateFile, ensurePrivateDirectory, type IPrivateFileOptions, type IRefusedObject, PRIVATE_DIRECTORY_MODE, PRIVATE_FILE_MODE, readPrivateFile, stateDirectory, UnsafePrivateFileError, writePrivateFile, } from './private-files.js';
-export { confirmGroupEnded, GROUP_POLL_MS, type IGroupExit, type IGroupLeader, type IGroupProcess, type IGroupSpawn, KILL_GRACE_MS, spawnGroup, type StopReason, terminateGroup, } from './process-group.js';
+export { confirmGroupEnded, GROUP_POLL_MS, type IGroupExit, type IGroupLeader, type IGroupProcess, type IGroupSpawn, KILL_GRACE_MS, skipKillGrace, spawnGroup, type StopReason, terminateGroup, } from './process-group.js';
 export { progressOf } from './progress.js';
 export { LineRedactor, PRIVATE_KEY_WITHHELD, REDACTED, redactError, redactText, SECRET_PATTERNS, type StreamEnd, } from './redaction.js';
 export { errorResult, fitted, type IServerInfo, MAX_LINE_BYTES, stamp, textResult } from './results.js';

@@ -9,20 +9,45 @@ import { z } from 'zod'
 import {
   createKeySignIn,
   fitted,
+  KILL_GRACE_MS,
   loadServedSkills,
   runCli,
   serveOverStdio,
   skillsDirectory,
+  spawnGroup,
   textResult,
 } from 'KIT_SOURCE'
 
 const SERVER_INFO = { name: 'misha-fixture', version: '0.0.0' }
 const TOO_LARGE = (): string => 'The result is too large.'
 const signIn = createKeySignIn({ serverName: 'misha-fixture', keyLabel: 'Fixture API key', fileName: 'api-key' })
+// setTimeout's largest delay: the deaf group lives as long as the server.
+const SERVER_LIFETIME_MS = 2 ** 31 - 1
+// A child that ignores SIGTERM and records its pid in $HOME/deaf-pid, as a tunnel that does not stop on request.
+const DEAF_CHILD = `process.on('SIGTERM', () => undefined)
+setInterval(() => undefined, 1000)
+require('node:fs').writeFileSync(require('node:path').join(process.env.HOME, 'deaf-pid'), String(process.pid))`
 
 await runCli({
   serve: async () => {
     const skills = await loadServedSkills(skillsDirectory(import.meta.url))
+
+    // FIXTURE_GROUP=deaf starts a process group its close stops with the kit's kill grace, which shutdown skips.
+    const group =
+      process.env.FIXTURE_GROUP === 'deaf'
+        ? spawnGroup(
+            {
+              program: process.execPath,
+              args: ['-e', DEAF_CHILD],
+              cwd: process.env.HOME ?? '',
+              env: process.env,
+              stdio: 'ignore',
+              timeoutMs: SERVER_LIFETIME_MS,
+              killGraceMs: KILL_GRACE_MS,
+            },
+            new AbortController().signal
+          )
+        : undefined
 
     serveOverStdio(
       () => {
@@ -64,10 +89,15 @@ await runCli({
       // One mark per call, so the test can see that shutdown released the resources exactly once; FIXTURE_CLOSE=reject
       // makes the release fail instead.
       {
-        close: () =>
-          process.env.FIXTURE_CLOSE === 'reject'
-            ? Promise.reject(new Error('the fixture could not release its resources'))
-            : Promise.resolve(appendFileSync(join(process.env.HOME ?? '', 'closed'), 'closed\n')),
+        close: async () => {
+          if (process.env.FIXTURE_CLOSE === 'reject') {
+            throw new Error('the fixture could not release its resources')
+          }
+
+          group?.stop('release')
+          await group?.closed
+          appendFileSync(join(process.env.HOME ?? '', 'closed'), 'closed\n')
+        },
       }
     )
   },

@@ -1,5 +1,6 @@
 import { serveStdio, StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { errorMessage } from './errors.js';
+import { skipKillGrace } from './process-group.js';
 // Modern protocol only: a client that offers only the 2025 initialize handshake is refused.
 export const SERVE_OPTIONS = { legacy: 'reject' };
 // Serves over stdin and stdout, calling `createServer` once per client connection, and shuts the process down once on
@@ -16,6 +17,8 @@ export const serveOverStdio = (createServer, { close } = {}) => {
             return;
         }
         isShuttingDown = true;
+        // The client kills the server within about 500 ms of asking it to stop, so the groups close releases get no grace.
+        skipKillGrace();
         // Both closes settle before the exit, a synchronous throw included, and a failed one still ends the process: with
         // status 1 and one line on stderr.
         void Promise.allSettled([(async () => handle.close())(), (async () => close?.())()]).then((outcomes) => {

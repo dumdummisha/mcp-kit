@@ -10,6 +10,7 @@ import { STDIO_DEFAULT_MAX_BUFFER_SIZE } from '@modelcontextprotocol/server'
 import { beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 
 import { buildPackage, writeLaunchDescriptor } from '../src/build/index.js'
+import { isProcessRunning, killRecorded, recordedPid } from '../src/testing/process-fixture.js'
 import { type IStdioServer, stagePackage, startStdioServer } from '../src/testing/stdio.js'
 
 const KIT_ROOT = fileURLToPath(new URL('..', import.meta.url))
@@ -52,7 +53,8 @@ beforeAll(async () => {
 const entry = (): string => join(staged, 'dist', 'cli.js')
 
 // The staged bin runs as an executable from the staged folder, as a client runs an installed package.
-const start = (): Promise<IStdioServer> => startStdioServer({ executable: entry(), cwd: staged }, onTestFinished)
+const start = (env: Record<string, string> = {}): Promise<IStdioServer> =>
+  startStdioServer({ executable: entry(), cwd: staged, env }, onTestFinished)
 
 const firstText = (result: Awaited<ReturnType<IStdioServer['client']['callTool']>>): string => {
   const [block] = result.content
@@ -163,6 +165,25 @@ describe('built package over stdio, from a staged copy of dist/, skills/ and hoo
     if (isTimed) {
       expect(elapsed).toBeLessThan(SHUTDOWN_BUDGET_MS)
     }
+  })
+
+  it('should end a process group its close stops within the shutdown budget, with no kill grace', async () => {
+    // Arrange - the group's member ignores SIGTERM, so only SIGKILL ends it
+    const server = await start({ FIXTURE_GROUP: 'deaf' })
+    const pidFile = join(server.home, 'deaf-pid')
+    onTestFinished(async () => killRecorded(pidFile))
+    await server.client.listTools()
+    const pid = await recordedPid(pidFile, server.exited)
+
+    // Act
+    const started = performance.now()
+    server.child.kill('SIGTERM')
+    const exit = await server.exited
+    const elapsed = performance.now() - started
+
+    // Assert
+    expect({ exit, isMemberRunning: isProcessRunning(pid) }).toStrictEqual({ exit: [0, null], isMemberRunning: false })
+    expect(elapsed).toBeLessThan(SHUTDOWN_BUDGET_MS)
   })
 
   it('should still exit, with status 1 and one line on stderr, when releasing its resources fails', async () => {
