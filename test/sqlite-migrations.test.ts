@@ -70,6 +70,7 @@ describe('[sqlite-migrations] migrateSqlite', () => {
         cause: expect.any(Error),
       })
     )
+
     expect(schemaOf(db)).toStrictEqual(MIGRATED_SCHEMA)
   })
 
@@ -117,6 +118,7 @@ describe('[sqlite-migrations] migrateSqlite', () => {
         message: `${PATH} is at schema version ${LATEST}, saved by a newer build; this build supports 0 to 1`,
       })
     )
+
     expect(schemaOf(db)).toStrictEqual(MIGRATED_SCHEMA)
   })
 
@@ -135,6 +137,7 @@ describe('[sqlite-migrations] migrateSqlite', () => {
         message: `${PATH} is at schema version -1; this build supports 0 to ${LATEST}`,
       })
     )
+
     expect(schemaOf(db)).toStrictEqual({ version: -1, tables: [], foreignKeys: 1 })
   })
 })

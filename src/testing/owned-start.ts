@@ -27,18 +27,23 @@ export const ownStart = (
 ): IOwnedStart => {
   const controller = new AbortController()
   let say = (_started: string): void => undefined
+
   const said = new Promise<string>((resolve) => {
     say = resolve
   })
+
   const running = start(controller.signal, (started) => say(started))
+
   const ended = running.then(
     () => undefined,
     () => undefined
   )
+
   onCleanup(async () => {
     controller.abort()
     await ended
   })
+
   const settledFirst = running.then(
     () => {
       throw new Error('The start finished without saying it opened the browser')

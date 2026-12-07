@@ -21,6 +21,7 @@ export const recordedPid = (pidFile: string, running: Promise<unknown>): Promise
   new Promise((resolve, reject) => {
     let isSettled = false
     const watcher = watch(dirname(pidFile))
+
     const finish = (settle: () => void): void => {
       if (isSettled) {
         return
@@ -30,6 +31,7 @@ export const recordedPid = (pidFile: string, running: Promise<unknown>): Promise
       watcher.close()
       settle()
     }
+
     const check = (): boolean => {
       if (!existsSync(pidFile)) {
         return false
@@ -39,17 +41,21 @@ export const recordedPid = (pidFile: string, running: Promise<unknown>): Promise
 
       return true
     }
+
     const ended = (outcome: string): void => {
       if (!check()) {
         finish(() => reject(new Error(`The operation settled before its process recorded ${pidFile}: ${outcome}`)))
       }
     }
+
     watcher.on('change', check)
     watcher.on('error', (error) => finish(() => reject(error)))
+
     running.then(
       (value: unknown) => ended(String(JSON.stringify(value))),
       (error: unknown) => ended(String(error))
     )
+
     check()
   })
 
@@ -81,6 +87,7 @@ export const killRecorded = (pidFile: string): void => {
   }
 
   const pid = Number(readFileSync(pidFile, 'utf8'))
+
   if (pid > 0 && isProcessRunning(pid)) {
     process.kill(pid, 'SIGKILL')
   }

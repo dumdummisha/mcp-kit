@@ -29,15 +29,18 @@ describe('[format] sleep', () => {
   it('should resolve once the time has passed', async () => {
     // Arrange
     vi.useFakeTimers()
+
     onTestFinished(async () => {
       vi.useRealTimers()
     })
+
     let isDone = false
 
     // Act
     const sleeping = sleep(1_000).then(() => {
       isDone = true
     })
+
     await vi.advanceTimersByTimeAsync(999)
     const isDoneEarly = isDone
     await vi.advanceTimersByTimeAsync(1)

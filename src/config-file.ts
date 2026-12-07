@@ -11,11 +11,13 @@ export const readJsonConfig = async <TSchema extends z.ZodType>(
   schema: TSchema
 ): Promise<z.infer<TSchema> | null> => {
   const text = await readConfigText(path)
+
   if (text === null) {
     return null
   }
 
   const parsed = schema.safeParse(parseJson(path, text))
+
   if (!parsed.success) {
     throw new ToolError(`Invalid config file ${path}:\n${z.prettifyError(parsed.error)}`, 'VALIDATION_ERROR')
   }

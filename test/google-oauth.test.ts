@@ -61,14 +61,17 @@ describe('[google-oauth] signInWithGoogle', () => {
       scopes: SCOPES,
       email: 'ada@example.com',
     })
+
     expect(await browser.finished).toStrictEqual({ status: 200, body: 'Signed in to Google. You can close this tab.' })
     const [url, init] = fetched.mock.calls[0] ?? []
     const body = new URLSearchParams(String(init?.body))
+
     expect({ url, grant: body.get('grant_type'), code: body.get('code') }).toStrictEqual({
       url: GOOGLE_TOKEN_URL,
       grant: 'authorization_code',
       code: 'test-code',
     })
+
     const authorization = new URL(browser.opened[0] ?? '')
     expect(authorization.searchParams.get('login_hint')).toBe('ada@example.com')
   })
@@ -88,10 +91,12 @@ describe('[google-oauth] signInWithGoogle', () => {
         code: 'AUTH_INVALID',
         message: expect.stringMatching(/callback was denied/u),
       })
+
       expect(await browser.finished).toStrictEqual({
         status: 400,
         body: 'Google sign-in failed. Return to the terminal.',
       })
+
       expect(fetched).not.toHaveBeenCalled()
     }
   )
@@ -129,6 +134,7 @@ describe('[google-oauth] requireGoogleClient', () => {
       const root = await mkdtemp(join(tmpdir(), 'mcp-kit-google-'))
       onTestFinished(() => rm(root, { recursive: true, force: true }))
       const path = join(root, 'client.json')
+
       if (text !== undefined) {
         await writeFile(path, text)
       }
@@ -178,6 +184,7 @@ describe('[google-oauth] googleCallbackCode', () => {
 
     // Assert
     expect(code).toBe('one')
+
     for (const address of refused) {
       expect(() => googleCallbackCode(address, CALLBACK, 'state-one')).toThrow(/Google callback/u)
     }

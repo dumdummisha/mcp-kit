@@ -76,6 +76,7 @@ describe('[testing] ownStart', () => {
     // Arrange
     let seen: AbortSignal | undefined
     const cleanups: (() => Promise<void>)[] = []
+
     ownStart(
       (cleanup) => cleanups.push(cleanup),
       (signal) => {

@@ -44,11 +44,14 @@ export const migrateSqlite = (db: DatabaseSync, path: string, migrations: readon
   // A migration may rebuild a table other tables reference. Foreign keys are off while it runs (the pragma is ignored
   // inside a transaction) and the whole file is checked before the commit, SQLite's documented procedure.
   db.exec('PRAGMA foreign_keys = OFF')
+
   try {
     db.exec('BEGIN IMMEDIATE')
+
     try {
       // Re-read under the write lock: another process may have migrated the file between the first read and the lock.
       const version = readSupportedVersion(db, path, migrations.length)
+
       for (const migration of migrations.slice(version)) {
         applyMigration(db, path, migration)
       }
@@ -75,6 +78,7 @@ const applyMigration = (db: DatabaseSync, path: string, migration: ISqliteMigrat
   }
 
   const violations = db.prepare('PRAGMA foreign_key_check').all()
+
   if (violations.length > 0) {
     throw new ToolError(
       `Migrating ${path} to schema v${migration.version} left ${violations.length} foreign key violations`,
@@ -87,6 +91,7 @@ const applyMigration = (db: DatabaseSync, path: string, migration: ISqliteMigrat
 
 const readSupportedVersion = (db: DatabaseSync, path: string, latestVersion: number): number => {
   const version = db.prepare('PRAGMA user_version').get()?.user_version
+
   if (typeof version !== 'number') {
     throw new ToolError(`Could not read PRAGMA user_version from ${path}`, 'INTERNAL_ERROR')
   }

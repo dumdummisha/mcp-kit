@@ -69,6 +69,7 @@ const adfParser = (): Parser => {
 const assertDatePatch = (parser: Parser): void => {
   const document = parser.markdownToAdf(DATE_PATCH_PROBE) as IAdfDocument
   const [first] = document.content[0]?.content ?? []
+
   if (first?.type !== 'text' || first.text !== DATE_PATCH_PROBE_TEXT) {
     throw new ToolError(
       'extended-markdown-adf-parser runs without the kit patch, so it would drop the character before a date. Add ' +
@@ -77,6 +78,7 @@ const assertDatePatch = (parser: Parser): void => {
     )
   }
 }
+
 // Inline code inside bold or italic (a code mark combined with other marks), and table cells holding inline nodes
 // directly instead of block nodes: the parser emits both, and Jira rejects them with 400 INVALID_INPUT.
 const normalizeAdfNode = (node: IAdfNode): IAdfNode => {

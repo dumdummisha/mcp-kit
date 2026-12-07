@@ -18,6 +18,7 @@ describe('[temp-file] temporary paths', () => {
       isFresh: true,
       hasContent: false,
     })
+
     expect(first).toMatch(/\/render-[0-9a-f-]{36}\.pdf$/u)
   })
 

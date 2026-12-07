@@ -6,6 +6,7 @@ describe('[load-once] loadOnce', () => {
   it('should share one load between concurrent calls', async () => {
     // Arrange
     let calls = 0
+
     const once = loadOnce(async () => {
       calls += 1
 
@@ -22,6 +23,7 @@ describe('[load-once] loadOnce', () => {
   it('should load again on the next call after a load failed', async () => {
     // Arrange
     let calls = 0
+
     const once = loadOnce(async () => {
       calls += 1
       if (calls === 1) {
@@ -61,12 +63,14 @@ describe('[load-once] loadOnce', () => {
   it('should keep the attempt that replaced a reset one when the reset one fails later', async () => {
     // Arrange
     let failFirst = (_error: Error): void => undefined
+
     const attempts = [
       new Promise<string>((_resolve, reject) => {
         failFirst = reject
       }),
       Promise.resolve('replacement'),
     ]
+
     const once = loadOnce(() => attempts.shift() ?? Promise.reject(new Error('no more attempts')))
     const first = once.load()
     once.reset()

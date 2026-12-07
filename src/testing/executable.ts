@@ -8,6 +8,7 @@ import { spawnSync } from 'node:child_process'
 // throws.
 export const admitExecutable = (path: string, args: readonly string[], expectedStatus: number): void => {
   const { error, status, signal } = spawnSync(path, args, { stdio: 'ignore' })
+
   if (error !== undefined) {
     throw error
   }

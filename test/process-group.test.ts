@@ -43,6 +43,7 @@ describe('[process-group] spawnGroup', () => {
       },
       signal
     )
+
     const pid = await recordedPid(pidFile, group.closed)
     const exit = await group.closed
 
@@ -83,6 +84,7 @@ describe('[process-group] spawnGroup', () => {
     writeDeafScript(script, pidFile)
     onTestFinished(async () => killRecorded(pidFile))
     const controller = new AbortController()
+
     const group = spawnGroup(
       {
         program: process.execPath,
@@ -95,6 +97,7 @@ describe('[process-group] spawnGroup', () => {
       },
       controller.signal
     )
+
     await recordedPid(pidFile, group.closed)
 
     // Act
@@ -127,6 +130,7 @@ describe('[process-group] terminateGroup and confirmGroupEnded', () => {
     await terminateGroup(pid, TEST_GRACE_MS, () => {
       isGone = true
     })
+
     await confirmGroupEnded({ child, exited, streamsClosed }, isGone, TEST_GRACE_MS)
 
     // Assert

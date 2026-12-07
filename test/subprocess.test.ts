@@ -80,6 +80,7 @@ describe('[subprocess] runSubprocess', () => {
     writeDeafScript(script, pidFile)
     onTestFinished(async () => killRecorded(pidFile))
     const controller = new AbortController()
+
     const attempt = runSubprocess({
       command: process.execPath,
       args: [script],
@@ -87,6 +88,7 @@ describe('[subprocess] runSubprocess', () => {
       label: 'deaf',
       signal: controller.signal,
     })
+
     const pid = await recordedPid(pidFile, attempt)
 
     // Act

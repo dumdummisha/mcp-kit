@@ -96,11 +96,13 @@ export const runSubprocess = ({
 // in bytes but cuts its decoded string in UTF-16 units, so a cut output with multibyte characters can run over.
 const clampUtf8 = (text: string, maxBytes: number): string => {
   const bytes = Buffer.from(text, 'utf8')
+
   if (bytes.length <= maxBytes) {
     return text
   }
 
   let end = maxBytes
+
   // A continuation byte (0x80 to 0xbf) at the cut means a character starts before it: cut before that character.
   while (end > 0 && isContinuationByte(bytes[end] ?? 0)) {
     end -= 1

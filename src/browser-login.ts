@@ -13,6 +13,7 @@ export const BROWSER_COMMAND = process.platform === 'darwin' ? 'open' : 'xdg-ope
 // extracted from; no measurement is recorded behind it.
 const BROWSER_OPEN_TIMEOUT_MS = 10_000
 const LOOPBACK_HOST = '127.0.0.1'
+
 // Answers one request; a value ends the login, undefined keeps waiting for the next request.
 export type LoopbackHandler<TResult> = (
   request: IncomingMessage,

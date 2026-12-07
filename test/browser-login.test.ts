@@ -34,6 +34,7 @@ describe('[browser-login] runBrowserLogin', () => {
       const browser = mockOpeningBrowser(onTestFinished)
       const titles: string[] = []
       const paths: string[] = []
+
       const start = ownStart(onTestFinished, (signal, said) =>
         login({
           signal,
@@ -47,6 +48,7 @@ describe('[browser-login] runBrowserLogin', () => {
           },
         })
       )
+
       await start.opened
       const [url = ''] = browser.opened
 
@@ -59,6 +61,7 @@ describe('[browser-login] runBrowserLogin', () => {
         page: 'done',
         paths: ['/start'],
       })
+
       expect(titles).toStrictEqual([`Waiting for the test login in the browser: ${url}`])
       expect(url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/start$/u)
     }
@@ -67,6 +70,7 @@ describe('[browser-login] runBrowserLogin', () => {
   it('should end with the error the handler throws', { timeout: OPEN_WATCHDOG_MS }, async () => {
     // Arrange
     const browser = mockOpeningBrowser(onTestFinished)
+
     const start = ownStart(onTestFinished, (signal, said) =>
       login({
         signal,
@@ -77,6 +81,7 @@ describe('[browser-login] runBrowserLogin', () => {
         },
       })
     )
+
     await start.opened
 
     // Act
@@ -126,6 +131,7 @@ describe('[browser-login] runBrowserLogin', () => {
       code: 'CONNECTION_ERROR',
       message: expect.stringMatching(/^Cannot listen on 127\.0\.0\.1 for the test login: /u),
     })
+
     expect(browser.opened).toStrictEqual([])
   })
 })

@@ -36,6 +36,7 @@ const CodeTokenResponseSchema = TokenResponseSchema.extend({
 })
 
 const IdTokenClaimsSchema = z.object({ email: z.email() })
+
 const TokenErrorSchema = z.object({
   error: z.enum([
     'invalid_request',
@@ -51,6 +52,7 @@ const TokenErrorSchema = z.object({
     'admin_policy_enforced',
   ]),
 })
+
 const CallbackQuerySchema = z.object({
   code: z.tuple([z.string().min(1)]),
   state: z.tuple([z.string().min(1)]),
@@ -95,6 +97,7 @@ export const googleAuthorizationUrl = (
 
 export const googleCallbackCode = (address: string, redirectUri: string, state: string): string => {
   let url: URL
+
   try {
     url = new URL(address)
   } catch {
@@ -129,6 +132,7 @@ export const exchangeGoogleCode = async (
       signal
     )
   )
+
   if (!issued.success) {
     throw new ToolError('Google did not grant offline access, identity, or scopes. Reconnect Google.', 'AUTH_INVALID')
   }
@@ -152,6 +156,7 @@ export const requireGoogleClient = async (clientPath: string): Promise<IGoogleCl
       'VALIDATION_ERROR'
     )
   })
+
   if (client === null) {
     throw new ToolError(
       `Google OAuth client not found. STOP - ask the user to create ${shown} with ` +
@@ -182,6 +187,7 @@ export const signInWithGoogle = async (
       googleAuthorizationUrl(client.clientId, redirectUri(listening), scopes, challenge, address),
     handle: (request, response, listening) => {
       const url = new URL(request.url ?? '/', listening)
+
       if (url.pathname !== GOOGLE_CALLBACK_PATH) {
         response.writeHead(404).end()
         return undefined
@@ -205,6 +211,7 @@ export const signInWithGoogle = async (
   const issued = await exchangeGoogleCode(code, client, redirectUri(origin), challenge.verifier, signal)
 
   const signedIn = issued.email
+
   if (address !== undefined && signedIn !== address) {
     throw new ToolError(
       `Google signed in ${signedIn}, not ${address}. Log in again and pick ${address} in the browser.`,
@@ -223,6 +230,7 @@ export const refreshGoogleToken = async (
   const refreshed = TokenResponseSchema.safeParse(
     await requestToken(client, { grant_type: 'refresh_token', refresh_token: refresh }, signal)
   )
+
   if (!refreshed.success) {
     throw new ToolError('Google returned an invalid token response', 'EXTERNAL_API_ERROR')
   }
@@ -248,6 +256,7 @@ const requestToken = (client: IGoogleClient, grant: Record<string, string>, sign
       if (!response.ok) {
         const error = TokenErrorSchema.safeParse(await readErrorJson(response))
         const isInvalidGrant = response.status === 400 && error.success && error.data.error === 'invalid_grant'
+
         throw new ToolError(
           isInvalidGrant
             ? 'Google authorization expired or was revoked (invalid_grant). Reconnect Google.'
@@ -263,6 +272,7 @@ const requestToken = (client: IGoogleClient, grant: Record<string, string>, sign
 // The ID token comes straight from Google's token endpoint over TLS, so its signature needs no check here.
 const idTokenEmail = (idToken: string): string => {
   const [, payload = ''] = idToken.split('.')
+
   try {
     return IdTokenClaimsSchema.parse(
       JSON.parse(Buffer.from(payload, 'base64url').toString('utf-8'))

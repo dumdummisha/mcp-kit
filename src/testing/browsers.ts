@@ -19,6 +19,7 @@ type BrowserStandIn = (
 const replaceBrowserCommand = (onCleanup: CleanupRegistrar, standIn: BrowserStandIn): string[] => {
   const opened: string[] = []
   const { execFile } = childProcess
+
   const fake = (
     command: string,
     args: readonly string[],
@@ -26,6 +27,7 @@ const replaceBrowserCommand = (onCleanup: CleanupRegistrar, standIn: BrowserStan
     callback: ExecFileCallback
   ): childProcess.ChildProcess => {
     const [url] = args
+
     if (command !== BROWSER_COMMAND || url === undefined) {
       throw new Error(`The fake browser expected ${BROWSER_COMMAND} <url>, not ${command} ${args.join(' ')}`)
     }
@@ -37,6 +39,7 @@ const replaceBrowserCommand = (onCleanup: CleanupRegistrar, standIn: BrowserStan
 
   Object.assign(childProcess, { execFile: fake })
   syncBuiltinESMExports()
+
   onCleanup(async () => {
     Object.assign(childProcess, { execFile })
     syncBuiltinESMExports()
@@ -49,6 +52,7 @@ const replaceBrowserCommand = (onCleanup: CleanupRegistrar, standIn: BrowserStan
 // none, and exits 0, so a browser sign-in says it opened the browser and then waits. No real browser opens.
 export const mockOpeningBrowser = (onCleanup: CleanupRegistrar): { readonly opened: string[] } => {
   const { execFile } = childProcess
+
   const opened = replaceBrowserCommand(onCleanup, (_url, options, callback) =>
     execFile(process.execPath, ['-e', ''], options, callback)
   )
@@ -82,11 +86,14 @@ export const mockGoogleBrowser = (
 ): IGoogleBrowser => {
   let answer = (_answered: { status: number; body: string }): void => undefined
   let fail = (_error: unknown): void => undefined
+
   const finished = new Promise<{ status: number; body: string }>((resolve, reject) => {
     answer = resolve
     fail = reject
   })
+
   const { execFile } = childProcess
+
   const opened = replaceBrowserCommand(onCleanup, (url, options, callback) =>
     execFile(process.execPath, ['-e', GOOGLE_BROWSER, url, mode], options, (error, stdout, stderr) => {
       if (error === null) {
