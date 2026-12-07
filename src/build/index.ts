@@ -1,4 +1,5 @@
-import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, cp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { join, posix } from 'node:path'
 
 import { type Metafile } from 'esbuild'
@@ -39,6 +40,9 @@ const MODULE_SCOPE = { type: 'module' }
 // The shipped parts of the layout (C1) an extra entry's bundle may go to.
 const ENTRY_FOLDERS: readonly string[] = ['dist', 'hooks']
 
+// Where Node resolves a bare import from a bundle in dist/: the packages declared in mcpKit.external ship here.
+const SHIPPED_PACKAGES_FOLDER = 'dist/node_modules'
+
 // Packages a server bundle must hold exactly one copy of: two copies of the SDK or zod would mean two class identities
 // and two schema registries in one process.
 export const SINGLE_COPY_PACKAGES = ['@modelcontextprotocol/server', '@modelcontextprotocol/core', 'zod'] as const
@@ -58,11 +62,15 @@ const PackageJsonSchema = z.object({
     .string()
     .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/u, 'must be the server name: lowercase letters and digits joined by hyphens'),
   bin: z.record(z.string(), z.string()).optional(),
+  dependencies: z.record(z.string(), z.string()).optional(),
   engines: z.object({ node: z.string().regex(/^>=\d+$/u, 'must be a Node floor such as ">=24"') }),
   mcpKit: z
     .strictObject({
       // Further self-contained bundles: a source file of the package to the .js file under dist/ or hooks/ it becomes.
       entries: z.record(z.string(), z.string()).optional(),
+      // Dependencies the bundles under dist/ leave as imports, such as a package that reads files from its own install
+      // folder at run time; each ships, with what it needs at run time, in dist/node_modules/.
+      external: z.array(z.string()).optional(),
       // Variables the server is started with, written into the launch descriptor. HOME stays the user's own, since a
       // server keeps its state under it.
       env: z
@@ -79,6 +87,22 @@ const PackageJsonSchema = z.object({
 })
 
 const ScopeSchema = z.object({ type: z.string().optional() })
+
+const DependencyListSchema = z.record(z.string(), z.string()).optional()
+
+// The fields of an installed package's package.json that say what it needs at run time.
+const InstalledPackageJsonSchema = z.object({
+  dependencies: DependencyListSchema,
+  optionalDependencies: DependencyListSchema,
+  peerDependencies: DependencyListSchema,
+  peerDependenciesMeta: z.record(z.string(), z.object({ optional: z.boolean().optional() })).optional(),
+})
+
+interface IInstalledPackage {
+  // The package's own folder, with links resolved, so two names for one install compare equal.
+  readonly directory: string
+  readonly packageJson: z.infer<typeof InstalledPackageJsonSchema>
+}
 
 export interface ILaunchDescriptor {
   // The server's name, package.json's name.
@@ -102,19 +126,22 @@ const McpJsonSchema = z.object({ mcpServers: z.record(z.string(), z.record(z.str
 // (skills/, hooks/, mcp.json) and, for a package with a server, bundles src/cli.ts with every dependency into
 // dist/cli.js, so a copy of dist/ and skills/ alone runs with no sources and no node_modules. A package with no server
 // has neither src/cli.ts nor a bin. Each entry declared in package.json's mcpKit.entries is bundled the same way into
-// its own file under dist/ or hooks/, and each of those folders gets a package.json marking it an ES module scope. A
-// missing optional part is skipped; a malformed one fails the build.
+// its own file under dist/ or hooks/, and each of those folders gets a package.json marking it an ES module scope. The
+// dependencies declared in mcpKit.external stay imports in the bundles under dist/ and ship in dist/node_modules/ with
+// what they need at run time; a bundle under hooks/ still holds everything it runs. A missing optional part is skipped;
+// a malformed one fails the build.
 export const buildPackage = async (root: string): Promise<void> => {
   const packageJson = PackageJsonSchema.parse(JSON.parse(await readFile(join(root, 'package.json'), 'utf8')))
   const hasServer = await assertServerParts(root, packageJson)
   const entries = await extraEntries(root, packageJson.mcpKit?.entries ?? {})
+  const bundles = hasServer ? [{ source: ENTRY_SOURCE, output: ENTRY_OUTPUT }, ...entries] : entries
+  const external = declaredExternal(packageJson, bundles)
+  const shipped = await runtimePackages(root, external)
 
   await loadServedSkills(join(root, 'skills'))
   await assertHooks(join(root, 'hooks'))
   await assertMcpJson(join(root, 'mcp.json'))
   await rm(join(root, 'dist'), { recursive: true, force: true })
-
-  const bundles = hasServer ? [{ source: ENTRY_SOURCE, output: ENTRY_OUTPUT }, ...entries] : entries
 
   if (bundles.length === 0) {
     return
@@ -138,12 +165,23 @@ export const buildPackage = async (root: string): Promise<void> => {
       format: 'esm',
       target: `node${packageJson.engines.node.slice(2)}`,
       banner: { js: REQUIRE_BANNER },
+      external: isUnderDist(output) ? external : [],
       metafile: true,
       logLevel: 'warning',
     })
 
     assertSingleCopies(metafile, output)
     assertOneBuild(metafile, output)
+  }
+
+  // Each install is copied whole with links resolved, apart from a node_modules/ of its own: what it needs at run time
+  // ships beside it.
+  for (const [name, { directory }] of shipped) {
+    await cp(directory, join(root, SHIPPED_PACKAGES_FOLDER, name), {
+      recursive: true,
+      dereference: true,
+      filter: (source) => source !== join(directory, 'node_modules'),
+    })
   }
 
   if (hasServer) {
@@ -241,6 +279,113 @@ const assertServerParts = async (root: string, packageJson: z.infer<typeof Packa
   }
 
   return true
+}
+
+const isUnderDist = (output: string): boolean => output.startsWith('dist/')
+
+// Each name in mcpKit.external is a dependency of the package, declared once, and only a bundle under dist/ can import
+// it from dist/node_modules/.
+const declaredExternal = (packageJson: z.infer<typeof PackageJsonSchema>, bundles: IBundle[]): string[] => {
+  const external = packageJson.mcpKit?.external ?? []
+
+  if (external.length > 0 && !bundles.some(({ output }) => isUnderDist(output))) {
+    throw new Error('mcpKit.external ships packages for the bundles under dist/, and this package builds none')
+  }
+
+  for (const [index, name] of external.entries()) {
+    if (packageJson.dependencies === undefined || !Object.hasOwn(packageJson.dependencies, name)) {
+      throw new Error(`mcpKit.external names ${name}, which is not in package.json dependencies`)
+    }
+
+    if (external.indexOf(name) !== index) {
+      throw new Error(`mcpKit.external names ${name} twice`)
+    }
+  }
+
+  return external
+}
+
+// The installs dist/node_modules/ needs, by name: each declared package and, transitively, its dependencies and its
+// peers that are not optional; its optional dependencies and optional peers when they are installed. Node resolves a
+// bare import by name from there, so one name can have only one install, and the SDK and zod, which a bundle holds
+// once already, cannot ship beside it.
+const runtimePackages = async (root: string, external: string[]): Promise<Map<string, IInstalledPackage>> => {
+  const found = new Map<string, IInstalledPackage>()
+
+  const visit = async (name: string, from: string, neededBy: string, isOptional: boolean): Promise<void> => {
+    const installed = await installedPackage(name, from)
+
+    if (installed === undefined) {
+      if (isOptional) {
+        return
+      }
+
+      throw new Error(`mcpKit.external needs ${name} for ${neededBy}, and it is not installed beside ${from}`)
+    }
+
+    if ((SINGLE_COPY_PACKAGES as readonly string[]).includes(name)) {
+      throw new Error(
+        `mcpKit.external would ship ${name} (needed by ${neededBy}) in ${SHIPPED_PACKAGES_FOLDER}/, beside the bundle ` +
+          'that already holds it, so the server would run two copies of it'
+      )
+    }
+
+    const seen = found.get(name)
+
+    if (seen !== undefined) {
+      if (seen.directory !== installed.directory) {
+        throw new Error(
+          `${SHIPPED_PACKAGES_FOLDER}/ holds one install per name, and mcpKit.external needs two of ${name}: ` +
+            `${seen.directory} and ${installed.directory}`
+        )
+      }
+
+      return
+    }
+
+    found.set(name, installed)
+
+    const { dependencies = {}, optionalDependencies = {}, peerDependencies = {} } = installed.packageJson
+    const { peerDependenciesMeta = {} } = installed.packageJson
+
+    // npm lets optionalDependencies override an entry of the same name in dependencies.
+    for (const dependency of Object.keys(dependencies).filter((key) => !Object.hasOwn(optionalDependencies, key))) {
+      await visit(dependency, installed.directory, name, false)
+    }
+
+    for (const dependency of Object.keys(optionalDependencies)) {
+      await visit(dependency, installed.directory, name, true)
+    }
+
+    for (const peer of Object.keys(peerDependencies)) {
+      await visit(peer, installed.directory, name, peerDependenciesMeta[peer]?.optional === true)
+    }
+  }
+
+  for (const name of external) {
+    await visit(name, root, 'package.json', false)
+  }
+
+  return found
+}
+
+// The install a bare import of `name` from the folder `from` resolves to, found the way Node looks: node_modules/<name>
+// in `from` and in each folder above it.
+const installedPackage = async (name: string, from: string): Promise<IInstalledPackage | undefined> => {
+  for (const folder of createRequire(join(from, 'package.json')).resolve.paths(name) ?? []) {
+    const path = join(folder, name, 'package.json')
+
+    if ((await statIfPresent(path)) === undefined) {
+      continue
+    }
+
+    const directory = await realpath(join(folder, name))
+    const packageJson = InstalledPackageJsonSchema.parse(JSON.parse(await readFile(path, 'utf8')))
+
+    return { directory, packageJson }
+  }
+
+  return undefined
 }
 
 const assertHooks = async (path: string): Promise<void> => {

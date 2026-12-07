@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { cp, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -14,6 +14,10 @@ const ENTRY = "process.stderr.write('built')\n"
 
 const withEntries = (entries: Record<string, string>): string =>
   JSON.stringify({ ...NO_SERVER_PACKAGE, mcpKit: { entries } })
+
+// A server package that depends on `dep` and declares it external.
+const withExternal = (external: string[], dependencies: Record<string, string> = { dep: '1.0.0' }): string =>
+  JSON.stringify({ ...VALID_PACKAGE, dependencies, mcpKit: { external } })
 
 // A package folder outside the kit, so nothing resolves from the kit's own node_modules; `files` maps relative paths to
 // their content.
@@ -137,6 +141,42 @@ describe('[build] buildPackage - the package layout', () => {
       'must be an environment variable name',
     ],
     [
+      'an external name that is not a dependency',
+      { 'package.json': withExternal(['dep'], {}), 'src/cli.ts': ENTRY },
+      'mcpKit.external names dep, which is not in package.json dependencies',
+    ],
+    [
+      'an external name declared twice',
+      { 'package.json': withExternal(['dep', 'dep']), 'src/cli.ts': ENTRY },
+      'mcpKit.external names dep twice',
+    ],
+    [
+      'external packages for a package that bundles nothing under dist/',
+      {
+        'package.json': JSON.stringify({
+          ...NO_SERVER_PACKAGE,
+          dependencies: { dep: '1.0.0' },
+          mcpKit: { external: ['dep'] },
+        }),
+      },
+      'mcpKit.external ships packages for the bundles under dist/, and this package builds none',
+    ],
+    [
+      'an external package that is not installed',
+      { 'package.json': withExternal(['dep']), 'src/cli.ts': ENTRY },
+      'mcpKit.external needs dep for package.json, and it is not installed beside',
+    ],
+    [
+      'an external package that needs zod, which the bundle holds already',
+      {
+        'package.json': withExternal(['dep']),
+        'src/cli.ts': ENTRY,
+        'node_modules/dep/package.json': JSON.stringify({ name: 'dep', dependencies: { zod: '4.0.0' } }),
+        'node_modules/zod/package.json': JSON.stringify({ name: 'zod' }),
+      },
+      'mcpKit.external would ship zod (needed by dep) in dist/node_modules/',
+    ],
+    [
       'HOME among the declared variables',
       { 'package.json': JSON.stringify({ ...VALID_PACKAGE, mcpKit: { env: { HOME: '/tmp' } } }), 'src/cli.ts': ENTRY },
       'may not be HOME',
@@ -185,6 +225,43 @@ describe('[build] buildPackage - the package layout', () => {
     expect(await readFile(join(root, 'dist', 'package.json'), 'utf8')).toBe('{"type":"module"}\n')
     expect(await readFile(join(root, 'hooks', 'package.json'), 'utf8')).toBe('{"type":"module"}\n')
     expect(await statIfPresent(join(root, 'dist', 'cli.js'))).toBeUndefined()
+  })
+
+  it('should leave an external package out of the bundle and ship it with its dependencies so a staged copy runs', async () => {
+    // Arrange - dep is linked into node_modules/ as pnpm links it, reads a file of its own install folder as Playwright
+    // does, needs leaf (installed beside it in pnpm's store) and absent (optional, not installed)
+    const store = 'node_modules/.pnpm/dep@1.0.0/node_modules'
+    const root = await packageWith({
+      'package.json': withExternal(['dep']),
+      'src/cli.ts': "import { word } from 'dep'\n\nprocess.stdout.write(word)\n",
+      [`${store}/dep/package.json`]: JSON.stringify({
+        name: 'dep',
+        main: 'index.js',
+        dependencies: { leaf: '1.0.0' },
+        optionalDependencies: { absent: '1.0.0' },
+      }),
+      [`${store}/dep/index.js`]:
+        "const { readFileSync } = require('node:fs')\n" +
+        "exports.word = readFileSync(require('node:path').join(__dirname, 'word.txt'), 'utf8') + require('leaf')\n",
+      [`${store}/dep/word.txt`]: 'shipped ',
+      [`${store}/leaf/package.json`]: JSON.stringify({ name: 'leaf', main: 'index.js' }),
+      [`${store}/leaf/index.js`]: "module.exports = 'with leaf'\n",
+    })
+
+    await symlink(join(root, store, 'dep'), join(root, 'node_modules', 'dep'))
+    const staged = await packageWith({})
+
+    // Act
+    await buildPackage(root)
+    await cp(join(root, 'dist'), join(staged, 'dist'), { recursive: true })
+
+    // Assert
+    const output = execFileSync(process.execPath, [join(staged, 'dist', 'cli.js')], { encoding: 'utf8' })
+
+    expect(output).toBe('shipped with leaf')
+    expect(await readFile(join(root, 'dist', 'cli.js'), 'utf8')).not.toContain('word.txt')
+    expect((await readdir(join(root, 'dist', 'node_modules'))).sort()).toStrictEqual(['dep', 'leaf'])
+    expect((await lstat(join(root, 'dist', 'node_modules', 'dep'))).isDirectory()).toBe(true)
   })
 
   it('should write dist/package.json declaring the bundle an ES module', async () => {
