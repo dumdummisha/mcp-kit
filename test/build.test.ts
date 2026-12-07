@@ -421,4 +421,19 @@ describe('[build] writeLaunchDescriptor', () => {
       tools: ['fixture_echo'],
     })
   })
+
+  it('should fail, writing nothing, when the built server writes a line to stdout that is not a protocol message', async () => {
+    // Arrange - a startup line before correct protocol replies, which the SDK client skips
+    const { root } = await builtServer("console.log('ready')\nserve()")
+
+    // Act
+    const attempt = writeLaunchDescriptor(root)
+
+    // Assert
+    await expect(attempt).rejects.toThrow(
+      'Listing the tools of the built server dist/cli.js failed: The server wrote a line to stdout that is not a ' +
+        'JSON-RPC message, starting "ready"'
+    )
+    expect(await statIfPresent(join(root, 'dist', 'launch.json'))).toBeUndefined()
+  })
 })

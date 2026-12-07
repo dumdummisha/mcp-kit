@@ -13,6 +13,7 @@ export interface IStdioServer {
     client: Client;
     exited: Promise<[number | null, NodeJS.Signals | null]>;
     home: string;
+    strayOutput: Promise<never>;
 }
 export declare const startStdioServer: ({ executable, args, cwd, env }: IStdioServerOptions, onCleanup: CleanupRegistrar) => Promise<IStdioServer>;
 export declare const stagePackage: (root: string, onCleanup: CleanupRegistrar) => Promise<string>;

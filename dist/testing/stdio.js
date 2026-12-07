@@ -4,10 +4,14 @@ import { cp, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/client';
+import { deserializeMessage } from '@modelcontextprotocol/server';
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { statIfPresent } from '../fs.js';
-// Starts a built server over real stdio and connects an SDK client with 'auto' negotiation, which catches stdout
-// pollution, a missing shebang or mode and startup errors. The child gets a private HOME, so it never reads or writes
+// How much of a stray stdout line an error quotes: one 80-column terminal line, so the message stays readable.
+const LINE_START_CHARS = 80;
+// Starts a built server over real stdio and connects an SDK client with 'auto' negotiation, which catches a missing
+// shebang or mode and startup errors; a line on stdout that is not a protocol message before the client connects
+// rejects the start, and one after it rejects strayOutput. The child gets a private HOME, so it never reads or writes
 // the user's own state. A child that cannot be started rejects at once. The teardown, registered before the folder
 // exists, kills a child still running and then always removes HOME.
 export const startStdioServer = async ({ executable, args = [], cwd, env = {} }, onCleanup) => {
@@ -44,10 +48,33 @@ export const startStdioServer = async ({ executable, args = [], cwd, env = {} },
     await once(child, 'spawn');
     // The SDK's stdio framing is the same in both directions, so its stdio transport over the child's pipes connects
     // the client while the test keeps the child process and its exit status.
+    // Watched from the same tick the client starts reading, so both see every line.
+    const strayOutput = watchProtocolOutput(child.stdout);
+    // A test that never reads strayOutput leaves it unread; its rejection is still there for one that reads it.
+    void strayOutput.catch(() => undefined);
     const client = new Client({ name: 'smoke', version: '1.0.0' }, { versionNegotiation: { mode: 'auto' } });
-    await client.connect(new StdioServerTransport(child.stdout, child.stdin));
-    return { child, client, exited, home };
+    await Promise.race([client.connect(new StdioServerTransport(child.stdout, child.stdin)), strayOutput]);
+    return { child, client, exited, home, strayOutput };
 };
+// Splits stdout into lines as the SDK's stdio framing does (newline-delimited, a trailing carriage return dropped) and
+// rejects at the first line that does not parse as a JSON-RPC message.
+const watchProtocolOutput = (stdout) => new Promise((_, reject) => {
+    let pending = Buffer.alloc(0);
+    stdout.on('data', (chunk) => {
+        pending = Buffer.concat([pending, chunk]);
+        for (let end = pending.indexOf('\n'); end !== -1; end = pending.indexOf('\n')) {
+            const line = pending.toString('utf8', 0, end).replace(/\r$/u, '');
+            pending = pending.subarray(end + 1);
+            try {
+                deserializeMessage(line);
+            }
+            catch {
+                reject(new Error(`The server wrote a line to stdout that is not a JSON-RPC message, starting ` +
+                    `${JSON.stringify(line.slice(0, LINE_START_CHARS))}; stdout carries only MCP messages, so log to stderr`));
+            }
+        }
+    });
+});
 // The parts of the layout (C1) a package ships, each optional: a package with no server and no bundle has no dist/.
 const SHIPPED_PARTS = ['dist', 'skills', 'hooks', 'mcp.json'];
 // What a package runs from: the shipped parts it has, copied without the sources or node_modules into a temporary

@@ -154,12 +154,12 @@ const listBuiltTools = async (root, args, env) => {
     const cleanups = [];
     let timer;
     const listing = (async () => {
-        const { child, client, exited } = await startStdioServer({ executable: process.execPath, args, cwd: root, env }, (cleanup) => cleanups.unshift(cleanup));
-        const { tools } = await client.listTools();
+        const { child, client, exited, strayOutput } = await startStdioServer({ executable: process.execPath, args, cwd: root, env }, (cleanup) => cleanups.unshift(cleanup));
+        const { tools } = await Promise.race([client.listTools(), strayOutput]);
         // Ending stdin asks the server to stop as OpenCode and Antigravity do, so its shutdown runs; the client's transport
         // closes once the server's stdout ends, and a server still running after the grace is killed by the teardown.
         child.stdin.end();
-        await Promise.race([exited, sleep(SHUTDOWN_GRACE_MS)]);
+        await Promise.race([exited, sleep(SHUTDOWN_GRACE_MS), strayOutput]);
         return tools.map(({ name }) => name);
     })();
     const expired = new Promise((_, reject) => {
