@@ -2,6 +2,18 @@ export { type IGoogleBrowser, mockGoogleBrowser, mockOpeningBrowser } from './br
 export { admitExecutable } from './executable.js'
 export { type CleanupRegistrar, connectInMemory, type IInMemoryOptions } from './in-memory.js'
 export { boundPort, type ISilentListener, listenSilently } from './listeners.js'
+export {
+  createCliStubs,
+  ECHO_CLAUDE,
+  ECHO_OPENCODE,
+  FAILING,
+  FRAME_FFMPEG,
+  HANGING,
+  type ICliStubs,
+  PNG_BYTES,
+  SHORT_VIDEO_FFPROBE,
+  type StubbedProgram,
+} from './media-cli-stubs.js'
 export { type IOwnedStart, OPEN_WATCHDOG_MS, ownStart } from './owned-start.js'
 export {
   isProcessRunning,
