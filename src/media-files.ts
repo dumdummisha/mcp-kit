@@ -35,38 +35,43 @@ export const resolveLocalPath = (path: string, directory: string | undefined): s
   return resolve(directory, path)
 }
 
-// The bytes at a URL and the file extension `toExtension` gives them from the URL and the response's content type.
+// The bytes at a URL and the file extension `toExtension` gives them from the URL and the response's content type. Every
+// message names the URL as downloadLabel gives it, and `toExtension` gets that form too, since its errors name it.
 export const download = (
   url: string,
   kind: MediaKind,
   signal: AbortSignal | undefined,
   toExtension: (url: string, contentType: string | null) => string
-): Promise<{ buffer: Buffer; extension: string }> =>
-  fetchWithDeadline(
+): Promise<{ buffer: Buffer; extension: string }> => {
+  const named = downloadLabel(url)
+
+  return fetchWithDeadline(
     url,
     { redirect: 'follow', headers: { 'User-Agent': DOWNLOAD_USER_AGENT } },
-    { label: `${kind} download from "${downloadLabel(url)}"`, timeoutMs: DOWNLOAD_TIMEOUT_MS[kind], signal },
+    { label: `${kind} download from "${named}"`, timeoutMs: DOWNLOAD_TIMEOUT_MS[kind], signal },
     async (response) => {
       if (!response.ok) {
         throw new ToolError(
-          `${kind} host returned ${response.status} ${response.statusText} for "${url}".`,
+          `${kind} host returned ${response.status} ${response.statusText} for "${named}".`,
           statusErrorCode(response.status)
         )
       }
 
-      const extension = toExtension(url, response.headers.get('content-type'))
+      const extension = toExtension(named, response.headers.get('content-type'))
       const buffer = Buffer.from(await response.arrayBuffer())
 
       if (buffer.length === 0) {
-        throw new ToolError(`Downloaded ${kind.toLowerCase()} from "${url}" was empty.`, 'EXTERNAL_API_ERROR')
+        throw new ToolError(`Downloaded ${kind.toLowerCase()} from "${named}" was empty.`, 'EXTERNAL_API_ERROR')
       }
 
       return { buffer, extension }
     }
   )
+}
 
-// The URL a download's timeout, cancel and connection errors name: without the query string and fragment, where a signed
-// URL carries its credentials, and without any user info, since the message reaches the calling model.
+// The URL a download's messages name: without the query string and fragment, where a signed URL carries its
+// credentials, and without any user info, since the message reaches the calling model. A redirect is named by the URL
+// the caller gave, in this form.
 const downloadLabel = (url: string): string => {
   const { origin, pathname } = new URL(url)
 

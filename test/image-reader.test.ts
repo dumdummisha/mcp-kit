@@ -199,6 +199,62 @@ describe('[image-reader] readImage - downloads', () => {
       message: `Image download from "http://127.0.0.1:${port}/attachment.png" was cancelled.`,
     })
   })
+
+  it.for([
+    {
+      path: '/forbidden.png',
+      code: 'FORBIDDEN',
+      message: (origin: string) => `Image host returned 403 Forbidden for "${origin}/forbidden.png".`,
+    },
+    {
+      path: '/moved.png',
+      code: 'FORBIDDEN',
+      message: (origin: string) => `Image host returned 403 Forbidden for "${origin}/moved.png".`,
+    },
+    {
+      path: '/empty.png',
+      code: 'EXTERNAL_API_ERROR',
+      message: (origin: string) => `Downloaded image from "${origin}/empty.png" was empty.`,
+    },
+    {
+      path: '/notes',
+      code: 'VALIDATION_ERROR',
+      message: (origin: string) =>
+        `Could not determine a supported image type for "${origin}/notes" (url extension "(none)", content-type ` +
+        '"text/plain"). Supported: .png, .jpg, .gif, .webp, .bmp, .svg, .jpeg.',
+    },
+  ])('should name the URL without the query string and fragment when $path fails', async ({ path, code, message }) => {
+    // Arrange - a host that refuses, redirects to the refusal, sends nothing, or sends no image type
+    const server = createServer((request, response) => {
+      const routes: Record<string, () => void> = {
+        '/forbidden.png': () => response.writeHead(403).end('no'),
+        '/moved.png': () => response.writeHead(302, { location: '/forbidden.png?X-Signature=other-token' }).end(),
+        '/empty.png': () => response.writeHead(200, { 'content-type': 'image/png' }).end(),
+        '/notes': () => response.writeHead(200, { 'content-type': 'text/plain' }).end('text'),
+      }
+      routes[new URL(request.url ?? '/', 'http://host').pathname]?.()
+    })
+    server.listen(0, '127.0.0.1')
+    const origin = `http://127.0.0.1:${await boundPort(server)}`
+    onTestFinished(() => new Promise<void>((resolve) => server.close(() => resolve())))
+
+    // Act
+    const attempt = readImage({ ...VISION, source: `${origin}${path}?X-Signature=secret-token#page=2` })
+
+    // Assert
+    await expect(attempt).rejects.toMatchObject({ code, message: message(origin) })
+  })
+
+  it('should name a URL with user info that fetch refuses without the user info, query or fetch message', async () => {
+    // Act
+    const attempt = readImage({ ...VISION, source: 'http://user:secret-password@127.0.0.1:9/a.png?X-Signature=token' })
+
+    // Assert
+    await expect(attempt).rejects.toMatchObject({
+      code: 'CONNECTION_ERROR',
+      message: 'Image download from "http://127.0.0.1:9/a.png" could not connect.',
+    })
+  })
 })
 
 describe('[image-reader] Sources the reader refuses', () => {

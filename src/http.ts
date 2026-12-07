@@ -33,10 +33,7 @@ export const fetchWithDeadline = async <TResult>(
   try {
     response = await fetch(url, { ...init, signal: combined })
   } catch (error) {
-    throw (
-      cancellationError(label, combined, deadline, error) ??
-      new ToolError(`${label} could not connect: ${errorMessage(error)}`, 'CONNECTION_ERROR', { cause: error })
-    )
+    throw cancellationError(label, combined, deadline, error) ?? connectionError(label, url, error)
   }
 
   try {
@@ -83,4 +80,13 @@ const cancellationError = (
   }
 
   return new ToolError(`${label} was cancelled.`, 'ABORTED', { cause: error })
+}
+
+// Node's fetch rejects a URL it cannot take (one with user info, one it cannot parse) with a message that quotes the
+// whole URL, so that text is left out: the label names the request.
+const connectionError = (label: string, url: string | URL, error: unknown): ToolError => {
+  const detail = errorMessage(error)
+  const message = detail.includes(String(url)) ? `${label} could not connect.` : `${label} could not connect: ${detail}`
+
+  return new ToolError(message, 'CONNECTION_ERROR', { cause: error })
 }
