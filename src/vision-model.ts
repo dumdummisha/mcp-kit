@@ -39,11 +39,21 @@ export const clientName = (ctx: ServerContext): string | undefined => {
 }
 
 // The model and effort of a read: those the tool call names, else the calling client's default. A client with no
-// default must name the model; the read is refused rather than run on a model its user may not have.
+// default must name the model; the read is refused rather than run on a model its user may not have. A named model
+// that is empty or blank names nothing and is refused too.
 export const visionModel = (
   { model, variant }: { readonly model?: string; readonly variant?: string },
   client: string | undefined
 ): IVisionModel => {
+  if (model?.trim() === '') {
+    throw new ToolError(
+      `\`model\` is empty. Name a Claude model such as claude-haiku-5-5, read through Claude Code, or a provider/model ` +
+        `id OpenCode serves, such as openai/gpt-6-astra; or leave \`model\` out where the client has a default ` +
+        `(${VISION_DEFAULTS_DESCRIPTION}).`,
+      'VALIDATION_ERROR'
+    )
+  }
+
   const resolved = model ?? (client === undefined ? undefined : VISION_CLIENTS.get(client)?.model)
 
   if (resolved === undefined) {

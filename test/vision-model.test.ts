@@ -55,6 +55,13 @@ describe('[vision-model] visionModel', () => {
     }
   )
 
+  it.for(['', ' \t'])('should refuse a named model %j that is empty or blank', (model) => {
+    // Act & Assert
+    expect(() => visionModel({ model }, 'claude-code')).toThrow(
+      expect.objectContaining({ code: 'VALIDATION_ERROR', message: expect.stringMatching(/^`model` is empty\./u) })
+    )
+  })
+
   it('should state the defaults for a tool description', () => {
     // Act & Assert
     expect(VISION_DEFAULTS_DESCRIPTION).toBe('claude-haiku-5-5 in Claude Code, openai/gpt-6-astra in OpenCode')
