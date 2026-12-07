@@ -47,12 +47,19 @@ export const readImage = async (request) => {
 };
 // Image bytes a caller already holds, with the extension of their type (IMAGE_MIME_TO_EXTENSION): written to a private
 // temporary folder for the vision call and removed with it, so the bytes never persist. `source` names where they
-// came from in the result.
-export const readImageBytes = (bytes, extension, request) => withWorkDir(async (workDir) => {
-    const path = join(workDir, `source${extension}`);
-    writeFileSync(path, bytes);
-    return { source: request.source, model: request.model, reply: await describeImages([path], request, workDir) };
-});
+// came from in the result. An extension outside that set is refused before anything is written, since it is part of
+// the file's path. Async, so the refusal rejects like every other failure.
+export const readImageBytes = async (bytes, extension, request) => {
+    if (!SUPPORTED_IMAGE_EXTENSIONS.includes(extension)) {
+        throw new ToolError(`Unsupported image extension "${extension}" for "${request.source}". ` +
+            `Supported: ${SUPPORTED_IMAGE_EXTENSIONS.join(', ')}.`, 'VALIDATION_ERROR');
+    }
+    return await withWorkDir(async (workDir) => {
+        const path = join(workDir, `source${extension}`);
+        writeFileSync(path, bytes);
+        return { source: request.source, model: request.model, reply: await describeImages([path], request, workDir) };
+    });
+};
 // Several images in one vision call, which sees them in this order. The paths are absolute. Async, so a refused path
 // rejects like every other failure.
 export const readImages = async (paths, request) => {

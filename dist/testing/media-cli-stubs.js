@@ -3,22 +3,22 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } f
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+// The programs the model call and the media readers start.
+const STUBBED_PROGRAMS = ['claude', 'opencode', 'ffmpeg', 'ffprobe'];
 // A 1x1 PNG: small enough that a vision call sends it as it is.
 const PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
 export const PNG_BYTES = Buffer.from(PNG_BASE64, 'base64');
-// The session id ECHO_OPENCODE's run reports.
-export const STUB_OPENCODE_SESSION = 'ses_mcp_kit_stub';
 // claude: replies with the stdin user message it read, whose image blocks carry the media type the call declared.
 export const ECHO_CLAUDE = `let input = ''
 process.stdin.on('data', (chunk) => { input += chunk })
 process.stdin.on('end', () => {
   process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: input.trim() }) + '\\n')
 })`;
-// opencode: a run replies with the arguments it was started with, the --file paths among them, in a session it names;
-// a session delete exits 0.
+// opencode: a run replies with the arguments it was started with, the --file paths among them, in the session its
+// --session names; a session delete exits 0.
 export const ECHO_OPENCODE = `const args = process.argv.slice(2)
 if (args[0] === 'run') {
-  const event = { type: 'text', sessionID: ${JSON.stringify(STUB_OPENCODE_SESSION)}, part: { text: JSON.stringify(args) } }
+  const event = { type: 'text', sessionID: args[args.indexOf('--session') + 1], part: { text: JSON.stringify(args) } }
   process.stdout.write(JSON.stringify(event) + '\\n')
 }`;
 // ffprobe of a 0.1 s video, which is sampled as one frame.
@@ -29,11 +29,18 @@ export const FAILING = `process.stderr.write('stub failure')
 process.exit(1)`;
 // Runs until the caller's abort kills it.
 export const HANGING = `setTimeout(() => {}, 60_000)`;
+// Whether a set of fakes holds child_process.execFile now: one set at a time, since each restores the execFile it found.
+let areInstalled = false;
 // Replaces child_process.execFile until the cleanup restores it, as the fake browsers do: syncBuiltinESMExports
 // carries the replacement to every `import { execFile }` binding, the kit's runSubprocess included. A stubbed program
 // runs as `node <script>` with the options it was given, so no new executable is written and its first start is not
-// slowed by the system's check of a new file; every other command runs as it would.
+// slowed by the system's check of a new file. A stubbed program with no fake fails rather than start the real one (a
+// model call on the user's account, or ffmpeg); every other command runs as it would.
 export const createCliStubs = (onCleanup) => {
+    if (areInstalled) {
+        throw new Error('The media fakes are already installed in this process; use the ICliStubs that createCliStubs returned, since a ' +
+            'second set would restore the real programs, or the first set, while the other is still in use.');
+    }
     const dir = mkdtempSync(join(tmpdir(), 'mcp-kit-cli-stubs-'));
     const scripts = new Map();
     const { execFile } = childProcess;
@@ -41,6 +48,10 @@ export const createCliStubs = (onCleanup) => {
     const fake = (command, args, options, callback) => {
         const script = scripts.get(command);
         if (script === undefined) {
+            if (isStubbedProgram(command)) {
+                throw new Error(`${command} has no fake in this test: install one or remove it through createCliStubs; the real ${command} ` +
+                    'does not run under the fakes.');
+            }
             return execFile(command, args, options, callback);
         }
         return script === null
@@ -49,9 +60,11 @@ export const createCliStubs = (onCleanup) => {
     };
     Object.assign(childProcess, { execFile: fake });
     syncBuiltinESMExports();
+    areInstalled = true;
     onCleanup(async () => {
         Object.assign(childProcess, { execFile });
         syncBuiltinESMExports();
+        areInstalled = false;
         rmSync(dir, { recursive: true, force: true });
     });
     return {
@@ -73,6 +86,7 @@ export const createCliStubs = (onCleanup) => {
         whenCalled: (program, running) => untilExists(dir, callsPath(program), running),
     };
 };
+const isStubbedProgram = (command) => STUBBED_PROGRAMS.includes(command);
 // Waits on the folder's change events, never on a timer, so it also works on a mocked clock.
 const untilExists = (dir, path, running) => new Promise((resolve, reject) => {
     let isSettled = false;

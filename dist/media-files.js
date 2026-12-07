@@ -25,7 +25,7 @@ export const resolveLocalPath = (path, directory) => {
     return resolve(directory, path);
 };
 // The bytes at a URL and the file extension `toExtension` gives them from the URL and the response's content type.
-export const download = (url, kind, signal, toExtension) => fetchWithDeadline(url, { redirect: 'follow', headers: { 'User-Agent': DOWNLOAD_USER_AGENT } }, { label: `${kind} download from "${url}"`, timeoutMs: DOWNLOAD_TIMEOUT_MS[kind], signal }, async (response) => {
+export const download = (url, kind, signal, toExtension) => fetchWithDeadline(url, { redirect: 'follow', headers: { 'User-Agent': DOWNLOAD_USER_AGENT } }, { label: `${kind} download from "${downloadLabel(url)}"`, timeoutMs: DOWNLOAD_TIMEOUT_MS[kind], signal }, async (response) => {
     if (!response.ok) {
         throw new ToolError(`${kind} host returned ${response.status} ${response.statusText} for "${url}".`, statusErrorCode(response.status));
     }
@@ -36,6 +36,12 @@ export const download = (url, kind, signal, toExtension) => fetchWithDeadline(ur
     }
     return { buffer, extension };
 });
+// The URL a download's timeout, cancel and connection errors name: without the query string and fragment, where a signed
+// URL carries its credentials, and without any user info, since the message reaches the calling model.
+const downloadLabel = (url) => {
+    const { origin, pathname } = new URL(url);
+    return `${origin}${pathname}`;
+};
 // A fresh folder in the system's temporary folder, readable by the user only, since what goes in it (an attachment, the
 // frames of a video) may be private. The caller removes it with removeTempPath.
 export const createWorkDir = (prefix) => {

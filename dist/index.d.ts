@@ -23,5 +23,5 @@ export { loadServedSkills, skillsDirectory } from './skills.js';
 export { assertMigrationsNumbered, assertSupportedSchema, type ISqliteMigration, migrateSqlite, rollBackOpenTransaction, } from './sqlite-migrations.js';
 export { type IRunSubprocessOptions, type ISubprocessResult, runSubprocess, stderrDetail } from './subprocess.js';
 export { hasContent, removeTempPath, tempPath } from './temp-file.js';
-export { DEFAULT_VIDEO_PROMPT, type IVideoReading, MAX_VIDEO_DURATION_SECONDS, readVideo, readVideoBytes, } from './video-reader.js';
+export { DEFAULT_VIDEO_PROMPT, type IVideoReading, MAX_FRAMES, MAX_FRAMES_PER_SECOND, MAX_VIDEO_DURATION_SECONDS, readVideo, readVideoBytes, } from './video-reader.js';
 export { clientName, type IVisionModel, VISION_DEFAULTS_DESCRIPTION, VISION_VARIANT, visionModel, } from './vision-model.js';

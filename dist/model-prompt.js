@@ -1,5 +1,7 @@
+import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { extname } from 'node:path';
+import { z } from 'zod';
 import { errorMessage, ToolError } from './errors.js';
 import { parseJsonLines } from './json-lines.js';
 import { Logger } from './logger.js';
@@ -19,9 +21,18 @@ const OPENCODE_NOT_FOUND_HINT = 'Install OpenCode (https://opencode.ai) and put 
 // an inline agent applies to that process alone, its `system` prompt takes effect and nothing is written to the user's
 // configuration. Every permission is denied, so the user's tools and MCP servers, which still load, stay out of reach.
 const TOOL_FREE_AGENT = 'mcp-kit-prompt';
+const OPENCODE_CONFIG_VARIABLE = 'OPENCODE_CONFIG_CONTENT';
+// The part of an inherited OPENCODE_CONFIG_CONTENT the call reads: the agents it adds its own beside. Every other key
+// passes through as it is.
+const INHERITED_CONFIG_SCHEMA = z.looseObject({ agents: z.record(z.string(), z.unknown()).optional() });
 // A bound on the cleanup that deletes a run's OpenCode session, so a hung opencode cannot hold the tool call: a delete
 // answered in 0.13 s on OpenCode 2.4.5 (measured), and this leaves room for a slow disk without waiting on a hang.
 const SESSION_DELETE_TIMEOUT_MS = 10_000;
+// `opencode run --session <id>` creates the session under that id when none has it, and an id must start with "ses"
+// (both measured on OpenCode 2.4.5), so the call knows its session before the process starts. Ten random bytes give the
+// measured form, as long as OpenCode's own ids, and leave a collision with another session out of reach.
+const SESSION_ID_PREFIX = 'ses_mcpkit';
+const SESSION_ID_RANDOM_BYTES = 10;
 // With the `claude-` prefix, lookalikes (claudette) and the bare word `claude` fail detection.
 const CLAUDE_MODEL_ALIASES = new Set(['fable', 'opus', 'sonnet', 'haiku']);
 // The image types the Messages API takes inline.
@@ -78,10 +89,12 @@ const runClaudePrompt = async ({ purpose, prompt, systemPrompt, model, variant, 
     return reply;
 };
 // --standalone runs a private server instead of the shared background service. OpenCode 2 has no --variant flag, so
-// the effort rides on the model reference. Positionals after a repeated --file parse as more files. The session id is
-// read from the events as they stream, so the session of a run that fails or is cancelled is deleted too.
+// the effort rides on the model reference. The prompt follows `--`, so no prompt text is read as an option (measured
+// on OpenCode 2.4.5). The run's session is the one this call names, so it is deleted however the run ends, even when it
+// is cancelled before OpenCode wrote a line, and no other session is.
 const runOpenCodePrompt = async ({ purpose, prompt, systemPrompt, model, variant, files = [], timeoutMs, signal, }) => {
-    let streamed = '';
+    const config = runConfig(systemPrompt);
+    const sessionId = `${SESSION_ID_PREFIX}${randomBytes(SESSION_ID_RANDOM_BYTES).toString('hex')}`;
     try {
         const { stdout, stderr, exitCode } = await runSubprocess({
             command: OPENCODE_PROGRAM,
@@ -90,21 +103,21 @@ const runOpenCodePrompt = async ({ purpose, prompt, systemPrompt, model, variant
                 '--standalone',
                 '--format',
                 'json',
-                prompt,
+                '--session',
+                sessionId,
                 '--model',
                 variant === undefined ? model : `${model}#${variant}`,
                 '--agent',
                 TOOL_FREE_AGENT,
                 ...files.flatMap((path) => ['--file', path]),
+                '--',
+                prompt,
             ],
-            env: { ...process.env, OPENCODE_CONFIG_CONTENT: toolFreeConfig(systemPrompt) },
+            env: { ...process.env, [OPENCODE_CONFIG_VARIABLE]: config },
             timeoutMs,
             label: OPENCODE_PROGRAM,
             notFoundHint: OPENCODE_NOT_FOUND_HINT,
             signal,
-            onStdout: (chunk) => {
-                streamed += chunk;
-            },
         });
         if (exitCode !== 0) {
             throw new ToolError(`${purpose} subprocess exited with code ${exitCode}. ${openCodeErrorDetail(stdout, stderr)}`, 'EXTERNAL_API_ERROR');
@@ -116,25 +129,47 @@ const runOpenCodePrompt = async ({ purpose, prompt, systemPrompt, model, variant
         return reply;
     }
     finally {
-        await deleteSession(sessionIdIn(streamed));
+        await deleteSession(sessionId);
     }
 };
-const toolFreeConfig = (systemPrompt) => JSON.stringify({
-    agents: {
-        [TOOL_FREE_AGENT]: {
-            description: 'Answers one prompt with no tools',
-            mode: 'primary',
-            system: systemPrompt,
-            permissions: [{ action: '*', resource: '*', effect: 'deny' }],
+// The server's own OPENCODE_CONFIG_CONTENT (a custom model, a disabled MCP server) with the tool-free agent added: it is
+// the last configuration source OpenCode reads, so a value the server was started with is kept, and only an agent of
+// the same name is replaced.
+const runConfig = (systemPrompt) => {
+    const inherited = process.env[OPENCODE_CONFIG_VARIABLE];
+    const config = inherited === undefined ? {} : parseInheritedConfig(inherited);
+    return JSON.stringify({
+        ...config,
+        agents: {
+            ...config.agents,
+            [TOOL_FREE_AGENT]: {
+                description: 'Answers one prompt with no tools',
+                mode: 'primary',
+                system: systemPrompt,
+                permissions: [{ action: '*', resource: '*', effect: 'deny' }],
+            },
         },
-    },
-});
-const sessionIdIn = (stdout) => parseJsonLines(stdout).flatMap(({ sessionID }) => typeof sessionID === 'string' ? [sessionID] : [])[0];
-// A cleanup: a delete that fails is logged, not thrown, so the reply the caller already has is not lost to it.
-const deleteSession = async (sessionId) => {
-    if (sessionId === undefined) {
-        return;
+    });
+};
+const parseInheritedConfig = (inherited) => {
+    let value;
+    try {
+        value = JSON.parse(inherited);
     }
+    catch (error) {
+        throw new ToolError(`${OPENCODE_CONFIG_VARIABLE} in the server's environment is not valid JSON: ${errorMessage(error)}`, 'VALIDATION_ERROR');
+    }
+    const parsed = INHERITED_CONFIG_SCHEMA.safeParse(value);
+    if (!parsed.success) {
+        throw new ToolError(`${OPENCODE_CONFIG_VARIABLE} in the server's environment must be a JSON object whose agents, if any, are an ` +
+            `object:\n${z.prettifyError(parsed.error)}`, 'VALIDATION_ERROR');
+    }
+    return parsed.data;
+};
+// A cleanup: a delete that fails is logged, not thrown, so the reply the caller already has is not lost to it. A run
+// stopped before OpenCode created the session leaves nothing to delete, and its delete is refused as "Session not
+// found" (measured), which is logged like any other refusal.
+const deleteSession = async (sessionId) => {
     try {
         const { exitCode, stderr } = await runSubprocess({
             command: OPENCODE_PROGRAM,
