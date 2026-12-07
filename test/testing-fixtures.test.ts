@@ -113,10 +113,11 @@ describe('[testing] createCliStubs', () => {
   })
 })
 
-describe('[testing] fake browsers', () => {
+describe('[testing] fakes of execFile', () => {
   it.for([
     ['mockOpeningBrowser', mockOpeningBrowser],
     ['mockGoogleBrowser', mockGoogleBrowser],
+    ['createCliStubs', createCliStubs],
   ] as const)('should let %s pass other commands to the real execFile', async ([, mock]) => {
     // Arrange - the private files run /bin/ls through execFile, callback and promisified forms both
     const path = join(await fixtureRoot(), 'state', 'token.json')
@@ -130,6 +131,71 @@ describe('[testing] fake browsers', () => {
     expect(ran).toStrictEqual({ stdout: '', stderr: '', exitCode: 0 })
     expect(await readPrivateFile(path, { signal: AbortSignal.timeout(SUBPROCESS_TIMEOUT_MS) })).toBe('secret')
   })
+
+  it.for(['browser first', 'media fakes first'] as const)(
+    'should let a fake browser and the media fakes answer their own commands together, %s',
+    async (order) => {
+      // Arrange
+      const path = join(await fixtureRoot(), 'state', 'token.json')
+      const installBrowser = (): { readonly opened: string[] } => mockOpeningBrowser(onTestFinished)
+      const browser = order === 'browser first' ? installBrowser() : undefined
+      const stubs = createCliStubs(onTestFinished)
+      const { opened } = browser ?? installBrowser()
+      stubs.install('ffprobe', SHORT_VIDEO_FFPROBE)
+
+      // Act
+      const browserRun = await runSubprocess({
+        command: BROWSER_COMMAND,
+        args: ['https://example.com'],
+        timeoutMs: SUBPROCESS_TIMEOUT_MS,
+        label: BROWSER_COMMAND,
+      })
+      const probe = await runSubprocess({ command: 'ffprobe', args: [], timeoutMs: FAKE_TIMEOUT_MS, label: 'ffprobe' })
+      await writePrivateFile(path, 'secret', { signal: AbortSignal.timeout(SUBPROCESS_TIMEOUT_MS) })
+
+      // Assert
+      expect(browserRun.exitCode).toBe(0)
+      expect(opened).toStrictEqual(['https://example.com'])
+      expect(JSON.parse(probe.stdout)).toStrictEqual({ streams: [], format: { duration: '0.1' } })
+      expect(await readPrivateFile(path, { signal: AbortSignal.timeout(SUBPROCESS_TIMEOUT_MS) })).toBe('secret')
+    }
+  )
+
+  it.for(['in install order', 'in reverse order'] as const)(
+    'should keep the other fake until its own cleanup and restore the real execFile after both, cleaned up %s',
+    async (order) => {
+      // Arrange - each fake's cleanups are run by hand, in the order under test
+      const real = childProcess.execFile
+      const browserCleanups: (() => Promise<void>)[] = []
+      const stubCleanups: (() => Promise<void>)[] = []
+      onTestFinished(async () => {
+        await Promise.all([...browserCleanups, ...stubCleanups].map((cleanup) => cleanup()))
+      })
+      mockOpeningBrowser((cleanup) => browserCleanups.push(cleanup))
+      const stubs = createCliStubs((cleanup) => stubCleanups.push(cleanup))
+      stubs.install('ffprobe', SHORT_VIDEO_FFPROBE)
+      const [first, second] =
+        order === 'in install order' ? [browserCleanups, stubCleanups] : [stubCleanups, browserCleanups]
+
+      // Act - the first fake's cleanup, a call to the other fake's command, then the other cleanup
+      await Promise.all(first.splice(0).map((cleanup) => cleanup()))
+      const remaining =
+        second === stubCleanups
+          ? runSubprocess({ command: 'ffprobe', args: [], timeoutMs: FAKE_TIMEOUT_MS, label: 'ffprobe' })
+          : runSubprocess({
+              command: BROWSER_COMMAND,
+              args: ['https://example.com'],
+              timeoutMs: SUBPROCESS_TIMEOUT_MS,
+              label: BROWSER_COMMAND,
+            })
+      const remainingRun = await remaining
+      await Promise.all(second.splice(0).map((cleanup) => cleanup()))
+
+      // Assert - the fake left after the first cleanup still answered, and the last cleanup restored the real execFile
+      expect(remainingRun.exitCode).toBe(0)
+      expect(childProcess.execFile).toBe(real)
+    }
+  )
 
   it('should still refuse the browser command without exactly one URL', async () => {
     // Arrange

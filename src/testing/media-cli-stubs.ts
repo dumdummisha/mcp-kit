@@ -1,9 +1,10 @@
-import childProcess, { type ExecFileException, type ExecFileOptionsWithStringEncoding } from 'node:child_process'
+import { type ExecFileException, type ExecFileOptionsWithStringEncoding } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from 'node:fs'
-import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
+import { promisify } from 'node:util'
 
+import { installExecFileFake } from './exec-file-fakes.js'
 import { type CleanupRegistrar } from './in-memory.js'
 
 // The programs the model call and the media readers start.
@@ -57,41 +58,32 @@ process.exit(1)`
 // Runs until the caller's abort kills it.
 export const HANGING = `setTimeout(() => {}, 60_000)`
 
-// Whether a set of fakes holds child_process.execFile now: one set at a time, since each restores the execFile it found.
+// Whether a set of fakes is installed now: one set at a time, since two would both answer the four programs and only
+// the first would ever be asked.
 let areInstalled = false
 
-// Replaces child_process.execFile until the cleanup restores it, as the fake browsers do: syncBuiltinESMExports
-// carries the replacement to every `import { execFile }` binding, the kit's runSubprocess included. A stubbed program
-// runs as `node <script>` with the options it was given, so no new executable is written and its first start is not
-// slowed by the system's check of a new file. A stubbed program with no fake fails rather than start the real one (a
-// model call on the user's account, or ffmpeg); every other command runs as it would.
+// Answers the four programs until the cleanup, through the one execFile replacement the fake browsers share. A stubbed
+// program runs as `node <script>` with the options it was given, so no new executable is written and its first start
+// is not slowed by the system's check of a new file. A stubbed program with no fake fails rather than start the real
+// one (a model call on the user's account, or ffmpeg); every other command runs as it would.
 export const createCliStubs = (onCleanup: CleanupRegistrar): ICliStubs => {
   if (areInstalled) {
     throw new Error(
       'The media fakes are already installed in this process; use the ICliStubs that createCliStubs returned, since a ' +
-        'second set would restore the real programs, or the first set, while the other is still in use.'
+        'second set would never be asked while the first is in place.'
     )
   }
 
   const dir = mkdtempSync(join(tmpdir(), 'mcp-kit-cli-stubs-'))
   const scripts = new Map<StubbedProgram, string | null>()
-  const { execFile } = childProcess
   const callsPath = (program: StubbedProgram): string => join(dir, `${program}.calls`)
 
-  const fake = (
-    command: string,
-    args: readonly string[],
-    options: ExecFileOptionsWithStringEncoding,
-    callback: ExecFileCallback
-  ): childProcess.ChildProcess => {
+  // What starts in place of a stubbed program: its script under node, or a path that does not exist.
+  const replacement = (command: unknown, args: unknown): [string, string[]] => {
     // A path to one of the programs is the program too, so `/usr/local/bin/opencode` does not reach the real one.
-    const program = basename(command)
-
-    if (!isStubbedProgram(program)) {
-      return execFile(command, args, options, callback)
-    }
-
+    const program = basename(String(command)) as StubbedProgram
     const script = scripts.get(program)
+    const programArgs = Array.isArray(args) ? args.map(String) : []
 
     if (script === undefined) {
       throw new Error(
@@ -101,19 +93,27 @@ export const createCliStubs = (onCleanup: CleanupRegistrar): ICliStubs => {
     }
 
     return script === null
-      ? execFile(join(dir, `missing-${program}`), args, options, callback)
-      : execFile(process.execPath, [script, ...args], options, callback)
+      ? [join(dir, `missing-${program}`), programArgs]
+      : [process.execPath, [script, ...programArgs]]
   }
 
-  Object.assign(childProcess, { execFile: fake })
-  syncBuiltinESMExports()
   areInstalled = true
 
   onCleanup(async () => {
-    Object.assign(childProcess, { execFile })
-    syncBuiltinESMExports()
     areInstalled = false
     rmSync(dir, { recursive: true, force: true })
+  })
+
+  installExecFileFake(onCleanup, {
+    answers: (command) => typeof command === 'string' && isStubbedProgram(basename(command)),
+    run: ([command, args, options, callback], execFile) =>
+      execFile(
+        ...replacement(command, args),
+        options as ExecFileOptionsWithStringEncoding,
+        callback as ExecFileCallback
+      ),
+    runPromisified: ([command, args, options], execFile) =>
+      promisify(execFile)(...replacement(command, args), options as ExecFileOptionsWithStringEncoding),
   })
 
   return {

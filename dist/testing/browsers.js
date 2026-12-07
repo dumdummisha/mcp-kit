@@ -1,59 +1,43 @@
-import childProcess from 'node:child_process';
-import { syncBuiltinESMExports } from 'node:module';
-import { promisify } from 'node:util';
 import { BROWSER_COMMAND } from '../browser-login.js';
-// The fakes installed and not yet restored. One at a time: a second fake would save the first as the execFile to
-// restore, so whichever test finished first would restore the wrong one.
-const installedFakes = new WeakSet();
-// Replaces child_process.execFile for the browser command until the cleanup restores it: syncBuiltinESMExports carries
-// the replacement to every `import { execFile }` binding, the kit's runSubprocess included. Every other command goes to
-// the real execFile, so the code under test keeps the programs it runs itself (the private files' access list check,
-// /bin/ls); a browser command with anything but one URL throws, so no real browser opens while the fake is in place.
+import { installExecFileFake } from './exec-file-fakes.js';
+// Whether a fake browser is installed and not yet restored. One at a time: two would both answer the browser command,
+// and only the first would ever be asked.
+let isInstalled = false;
+// Answers the browser command until the cleanup, through the one execFile replacement the media fakes share. Every
+// other command goes to the real execFile, so the code under test keeps the programs it runs itself (the private files'
+// access list check, /bin/ls); a browser command with anything but one URL throws, so no real browser opens while the
+// fake is in place.
 const replaceBrowserCommand = (onCleanup, standIn) => {
-    const opened = [];
-    const { execFile } = childProcess;
-    if (installedFakes.has(execFile)) {
+    if (isInstalled) {
         throw new Error('A fake browser is already installed; install the next one after the test that holds it finished');
     }
-    const promisifiedExecFile = promisify(execFile);
+    const opened = [];
     const refusal = ([command, args]) => new Error(`The fake browser expected ${BROWSER_COMMAND} <url> with a callback, not ` +
         [command, ...(Array.isArray(args) ? args : [])].join(' '));
-    const fake = (...call) => {
-        const [command, args, options, callback] = call;
-        if (command !== BROWSER_COMMAND) {
-            return Reflect.apply(execFile, childProcess, call);
-        }
-        const url = Array.isArray(args) && args.length === 1 ? args[0] : undefined;
-        if (typeof url !== 'string' || typeof callback !== 'function') {
-            throw refusal(call);
-        }
-        opened.push(url);
-        return standIn(url, options, callback);
-    };
-    // The real execFile resolves promisify() with { stdout, stderr } through promisify.custom; the fake keeps that for the
-    // commands it passes through. The browser command is faked in its callback form only, the one runSubprocess uses.
-    Object.defineProperty(fake, promisify.custom, {
-        value: (...call) => {
-            if (call[0] === BROWSER_COMMAND) {
-                return Promise.reject(refusal(call));
-            }
-            return Reflect.apply(promisifiedExecFile, undefined, call);
-        },
-    });
-    installedFakes.add(fake);
-    Object.assign(childProcess, { execFile: fake });
-    syncBuiltinESMExports();
+    isInstalled = true;
     onCleanup(async () => {
-        Object.assign(childProcess, { execFile });
-        syncBuiltinESMExports();
+        isInstalled = false;
+    });
+    installExecFileFake(onCleanup, {
+        answers: (command) => command === BROWSER_COMMAND,
+        run: (call, execFile) => {
+            const [, args, options, callback] = call;
+            const url = Array.isArray(args) && args.length === 1 ? args[0] : undefined;
+            if (typeof url !== 'string' || typeof callback !== 'function') {
+                throw refusal(call);
+            }
+            opened.push(url);
+            return standIn(url, options, callback, execFile);
+        },
+        // The browser command is faked in its callback form only, the one runSubprocess uses.
+        runPromisified: (call) => Promise.reject(refusal(call)),
     });
     return opened;
 };
 // A browser command that opens and leaves the page waiting for the person: it records each URL it was given, loads
 // none, and exits 0, so a browser sign-in says it opened the browser and then waits. No real browser opens.
 export const mockOpeningBrowser = (onCleanup) => {
-    const { execFile } = childProcess;
-    const opened = replaceBrowserCommand(onCleanup, (_url, options, callback) => execFile(process.execPath, ['-e', ''], options, callback));
+    const opened = replaceBrowserCommand(onCleanup, (_url, options, callback, execFile) => execFile(process.execPath, ['-e', ''], options, callback));
     return { opened };
 };
 // The browser reads the authorization URL but contacts only its loopback redirect, never Google.
@@ -79,8 +63,7 @@ export const mockGoogleBrowser = (onCleanup, mode = 'success') => {
     // A failed browser also reaches the sign-in through the callback, so a test that awaits only the sign-in leaves
     // finished unread; its rejection is still there for a test that reads it.
     void finished.catch(() => undefined);
-    const { execFile } = childProcess;
-    const opened = replaceBrowserCommand(onCleanup, (url, options, callback) => execFile(process.execPath, ['-e', GOOGLE_BROWSER, url, mode], options, (error, stdout, stderr) => {
+    const opened = replaceBrowserCommand(onCleanup, (url, options, callback, execFile) => execFile(process.execPath, ['-e', GOOGLE_BROWSER, url, mode], options, (error, stdout, stderr) => {
         if (error === null) {
             answer(JSON.parse(stdout));
         }

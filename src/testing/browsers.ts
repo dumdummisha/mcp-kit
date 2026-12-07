@@ -1,36 +1,34 @@
 import childProcess, { type ExecFileException, type ExecFileOptionsWithStringEncoding } from 'node:child_process'
-import { syncBuiltinESMExports } from 'node:module'
-import { promisify } from 'node:util'
 
 import { BROWSER_COMMAND } from '../browser-login.js'
+import { installExecFileFake } from './exec-file-fakes.js'
 import { type CleanupRegistrar } from './in-memory.js'
 
 type ExecFileCallback = (error: ExecFileException | null, stdout: string, stderr: string) => void
 
-// Runs one browser URL in place of the browser command: the stand-in gets the URL and the options the sign-in passed.
+// Runs one browser URL in place of the browser command: the stand-in gets the URL, the options the sign-in passed and
+// the real execFile.
 type BrowserStandIn = (
   url: string,
   options: ExecFileOptionsWithStringEncoding,
-  callback: ExecFileCallback
+  callback: ExecFileCallback,
+  execFile: typeof childProcess.execFile
 ) => childProcess.ChildProcess
 
-// The fakes installed and not yet restored. One at a time: a second fake would save the first as the execFile to
-// restore, so whichever test finished first would restore the wrong one.
-const installedFakes = new WeakSet<object>()
+// Whether a fake browser is installed and not yet restored. One at a time: two would both answer the browser command,
+// and only the first would ever be asked.
+let isInstalled = false
 
-// Replaces child_process.execFile for the browser command until the cleanup restores it: syncBuiltinESMExports carries
-// the replacement to every `import { execFile }` binding, the kit's runSubprocess included. Every other command goes to
-// the real execFile, so the code under test keeps the programs it runs itself (the private files' access list check,
-// /bin/ls); a browser command with anything but one URL throws, so no real browser opens while the fake is in place.
+// Answers the browser command until the cleanup, through the one execFile replacement the media fakes share. Every
+// other command goes to the real execFile, so the code under test keeps the programs it runs itself (the private files'
+// access list check, /bin/ls); a browser command with anything but one URL throws, so no real browser opens while the
+// fake is in place.
 const replaceBrowserCommand = (onCleanup: CleanupRegistrar, standIn: BrowserStandIn): string[] => {
-  const opened: string[] = []
-  const { execFile } = childProcess
-
-  if (installedFakes.has(execFile)) {
+  if (isInstalled) {
     throw new Error('A fake browser is already installed; install the next one after the test that holds it finished')
   }
 
-  const promisifiedExecFile = promisify(execFile)
+  const opened: string[] = []
 
   const refusal = ([command, args]: unknown[]): Error =>
     new Error(
@@ -38,43 +36,28 @@ const replaceBrowserCommand = (onCleanup: CleanupRegistrar, standIn: BrowserStan
         [command, ...(Array.isArray(args) ? args : [])].join(' ')
     )
 
-  const fake = (...call: unknown[]): childProcess.ChildProcess => {
-    const [command, args, options, callback] = call
-
-    if (command !== BROWSER_COMMAND) {
-      return Reflect.apply(execFile, childProcess, call) as childProcess.ChildProcess
-    }
-
-    const url = Array.isArray(args) && args.length === 1 ? (args[0] as unknown) : undefined
-
-    if (typeof url !== 'string' || typeof callback !== 'function') {
-      throw refusal(call)
-    }
-
-    opened.push(url)
-
-    return standIn(url, options as ExecFileOptionsWithStringEncoding, callback as ExecFileCallback)
-  }
-
-  // The real execFile resolves promisify() with { stdout, stderr } through promisify.custom; the fake keeps that for the
-  // commands it passes through. The browser command is faked in its callback form only, the one runSubprocess uses.
-  Object.defineProperty(fake, promisify.custom, {
-    value: (...call: unknown[]): Promise<unknown> => {
-      if (call[0] === BROWSER_COMMAND) {
-        return Promise.reject(refusal(call))
-      }
-
-      return Reflect.apply(promisifiedExecFile, undefined, call) as Promise<unknown>
-    },
-  })
-
-  installedFakes.add(fake)
-  Object.assign(childProcess, { execFile: fake })
-  syncBuiltinESMExports()
+  isInstalled = true
 
   onCleanup(async () => {
-    Object.assign(childProcess, { execFile })
-    syncBuiltinESMExports()
+    isInstalled = false
+  })
+
+  installExecFileFake(onCleanup, {
+    answers: (command) => command === BROWSER_COMMAND,
+    run: (call, execFile) => {
+      const [, args, options, callback] = call
+      const url = Array.isArray(args) && args.length === 1 ? (args[0] as unknown) : undefined
+
+      if (typeof url !== 'string' || typeof callback !== 'function') {
+        throw refusal(call)
+      }
+
+      opened.push(url)
+
+      return standIn(url, options as ExecFileOptionsWithStringEncoding, callback as ExecFileCallback, execFile)
+    },
+    // The browser command is faked in its callback form only, the one runSubprocess uses.
+    runPromisified: (call) => Promise.reject(refusal(call)),
   })
 
   return opened
@@ -83,9 +66,7 @@ const replaceBrowserCommand = (onCleanup: CleanupRegistrar, standIn: BrowserStan
 // A browser command that opens and leaves the page waiting for the person: it records each URL it was given, loads
 // none, and exits 0, so a browser sign-in says it opened the browser and then waits. No real browser opens.
 export const mockOpeningBrowser = (onCleanup: CleanupRegistrar): { readonly opened: string[] } => {
-  const { execFile } = childProcess
-
-  const opened = replaceBrowserCommand(onCleanup, (_url, options, callback) =>
+  const opened = replaceBrowserCommand(onCleanup, (_url, options, callback, execFile) =>
     execFile(process.execPath, ['-e', ''], options, callback)
   )
 
@@ -128,9 +109,7 @@ export const mockGoogleBrowser = (
   // finished unread; its rejection is still there for a test that reads it.
   void finished.catch(() => undefined)
 
-  const { execFile } = childProcess
-
-  const opened = replaceBrowserCommand(onCleanup, (url, options, callback) =>
+  const opened = replaceBrowserCommand(onCleanup, (url, options, callback, execFile) =>
     execFile(process.execPath, ['-e', GOOGLE_BROWSER, url, mode], options, (error, stdout, stderr) => {
       if (error === null) {
         answer(JSON.parse(stdout) as { status: number; body: string })
