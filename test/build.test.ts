@@ -458,6 +458,37 @@ describe('[build] writeLaunchDescriptor', () => {
     expect(await statIfPresent(join(root, 'dist', 'launch.json'))).toBeUndefined()
   })
 
+  it.for<[string, string, string]>([
+    [
+      'a line from its SIGTERM handler, once it stayed up past stdin EOF',
+      'setInterval(() => undefined, 1000)\n' +
+        "process.on('SIGTERM', () => process.stdout.write('stopping\\n', () => process.exit(0)))\n" +
+        'serve(() => new Promise(() => undefined))',
+      'stopping',
+    ],
+    [
+      'bytes without a newline as it exits',
+      "serve(() => new Promise((resolve) => process.stdout.write('stopped', () => resolve())))",
+      'stopped',
+    ],
+  ])(
+    'should fail, writing nothing, when the built server writes to stdout during its shutdown: %s',
+    async ([, body, line]) => {
+      // Arrange - a server that lists its tools correctly and only then writes output that is not a protocol message; it
+      // ends only once the write has flushed, since a write to a pipe is asynchronous on macOS
+      const { root } = await builtServer(body)
+
+      // Act
+      const attempt = writeLaunchDescriptor(root)
+
+      // Assert
+      await expect(attempt).rejects.toThrow(
+        `The server wrote a line to stdout that is not a JSON-RPC message, starting ${JSON.stringify(line)}`
+      )
+      expect(await statIfPresent(join(root, 'dist', 'launch.json'))).toBeUndefined()
+    }
+  )
+
   it('should end the process group of the built server, so a helper it started does not outlive the build', async () => {
     // Arrange - the server starts a long-lived helper in its group and records the helper's pid before serving
     const { root, mark } = await builtServer(

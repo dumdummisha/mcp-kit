@@ -202,8 +202,8 @@ export const confirmGroupEnded = async (
   }
 }
 
-// True when the promise settled within the time, false when the time ran out first.
-const within = async (promise: Promise<unknown>, timeoutMs: number): Promise<boolean> => {
+// True when the promise fulfilled within the time, false when the time ran out first; a rejection propagates.
+export const within = async (promise: Promise<unknown>, timeoutMs: number): Promise<boolean> => {
   let timer: NodeJS.Timeout | undefined
 
   const expired = new Promise<boolean>((resolve) => {

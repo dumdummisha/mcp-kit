@@ -31,3 +31,4 @@ export interface IGroupLeader {
 }
 export declare const terminateGroup: (pid: number, killGraceMs: number, onGone: () => void) => Promise<void>;
 export declare const confirmGroupEnded: ({ child, exited, streamsClosed }: IGroupLeader, isGone: boolean, killGraceMs: number) => Promise<void>;
+export declare const within: (promise: Promise<unknown>, timeoutMs: number) => Promise<boolean>;

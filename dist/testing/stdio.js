@@ -74,21 +74,29 @@ export const startStdioServer = async ({ executable, args = [], cwd, env = {} },
     return { child, client, exited, home, strayOutput };
 };
 // Splits stdout into lines as the SDK's stdio framing does (newline-delimited, a trailing carriage return dropped) and
-// rejects at the first line that does not parse as a JSON-RPC message.
+// rejects at the first line that does not parse as a JSON-RPC message. Bytes left without a newline when stdout ends
+// count as a last line: the SDK drops them, and they are output that is not a protocol message.
 const watchProtocolOutput = (stdout) => new Promise((_, reject) => {
     let pending = Buffer.alloc(0);
+    const check = (line) => {
+        try {
+            deserializeMessage(line);
+        }
+        catch {
+            reject(new Error(`The server wrote a line to stdout that is not a JSON-RPC message, starting ` +
+                `${JSON.stringify(line.slice(0, LINE_START_CHARS))}; stdout carries only MCP messages, so log to stderr`));
+        }
+    };
     stdout.on('data', (chunk) => {
         pending = Buffer.concat([pending, chunk]);
         for (let end = pending.indexOf('\n'); end !== -1; end = pending.indexOf('\n')) {
-            const line = pending.toString('utf8', 0, end).replace(/\r$/u, '');
+            check(pending.toString('utf8', 0, end).replace(/\r$/u, ''));
             pending = pending.subarray(end + 1);
-            try {
-                deserializeMessage(line);
-            }
-            catch {
-                reject(new Error(`The server wrote a line to stdout that is not a JSON-RPC message, starting ` +
-                    `${JSON.stringify(line.slice(0, LINE_START_CHARS))}; stdout carries only MCP messages, so log to stderr`));
-            }
+        }
+    });
+    stdout.once('end', () => {
+        if (pending.length > 0) {
+            check(pending.toString('utf8').replace(/\r$/u, ''));
         }
     });
 });

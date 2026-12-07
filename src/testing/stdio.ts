@@ -35,8 +35,9 @@ export interface IStdioServer {
   exited: Promise<[number | null, NodeJS.Signals | null]>
   // The child's HOME, so a test can arrange or inspect its ~/.<server name>/ folder.
   home: string
-  // Rejects, quoting the line's start, at the first line the child writes to stdout that is not a JSON-RPC message;
-  // never resolves. The SDK client skips such a line, and a stricter client can refuse it.
+  // Rejects, quoting the line's start, at the first line the child writes to stdout that is not a JSON-RPC message,
+  // bytes left without a newline when stdout ends included, and by the time stdout's end event has been emitted; never
+  // resolves. The SDK client skips such a line, and a stricter client can refuse it.
   strayOutput: Promise<never>
 }
 
@@ -119,28 +120,37 @@ export const startStdioServer = async (
 }
 
 // Splits stdout into lines as the SDK's stdio framing does (newline-delimited, a trailing carriage return dropped) and
-// rejects at the first line that does not parse as a JSON-RPC message.
+// rejects at the first line that does not parse as a JSON-RPC message. Bytes left without a newline when stdout ends
+// count as a last line: the SDK drops them, and they are output that is not a protocol message.
 const watchProtocolOutput = (stdout: Readable): Promise<never> =>
   new Promise((_, reject) => {
     let pending = Buffer.alloc(0)
+
+    const check = (line: string): void => {
+      try {
+        deserializeMessage(line)
+      } catch {
+        reject(
+          new Error(
+            `The server wrote a line to stdout that is not a JSON-RPC message, starting ` +
+              `${JSON.stringify(line.slice(0, LINE_START_CHARS))}; stdout carries only MCP messages, so log to stderr`
+          )
+        )
+      }
+    }
 
     stdout.on('data', (chunk: Buffer) => {
       pending = Buffer.concat([pending, chunk])
 
       for (let end = pending.indexOf('\n'); end !== -1; end = pending.indexOf('\n')) {
-        const line = pending.toString('utf8', 0, end).replace(/\r$/u, '')
+        check(pending.toString('utf8', 0, end).replace(/\r$/u, ''))
         pending = pending.subarray(end + 1)
+      }
+    })
 
-        try {
-          deserializeMessage(line)
-        } catch {
-          reject(
-            new Error(
-              `The server wrote a line to stdout that is not a JSON-RPC message, starting ` +
-                `${JSON.stringify(line.slice(0, LINE_START_CHARS))}; stdout carries only MCP messages, so log to stderr`
-            )
-          )
-        }
+    stdout.once('end', () => {
+      if (pending.length > 0) {
+        check(pending.toString('utf8').replace(/\r$/u, ''))
       }
     })
   })

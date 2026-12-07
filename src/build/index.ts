@@ -1,3 +1,4 @@
+import { once } from 'node:events'
 import { chmod, cp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { join, posix } from 'node:path'
@@ -8,6 +9,7 @@ import { z } from 'zod'
 import { errorMessage } from '../errors.js'
 import { sleep } from '../format.js'
 import { statIfPresent } from '../fs.js'
+import { KILL_GRACE_MS, within } from '../process-group.js'
 import { loadServedSkills } from '../skills.js'
 
 // The entry every package's bin runs; dist/ holds it and nothing that needs node_modules.
@@ -215,7 +217,19 @@ export const writeLaunchDescriptor = async (root: string): Promise<void> => {
 const listBuiltTools = async (root: string, args: string[], env: Record<string, string>): Promise<string[]> => {
   const { startStdioServer } = await import('../testing/stdio.js')
   const cleanups: (() => Promise<void>)[] = []
+  let cleaning: Promise<void> | undefined
   let timer: NodeJS.Timeout | undefined
+
+  // The teardown runs once, from whichever path reaches it first.
+  const cleanUp = (): Promise<void> => {
+    cleaning ??= (async () => {
+      for (const cleanup of cleanups) {
+        await cleanup()
+      }
+    })()
+
+    return cleaning
+  }
 
   const listing = (async () => {
     const { child, client, exited, strayOutput } = await startStdioServer(
@@ -223,6 +237,10 @@ const listBuiltTools = async (root: string, args: string[], env: Record<string, 
       (cleanup) => cleanups.unshift(cleanup)
     )
 
+    // Taken before anything awaits, so stdout's end is seen whenever it comes. strayOutput comes first: the watcher's
+    // end listener runs before this one, so a last line it refuses wins even when both settle in the one end event.
+    const outputChecked = Promise.race([strayOutput, once(child.stdout, 'end')])
+    void outputChecked.catch(() => undefined)
     const { tools } = await Promise.race([client.listTools(), strayOutput])
 
     // Ending stdin asks the server to stop as OpenCode and Antigravity do, so its shutdown runs; the client's transport
@@ -230,7 +248,7 @@ const listBuiltTools = async (root: string, args: string[], env: Record<string, 
     child.stdin.end()
     await Promise.race([exited, sleep(SHUTDOWN_GRACE_MS), strayOutput])
 
-    return tools.map(({ name }) => name)
+    return { names: tools.map(({ name }) => name), outputChecked }
   })()
 
   const expired = new Promise<never>((_, reject) => {
@@ -244,17 +262,26 @@ const listBuiltTools = async (root: string, args: string[], env: Record<string, 
   void listing.catch(() => undefined)
 
   try {
-    return await Promise.race([listing, expired])
+    const { names, outputChecked } = await Promise.race([listing, expired])
+    clearTimeout(timer)
+
+    // The verdict on stdout is read once the server's group has ended and stdout has ended, so a line written during
+    // the shutdown, or left without a newline, fails the build before any descriptor is written. A pipe still open past
+    // the grace is held by a process that left the group, as confirmGroupEnded rules for the kit's groups.
+    await cleanUp()
+
+    if (!(await within(outputChecked, KILL_GRACE_MS))) {
+      throw new Error(`its stdout was still open ${KILL_GRACE_MS} ms after its process group ended`)
+    }
+
+    return names
   } catch (error) {
     throw new Error(`Listing the tools of the built server ${ENTRY_OUTPUT} failed: ${errorMessage(error)}`, {
       cause: error,
     })
   } finally {
     clearTimeout(timer)
-
-    for (const cleanup of cleanups) {
-      await cleanup()
-    }
+    await cleanUp()
   }
 }
 

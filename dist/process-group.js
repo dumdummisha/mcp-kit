@@ -124,8 +124,8 @@ export const confirmGroupEnded = async ({ child, exited, streamsClosed }, isGone
         await within(streamsClosed, killGraceMs);
     }
 };
-// True when the promise settled within the time, false when the time ran out first.
-const within = async (promise, timeoutMs) => {
+// True when the promise fulfilled within the time, false when the time ran out first; a rejection propagates.
+export const within = async (promise, timeoutMs) => {
     let timer;
     const expired = new Promise((resolve) => {
         timer = setTimeout(() => resolve(false), timeoutMs);
