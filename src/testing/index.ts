@@ -12,7 +12,6 @@ export {
   type ICliStubs,
   PNG_BYTES,
   SHORT_VIDEO_FFPROBE,
-  STUB_OPENCODE_SESSION,
   type StubbedProgram,
 } from './media-cli-stubs.js'
 export { type IOwnedStart, OPEN_WATCHDOG_MS, ownStart } from './owned-start.js'

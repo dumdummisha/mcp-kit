@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { extname } from 'node:path'
 
@@ -9,7 +10,7 @@ import { runSubprocess, stderrDetail } from './subprocess.js'
 // One prompt answered by one model with no tools, on the user's own sign-in to the CLI that serves the model, found on
 // the PATH the server was started with: `claude -p` for a Claude model, with no MCP servers, skills, hooks, memory files
 // or saved session; `opencode run` for a provider-prefixed one, as an agent defined for this run alone that every tool
-// is denied to, whose saved session is deleted when the run ends.
+// is denied to, in a session the call names itself and deletes when the run ends.
 export interface IModelPromptRequest {
   // Names the call in its errors: "Vision", "Summary".
   readonly purpose: string
@@ -33,7 +34,6 @@ interface IClaudeResultEvent {
 
 interface IOpenCodeEvent {
   type?: string
-  sessionID?: unknown
   part?: { text?: string }
   error?: { message?: unknown }
 }
@@ -62,6 +62,12 @@ const TOOL_FREE_AGENT = 'mcp-kit-prompt'
 // A bound on the cleanup that deletes a run's OpenCode session, so a hung opencode cannot hold the tool call: a delete
 // answered in 0.13 s on OpenCode 2.4.5 (measured), and this leaves room for a slow disk without waiting on a hang.
 const SESSION_DELETE_TIMEOUT_MS = 10_000
+
+// `opencode run --session <id>` creates the session under that id when none has it, and an id must start with "ses"
+// (both measured on OpenCode 2.4.5), so the call knows its session before the process starts. Ten random bytes give the
+// measured form, as long as OpenCode's own ids, and leave a collision with another session out of reach.
+const SESSION_ID_PREFIX = 'ses_mcpkit'
+const SESSION_ID_RANDOM_BYTES = 10
 
 // With the `claude-` prefix, lookalikes (claudette) and the bare word `claude` fail detection.
 const CLAUDE_MODEL_ALIASES = new Set(['fable', 'opus', 'sonnet', 'haiku'])
@@ -147,8 +153,9 @@ const runClaudePrompt = async ({
 }
 
 // --standalone runs a private server instead of the shared background service. OpenCode 2 has no --variant flag, so
-// the effort rides on the model reference. Positionals after a repeated --file parse as more files. The session id is
-// read from the events as they stream, so the session of a run that fails or is cancelled is deleted too.
+// the effort rides on the model reference. The prompt follows `--`, so no prompt text is read as an option (measured
+// on OpenCode 2.4.5). The run's session is the one this call names, so it is deleted however the run ends, even when it
+// is cancelled before OpenCode wrote a line, and no other session is.
 const runOpenCodePrompt = async ({
   purpose,
   prompt,
@@ -159,7 +166,7 @@ const runOpenCodePrompt = async ({
   timeoutMs,
   signal,
 }: IModelPromptRequest): Promise<string> => {
-  let streamed = ''
+  const sessionId = `${SESSION_ID_PREFIX}${randomBytes(SESSION_ID_RANDOM_BYTES).toString('hex')}`
 
   try {
     const { stdout, stderr, exitCode } = await runSubprocess({
@@ -169,21 +176,21 @@ const runOpenCodePrompt = async ({
         '--standalone',
         '--format',
         'json',
-        prompt,
+        '--session',
+        sessionId,
         '--model',
         variant === undefined ? model : `${model}#${variant}`,
         '--agent',
         TOOL_FREE_AGENT,
         ...files.flatMap((path) => ['--file', path]),
+        '--',
+        prompt,
       ],
       env: { ...process.env, OPENCODE_CONFIG_CONTENT: toolFreeConfig(systemPrompt) },
       timeoutMs,
       label: OPENCODE_PROGRAM,
       notFoundHint: OPENCODE_NOT_FOUND_HINT,
       signal,
-      onStdout: (chunk) => {
-        streamed += chunk
-      },
     })
 
     if (exitCode !== 0) {
@@ -204,7 +211,7 @@ const runOpenCodePrompt = async ({
 
     return reply
   } finally {
-    await deleteSession(sessionIdIn(streamed))
+    await deleteSession(sessionId)
   }
 }
 
@@ -220,17 +227,10 @@ const toolFreeConfig = (systemPrompt: string): string =>
     },
   })
 
-const sessionIdIn = (stdout: string): string | undefined =>
-  parseJsonLines<IOpenCodeEvent>(stdout).flatMap(({ sessionID }) =>
-    typeof sessionID === 'string' ? [sessionID] : []
-  )[0]
-
-// A cleanup: a delete that fails is logged, not thrown, so the reply the caller already has is not lost to it.
-const deleteSession = async (sessionId: string | undefined): Promise<void> => {
-  if (sessionId === undefined) {
-    return
-  }
-
+// A cleanup: a delete that fails is logged, not thrown, so the reply the caller already has is not lost to it. A run
+// stopped before OpenCode created the session leaves nothing to delete, and its delete is refused as "Session not
+// found" (measured), which is logged like any other refusal.
+const deleteSession = async (sessionId: string): Promise<void> => {
   try {
     const { exitCode, stderr } = await runSubprocess({
       command: OPENCODE_PROGRAM,

@@ -1,18 +1,19 @@
-import { existsSync, watch } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 
 import { describe, expect, it, onTestFinished } from 'vitest'
 
 import { CLAUDE_HOOKS_OFF_SETTINGS, isClaudeModel, runModelPrompt } from '../src/model-prompt.js'
-import { createCliStubs, ECHO_OPENCODE, STUB_OPENCODE_SESSION } from '../src/testing/media-cli-stubs.js'
+import { createCliStubs, ECHO_OPENCODE } from '../src/testing/media-cli-stubs.js'
 
 // Far longer than any stub takes, so only a case that waits on purpose meets it.
 const STUB_TIMEOUT_MS = 30_000
 const CLAUDE_MODEL = 'claude-haiku-5-5'
 const OPENCODE_MODEL = 'openai/gpt-6-astra'
 const SYSTEM_PROMPT = 'You summarise work sessions.'
+// The form of the session id the call names its run with.
+const CHOSEN_SESSION = /^ses_mcpkit[0-9a-f]{20}$/u
 
 // claude that replies with its arguments, the stdin it read and its two memory switches.
 const ECHO_CLAUDE_CALL = `let input = ''
@@ -36,45 +37,28 @@ const CONFIG_OPENCODE = `if (process.argv[2] === 'run') {
   process.stdout.write(JSON.stringify({ type: 'text', sessionID: 'ses_config', part: { text } }) + '\\n')
 }`
 
-// opencode whose run fails after naming its session: a plugin start-up line and a diagnostic on stderr, an error
-// event on stdout, as opencode 2.0.21 was measured to report an unavailable model.
+// opencode whose run fails: a plugin start-up line and a diagnostic on stderr, an error event on stdout, as opencode
+// 2.0.21 was measured to report an unavailable model.
 const FAILING_OPENCODE = `if (process.argv[2] === 'run') {
-  process.stdout.write(JSON.stringify({ type: 'step_start', sessionID: 'ses_failed' }) + '\\n')
+  process.stdout.write(JSON.stringify({ type: 'step_start' }) + '\\n')
   process.stdout.write('plain noise\\n')
   process.stdout.write(JSON.stringify({ type: 'error', error: { message: 'Model unavailable: ${OPENCODE_MODEL}' } }) + '\\n')
   process.stderr.write('Plugin initialized: example\\nwarning: slow start\\n')
   process.exitCode = 1
 }`
 
-// opencode whose run names its session, writes `marker` once that line is in the pipe, and hangs until it is killed.
-const hangingOpencode = (marker: string): string => `const fs = require('node:fs')
-if (process.argv[2] === 'run') {
-  fs.writeSync(1, JSON.stringify({ type: 'step_start', sessionID: 'ses_hung' }) + '\\n')
-  fs.writeFileSync(${JSON.stringify(marker)}, '')
+// opencode whose run names a session other than the one it was given.
+const OTHER_SESSION_OPENCODE = `if (process.argv[2] === 'run') {
+  process.stdout.write(JSON.stringify({ type: 'text', sessionID: 'ses_someone_else', part: { text: 'done' } }) + '\\n')
+}`
+
+// opencode whose run writes nothing and hangs until it is killed.
+const SILENT_HANGING_OPENCODE = `if (process.argv[2] === 'run') {
   setTimeout(() => {}, 60_000)
 }`
 
-// Settles once `path` exists, waiting on its folder's change events; rejects when `running` settles first.
-const untilFile = (path: string, running: Promise<unknown>): Promise<void> =>
-  new Promise((resolve, reject) => {
-    const watcher = watch(dirname(path))
-    const check = (): void => {
-      if (existsSync(path)) {
-        watcher.close()
-        resolve()
-      }
-    }
-
-    watcher.on('change', check)
-    running.then(
-      () => reject(new Error(`settled before ${path} was written`)),
-      (error: unknown) => reject(new Error(`failed before ${path} was written: ${String(error)}`))
-    )
-    check()
-  })
-
-// One turn of the event loop's poll and check phases, so a pipe read already reported is delivered.
-const nextLoopTurn = (): Promise<void> => new Promise((resolve) => setImmediate(resolve))
+// The session id a recorded `opencode run` was started with.
+const sessionOf = (run: readonly string[] | undefined): string | undefined => run?.[run.indexOf('--session') + 1]
 
 const fixtureRoot = async (): Promise<string> => {
   const root = await mkdtemp(join(tmpdir(), 'mcp-kit-model-prompt-'))
@@ -240,12 +224,14 @@ describe('[model-prompt] runModelPrompt through opencode', () => {
     })
 
     // Assert
-    const run = [
+    const [run] = stubs.calls('opencode')
+    expect(run).toStrictEqual([
       'run',
       '--standalone',
       '--format',
       'json',
-      'Describe the image.',
+      '--session',
+      expect.stringMatching(CHOSEN_SESSION),
       '--model',
       `${OPENCODE_MODEL}#low`,
       '--agent',
@@ -254,9 +240,33 @@ describe('[model-prompt] runModelPrompt through opencode', () => {
       '/tmp/a.png',
       '--file',
       '/tmp/b.png',
-    ]
+      '--',
+      'Describe the image.',
+    ])
     expect(JSON.parse(reply)).toStrictEqual(run)
-    expect(stubs.calls('opencode')).toStrictEqual([run, ['--standalone', 'session', 'delete', STUB_OPENCODE_SESSION]])
+    expect(stubs.calls('opencode')).toStrictEqual([run, ['--standalone', 'session', 'delete', sessionOf(run)]])
+  })
+
+  it('should pass a prompt that looks like an option as text and delete only the session it chose', async () => {
+    // Arrange
+    const stubs = createCliStubs(onTestFinished)
+    stubs.install('opencode', OTHER_SESSION_OPENCODE)
+
+    // Act
+    const reply = await runModelPrompt({
+      purpose: 'Summary',
+      prompt: '--session ses_someone_else',
+      systemPrompt: SYSTEM_PROMPT,
+      model: OPENCODE_MODEL,
+      timeoutMs: STUB_TIMEOUT_MS,
+    })
+
+    // Assert
+    const [run, deletion] = stubs.calls('opencode')
+    expect(reply).toBe('done')
+    expect(run?.slice(-2)).toStrictEqual(['--', '--session ses_someone_else'])
+    expect(sessionOf(run)).toMatch(CHOSEN_SESSION)
+    expect(deletion).toStrictEqual(['--standalone', 'session', 'delete', sessionOf(run)])
   })
 
   it('should define the tool-free agent for the run alone, with the request system prompt', async () => {
@@ -305,14 +315,14 @@ describe('[model-prompt] runModelPrompt through opencode', () => {
       code: 'EXTERNAL_API_ERROR',
       message: `Plan subprocess exited with code 1. Details: warning: slow start | Model unavailable: ${OPENCODE_MODEL}`,
     })
-    expect(stubs.calls('opencode').at(-1)).toStrictEqual(['--standalone', 'session', 'delete', 'ses_failed'])
+    const [run, deletion] = stubs.calls('opencode')
+    expect(deletion).toStrictEqual(['--standalone', 'session', 'delete', sessionOf(run)])
   })
 
-  it('should delete the session of a run that was cancelled after it named the session', async () => {
+  it('should delete the session it chose when the run is cancelled before opencode wrote anything', async () => {
     // Arrange
-    const marker = join(await fixtureRoot(), 'session-written')
     const stubs = createCliStubs(onTestFinished)
-    stubs.install('opencode', hangingOpencode(marker))
+    stubs.install('opencode', SILENT_HANGING_OPENCODE)
     const controller = new AbortController()
     const running = runModelPrompt({
       purpose: 'Plan',
@@ -326,16 +336,15 @@ describe('[model-prompt] runModelPrompt through opencode', () => {
       controller.abort()
       await running.catch(() => undefined)
     })
-    // The session line is in the pipe before the marker exists; an abort destroys unread output, so the run's reader
-    // gets one loop turn to take it in.
-    await untilFile(marker, running)
-    await nextLoopTurn()
+    await stubs.whenCalled('opencode', running)
 
     // Act
     controller.abort()
 
     // Assert
     await expect(running).rejects.toMatchObject({ code: 'ABORTED' })
-    expect(stubs.calls('opencode').at(-1)).toStrictEqual(['--standalone', 'session', 'delete', 'ses_hung'])
+    const [run, deletion] = stubs.calls('opencode')
+    expect(sessionOf(run)).toMatch(CHOSEN_SESSION)
+    expect(deletion).toStrictEqual(['--standalone', 'session', 'delete', sessionOf(run)])
   })
 })

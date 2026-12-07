@@ -11,7 +11,6 @@ import {
   ECHO_OPENCODE,
   FAILING,
   FRAME_FFMPEG,
-  HANGING,
   type ICliStubs,
   PNG_BYTES,
 } from '../src/testing/media-cli-stubs.js'
@@ -35,6 +34,11 @@ if (args[0] === 'run') {
   const folder = require('node:path').dirname(args[args.indexOf('--file') + 1])
   const text = (require('node:fs').statSync(folder).mode & 0o777).toString(8)
   process.stdout.write(JSON.stringify({ type: 'text', part: { text } }) + '\\n')
+}`
+
+// opencode whose run hangs until the caller's abort kills it; the session delete after it exits at once.
+const HANGING_RUN_OPENCODE = `if (process.argv[2] === 'run') {
+  setTimeout(() => {}, 60_000)
 }`
 
 const attachedFiles = (stubs: ICliStubs): string[] => {
@@ -82,7 +86,7 @@ describe('[image-reader] readImageBytes - the private folder of the bytes', () =
   it('should remove the folder when the vision call is cancelled', async () => {
     // Arrange
     const stubs = createCliStubs(onTestFinished)
-    stubs.install('opencode', HANGING)
+    stubs.install('opencode', HANGING_RUN_OPENCODE)
     const controller = new AbortController()
     const running = readImageBytes(PNG_BYTES, '.png', { ...VISION, source: 'capture.png', signal: controller.signal })
     onTestFinished(async () => {

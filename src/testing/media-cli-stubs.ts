@@ -28,9 +28,6 @@ const PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk
 
 export const PNG_BYTES = Buffer.from(PNG_BASE64, 'base64')
 
-// The session id ECHO_OPENCODE's run reports.
-export const STUB_OPENCODE_SESSION = 'ses_mcp_kit_stub'
-
 // claude: replies with the stdin user message it read, whose image blocks carry the media type the call declared.
 export const ECHO_CLAUDE = `let input = ''
 process.stdin.on('data', (chunk) => { input += chunk })
@@ -38,11 +35,11 @@ process.stdin.on('end', () => {
   process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: input.trim() }) + '\\n')
 })`
 
-// opencode: a run replies with the arguments it was started with, the --file paths among them, in a session it names;
-// a session delete exits 0.
+// opencode: a run replies with the arguments it was started with, the --file paths among them, in the session its
+// --session names; a session delete exits 0.
 export const ECHO_OPENCODE = `const args = process.argv.slice(2)
 if (args[0] === 'run') {
-  const event = { type: 'text', sessionID: ${JSON.stringify(STUB_OPENCODE_SESSION)}, part: { text: JSON.stringify(args) } }
+  const event = { type: 'text', sessionID: args[args.indexOf('--session') + 1], part: { text: JSON.stringify(args) } }
   process.stdout.write(JSON.stringify(event) + '\\n')
 }`
 

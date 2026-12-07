@@ -55,10 +55,11 @@ describe('[video-reader] readVideoBytes - the source, the frames and their folde
       model: VISION.model,
       reply: expect.any(String),
     })
-    expect(run[4]).toBe(
-      'What happens?\n\nContext: 1 frames from a 0.1s video, attached in chronological order (frame 1 @ 0.1s).'
-    )
-    expect(run.at(-1)?.endsWith('/frame-001.jpg')).toBe(true)
+    expect(run.slice(-2)).toStrictEqual([
+      '--',
+      'What happens?\n\nContext: 1 frames from a 0.1s video, attached in chronological order (frame 1 @ 0.1s).',
+    ])
+    expect(run.at(-3)?.endsWith('/frame-001.jpg')).toBe(true)
     expectRemoved(probedSource(stubs))
   })
 
