@@ -12,7 +12,7 @@ import {
   type ICliStubs,
   SHORT_VIDEO_FFPROBE,
 } from '../src/testing/media-cli-stubs.js'
-import { readVideoBytes } from '../src/video-reader.js'
+import { MAX_FRAMES, MAX_FRAMES_PER_SECOND, MAX_VIDEO_DURATION_SECONDS, readVideoBytes } from '../src/video-reader.js'
 
 const VISION = { prompt: 'What happens?', model: 'openai/gpt-6-astra', variant: 'medium' }
 const VIDEO_BYTES = Buffer.from('not decoded: ffprobe and ffmpeg are stubs')
@@ -37,6 +37,27 @@ const expectRemoved = (source: string): void => {
   expect(source.endsWith('/source.mov')).toBe(true)
   expect(existsSync(dirname(source))).toBe(false)
 }
+
+describe('[video-reader] The sampling limits', () => {
+  it('should sample a one-second video at MAX_FRAMES_PER_SECOND frames', async () => {
+    // Arrange
+    const stubs = installStubs({
+      ffprobe: `process.stdout.write(JSON.stringify({ streams: [], format: { duration: '1' } }))`,
+    })
+
+    // Act
+    const reading = await readVideoBytes(VIDEO_BYTES, '.mov', { ...VISION, source: 'recording.mov' })
+
+    // Assert
+    expect(reading.frameCount).toBe(MAX_FRAMES_PER_SECOND)
+    expect(stubs.calls('ffmpeg')).toHaveLength(MAX_FRAMES_PER_SECOND)
+  })
+
+  it('should take videos up to MAX_FRAMES seconds, sampled at one frame per second at that length', () => {
+    // Act + Assert
+    expect([MAX_FRAMES, MAX_FRAMES_PER_SECOND, MAX_VIDEO_DURATION_SECONDS]).toStrictEqual([100, 10, MAX_FRAMES])
+  })
+})
 
 describe('[video-reader] readVideoBytes - the source, the frames and their folder', () => {
   it('should send the sampled frames with their timeline and remove the folder once the model answered', async () => {

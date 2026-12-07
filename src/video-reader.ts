@@ -21,8 +21,8 @@ import { hasContent, removeTempPath } from './temp-file.js'
 // A short video is sampled at MAX_FRAMES_PER_SECOND; a longer one spreads MAX_FRAMES over its length, down to
 // MIN_FRAMES_PER_SECOND. One Haiku request takes 400 images, so 100 keeps a call well inside it (desktop's values,
 // video-reader.service.ts).
-const MAX_FRAMES = 100
-const MAX_FRAMES_PER_SECOND = 10
+export const MAX_FRAMES = 100
+export const MAX_FRAMES_PER_SECOND = 10
 const MIN_FRAMES_PER_SECOND = 1
 export const MAX_VIDEO_DURATION_SECONDS = MAX_FRAMES / MIN_FRAMES_PER_SECOND
 // Full-size frames made a ten-frame vision call time out in desktop, so frames are scaled to this width.

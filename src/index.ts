@@ -105,6 +105,8 @@ export { hasContent, removeTempPath, tempPath } from './temp-file.js'
 export {
   DEFAULT_VIDEO_PROMPT,
   type IVideoReading,
+  MAX_FRAMES,
+  MAX_FRAMES_PER_SECOND,
   MAX_VIDEO_DURATION_SECONDS,
   readVideo,
   readVideoBytes,
