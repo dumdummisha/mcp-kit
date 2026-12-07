@@ -54,6 +54,7 @@ export {
   type StopReason,
   terminateGroup,
 } from './process-group.js'
+export { progressOf } from './progress.js'
 export {
   LineRedactor,
   PRIVATE_KEY_WITHHELD,
