@@ -407,4 +407,51 @@ describe('[model-prompt] runModelPrompt through opencode', () => {
     expect(sessionOf(run)).toMatch(CHOSEN_SESSION)
     expect(deletion).toStrictEqual(['--standalone', 'session', 'delete', sessionOf(run)])
   })
+
+  it('should start no session delete when the signal was aborted before the run started', async () => {
+    // Arrange
+    const stubs = createCliStubs(onTestFinished)
+    stubs.install('opencode', ECHO_OPENCODE)
+
+    // Act
+    const attempt = runModelPrompt({
+      purpose: 'Plan',
+      prompt: 'Plan it.',
+      systemPrompt: SYSTEM_PROMPT,
+      model: OPENCODE_MODEL,
+      timeoutMs: STUB_TIMEOUT_MS,
+      signal: AbortSignal.abort(),
+    })
+
+    // Assert
+    await expect(attempt).rejects.toMatchObject({ code: 'ABORTED', message: 'opencode was aborted before it started.' })
+    expect(stubs.calls('opencode')).toStrictEqual([])
+  })
+
+  it('should start no session delete when opencode is missing', async () => {
+    // Arrange - a delete of a missing opencode would log its failure
+    const stubs = createCliStubs(onTestFinished)
+    stubs.remove('opencode')
+    const stderrWrite = vi.spyOn(process.stderr, 'write')
+    onTestFinished(() => {
+      stderrWrite.mockRestore()
+    })
+
+    // Act
+    const attempt = runModelPrompt({
+      purpose: 'Plan',
+      prompt: 'Plan it.',
+      systemPrompt: SYSTEM_PROMPT,
+      model: OPENCODE_MODEL,
+      timeoutMs: STUB_TIMEOUT_MS,
+    })
+
+    // Assert
+    await expect(attempt).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+      message: expect.stringMatching(/^opencode is not installed or not on PATH\. /u),
+    })
+    const written = stderrWrite.mock.calls.map(([chunk]) => String(chunk))
+    expect(written.filter((line) => line.includes('OpenCode session'))).toStrictEqual([])
+  })
 })

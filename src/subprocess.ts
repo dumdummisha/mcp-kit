@@ -22,6 +22,9 @@ export interface IRunSubprocessOptions {
   // Each piece of stdout as it arrives, for a caller that acts on a line before the process ends; the result still
   // holds all of it.
   onStdout?: (chunk: string) => void
+  // Called once the process has started. A process that never starts (an aborted signal, a missing program) never
+  // calls it.
+  onSpawn?: () => void
 }
 
 export interface ISubprocessResult {
@@ -44,6 +47,7 @@ export const runSubprocess = ({
   input,
   maxOutputBytes = Infinity,
   onStdout,
+  onSpawn,
 }: IRunSubprocessOptions): Promise<ISubprocessResult> => {
   if (signal?.aborted) {
     return Promise.reject(new ToolError(`${label} was aborted before it started.`, 'ABORTED'))
@@ -80,6 +84,10 @@ export const runSubprocess = ({
         }
       }
     )
+
+    if (onSpawn !== undefined) {
+      child.once('spawn', onSpawn)
+    }
 
     if (onStdout !== undefined) {
       // execFile decodes stdout with the encoding it was given, so each piece is a string.

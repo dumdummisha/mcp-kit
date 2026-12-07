@@ -161,8 +161,9 @@ const runClaudePrompt = async ({
 
 // --standalone runs a private server instead of the shared background service. OpenCode 2 has no --variant flag, so
 // the effort rides on the model reference. The prompt follows `--`, so no prompt text is read as an option (measured
-// on OpenCode 2.4.5). The run's session is the one this call names, so it is deleted however the run ends, even when it
-// is cancelled before OpenCode wrote a line, and no other session is.
+// on OpenCode 2.4.5). The run's session is the one this call names, so it is deleted however a started run ends, even
+// when it is cancelled before OpenCode wrote a line, and no other session is. A run that never started (an aborted
+// signal, a missing opencode) made no session, so nothing is deleted and its refusal is not held up.
 const runOpenCodePrompt = async ({
   purpose,
   prompt,
@@ -175,6 +176,7 @@ const runOpenCodePrompt = async ({
 }: IModelPromptRequest): Promise<string> => {
   const config = runConfig(systemPrompt)
   const sessionId = `${SESSION_ID_PREFIX}${randomBytes(SESSION_ID_RANDOM_BYTES).toString('hex')}`
+  let didStart = false
 
   try {
     const { stdout, stderr, exitCode } = await runSubprocess({
@@ -199,6 +201,9 @@ const runOpenCodePrompt = async ({
       label: OPENCODE_PROGRAM,
       notFoundHint: OPENCODE_NOT_FOUND_HINT,
       signal,
+      onSpawn: () => {
+        didStart = true
+      },
     })
 
     if (exitCode !== 0) {
@@ -219,7 +224,9 @@ const runOpenCodePrompt = async ({
 
     return reply
   } finally {
-    await deleteSession(sessionId)
+    if (didStart) {
+      await deleteSession(sessionId)
+    }
   }
 }
 
@@ -270,8 +277,8 @@ const parseInheritedConfig = (inherited: string): z.infer<typeof INHERITED_CONFI
 }
 
 // A cleanup: a delete that fails is logged, not thrown, so the reply the caller already has is not lost to it. A run
-// stopped before OpenCode created the session leaves nothing to delete, and its delete is refused as "Session not
-// found" (measured), which is logged like any other refusal.
+// stopped after it started but before OpenCode created the session leaves nothing to delete, and its delete is refused
+// as "Session not found" (measured), which is logged like any other refusal.
 const deleteSession = async (sessionId: string): Promise<void> => {
   try {
     const { exitCode, stderr } = await runSubprocess({

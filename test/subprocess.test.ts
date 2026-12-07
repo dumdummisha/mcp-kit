@@ -129,6 +129,28 @@ describe('[subprocess] runSubprocess', () => {
     // Assert
     await expect(attempt).rejects.toMatchObject({ code: 'INTERNAL_ERROR', message })
   })
+
+  it.for([
+    ['a started child', process.execPath, ['-e', ''], 1],
+    ['a missing binary', MISSING_BINARY, [], 0],
+  ] as const)('should report the start of %s to onSpawn only when it started', async ([, command, args, starts]) => {
+    // Arrange
+    let spawns = 0
+
+    // Act
+    await runSubprocess({
+      command,
+      args: [...args],
+      timeoutMs: LONG_TIMEOUT_MS,
+      label: 'tool',
+      onSpawn: () => {
+        spawns += 1
+      },
+    }).catch(() => undefined)
+
+    // Assert
+    expect(spawns).toBe(starts)
+  })
 })
 
 describe('[subprocess] stderrDetail', () => {
