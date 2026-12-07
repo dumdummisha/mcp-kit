@@ -213,6 +213,22 @@ describe('[image-reader] Sources the reader refuses', () => {
     })
   })
 
+  it('should refuse image bytes whose extension is not an image type before writing them', async () => {
+    // Arrange
+    const stubs = createCliStubs(onTestFinished)
+    stubs.install('opencode', ECHO_OPENCODE)
+
+    // Act
+    const attempt = readImageBytes(PNG_BYTES, '/../escaped.png', { ...VISION, source: 'capture.png' })
+
+    // Assert
+    await expect(attempt).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+      message: expect.stringMatching(/^Unsupported image extension "\/\.\.\/escaped\.png" for "capture\.png"\./u),
+    })
+    expect(stubs.calls('opencode')).toStrictEqual([])
+  })
+
   it('should refuse an empty list of images', async () => {
     // Act
     const attempt = readImages([], VISION)
