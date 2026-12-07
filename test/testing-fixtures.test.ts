@@ -5,11 +5,16 @@ import { join } from 'node:path'
 
 import { describe, expect, it, onTestFinished } from 'vitest'
 
+import { BROWSER_COMMAND } from '../src/browser-login.js'
+import { readPrivateFile, writePrivateFile } from '../src/private-files.js'
 import { runSubprocess } from '../src/subprocess.js'
-import { mockOpeningBrowser } from '../src/testing/browsers.js'
+import { mockGoogleBrowser, mockOpeningBrowser } from '../src/testing/browsers.js'
 import { admitExecutable } from '../src/testing/executable.js'
 import { ownStart } from '../src/testing/owned-start.js'
 import { isProcessRunning, writeUnspawnableProgram } from '../src/testing/process-fixture.js'
+
+// Far longer than `true` or `/bin/ls` take to run, so only a hung process meets it.
+const SUBPROCESS_TIMEOUT_MS = 10_000
 
 const fixtureRoot = async (): Promise<string> => {
   const root = await mkdtemp(join(tmpdir(), 'mcp-kit-fixtures-'))
@@ -49,16 +54,42 @@ describe('[testing] process fixtures', () => {
   })
 })
 
-describe('[testing] mockOpeningBrowser', () => {
-  it('should refuse any command other than the browser while it is in place', async () => {
-    // Arrange
-    mockOpeningBrowser(onTestFinished)
+describe('[testing] fake browsers', () => {
+  it.for([
+    ['mockOpeningBrowser', mockOpeningBrowser],
+    ['mockGoogleBrowser', mockGoogleBrowser],
+  ] as const)('should let %s pass other commands to the real execFile', async ([, mock]) => {
+    // Arrange - the private files run /bin/ls through execFile, callback and promisified forms both
+    const path = join(await fixtureRoot(), 'state', 'token.json')
+    mock(onTestFinished)
 
     // Act
-    const attempt = runSubprocess({ command: 'true', args: [], timeoutMs: 1_000, label: 'true' })
+    const ran = await runSubprocess({ command: 'true', args: [], timeoutMs: SUBPROCESS_TIMEOUT_MS, label: 'true' })
+    await writePrivateFile(path, 'secret', { signal: AbortSignal.timeout(SUBPROCESS_TIMEOUT_MS) })
 
     // Assert
-    await expect(attempt).rejects.toThrow(/^The fake browser expected (open|xdg-open) <url>, not true $/u)
+    expect(ran).toStrictEqual({ stdout: '', stderr: '', exitCode: 0 })
+    expect(await readPrivateFile(path, { signal: AbortSignal.timeout(SUBPROCESS_TIMEOUT_MS) })).toBe('secret')
+  })
+
+  it('should still refuse the browser command without exactly one URL', async () => {
+    // Arrange
+    const browser = mockOpeningBrowser(onTestFinished)
+
+    // Act
+    const attempt = runSubprocess({
+      command: BROWSER_COMMAND,
+      args: ['https://example.com', 'extra'],
+      timeoutMs: SUBPROCESS_TIMEOUT_MS,
+      label: BROWSER_COMMAND,
+    })
+
+    // Assert
+    await expect(attempt).rejects.toThrow(
+      `The fake browser expected ${BROWSER_COMMAND} <url> with a callback, not ${BROWSER_COMMAND} https://example.com extra`
+    )
+
+    expect(browser.opened).toStrictEqual([])
   })
 })
 

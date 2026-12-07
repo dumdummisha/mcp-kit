@@ -1,20 +1,39 @@
 import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
+import { promisify } from 'node:util';
 import { BROWSER_COMMAND } from '../browser-login.js';
 // Replaces child_process.execFile for the browser command until the cleanup restores it: syncBuiltinESMExports carries
-// the replacement to every `import { execFile }` binding, the kit's runSubprocess included. Any other command throws,
-// so a test never starts a program it did not expect while the fake is in place.
+// the replacement to every `import { execFile }` binding, the kit's runSubprocess included. Every other command goes to
+// the real execFile, so the code under test keeps the programs it runs itself (the private files' access list check,
+// /bin/ls); a browser command with anything but one URL throws, so no real browser opens while the fake is in place.
 const replaceBrowserCommand = (onCleanup, standIn) => {
     const opened = [];
     const { execFile } = childProcess;
-    const fake = (command, args, options, callback) => {
-        const [url] = args;
-        if (command !== BROWSER_COMMAND || url === undefined) {
-            throw new Error(`The fake browser expected ${BROWSER_COMMAND} <url>, not ${command} ${args.join(' ')}`);
+    const promisifiedExecFile = promisify(execFile);
+    const refusal = ([command, args]) => new Error(`The fake browser expected ${BROWSER_COMMAND} <url> with a callback, not ` +
+        [command, ...(Array.isArray(args) ? args : [])].join(' '));
+    const fake = (...call) => {
+        const [command, args, options, callback] = call;
+        if (command !== BROWSER_COMMAND) {
+            return Reflect.apply(execFile, childProcess, call);
+        }
+        const url = Array.isArray(args) && args.length === 1 ? args[0] : undefined;
+        if (typeof url !== 'string' || typeof callback !== 'function') {
+            throw refusal(call);
         }
         opened.push(url);
         return standIn(url, options, callback);
     };
+    // The real execFile resolves promisify() with { stdout, stderr } through promisify.custom; the fake keeps that for the
+    // commands it passes through. The browser command is faked in its callback form only, the one runSubprocess uses.
+    Object.defineProperty(fake, promisify.custom, {
+        value: (...call) => {
+            if (call[0] === BROWSER_COMMAND) {
+                return Promise.reject(refusal(call));
+            }
+            return Reflect.apply(promisifiedExecFile, undefined, call);
+        },
+    });
     Object.assign(childProcess, { execFile: fake });
     syncBuiltinESMExports();
     onCleanup(async () => {
