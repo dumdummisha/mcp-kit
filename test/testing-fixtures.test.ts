@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process'
+import childProcess, { spawnSync } from 'node:child_process'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -90,6 +90,19 @@ describe('[testing] fake browsers', () => {
     )
 
     expect(browser.opened).toStrictEqual([])
+  })
+
+  it('should refuse a second fake browser while one is installed, replacing nothing', () => {
+    // Arrange
+    mockOpeningBrowser(onTestFinished)
+    const installed = childProcess.execFile
+
+    // Act
+    const second = (): unknown => mockGoogleBrowser(onTestFinished)
+
+    // Assert
+    expect(second).toThrow('A fake browser is already installed')
+    expect(childProcess.execFile).toBe(installed)
   })
 
   it('should report a failed Google browser through the callback alone, with no unhandled rejection', async () => {

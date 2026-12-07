@@ -2,6 +2,9 @@ import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { promisify } from 'node:util';
 import { BROWSER_COMMAND } from '../browser-login.js';
+// The fakes installed and not yet restored. One at a time: a second fake would save the first as the execFile to
+// restore, so whichever test finished first would restore the wrong one.
+const installedFakes = new WeakSet();
 // Replaces child_process.execFile for the browser command until the cleanup restores it: syncBuiltinESMExports carries
 // the replacement to every `import { execFile }` binding, the kit's runSubprocess included. Every other command goes to
 // the real execFile, so the code under test keeps the programs it runs itself (the private files' access list check,
@@ -9,6 +12,9 @@ import { BROWSER_COMMAND } from '../browser-login.js';
 const replaceBrowserCommand = (onCleanup, standIn) => {
     const opened = [];
     const { execFile } = childProcess;
+    if (installedFakes.has(execFile)) {
+        throw new Error('A fake browser is already installed; install the next one after the test that holds it finished');
+    }
     const promisifiedExecFile = promisify(execFile);
     const refusal = ([command, args]) => new Error(`The fake browser expected ${BROWSER_COMMAND} <url> with a callback, not ` +
         [command, ...(Array.isArray(args) ? args : [])].join(' '));
@@ -34,6 +40,7 @@ const replaceBrowserCommand = (onCleanup, standIn) => {
             return Reflect.apply(promisifiedExecFile, undefined, call);
         },
     });
+    installedFakes.add(fake);
     Object.assign(childProcess, { execFile: fake });
     syncBuiltinESMExports();
     onCleanup(async () => {

@@ -14,6 +14,10 @@ type BrowserStandIn = (
   callback: ExecFileCallback
 ) => childProcess.ChildProcess
 
+// The fakes installed and not yet restored. One at a time: a second fake would save the first as the execFile to
+// restore, so whichever test finished first would restore the wrong one.
+const installedFakes = new WeakSet<object>()
+
 // Replaces child_process.execFile for the browser command until the cleanup restores it: syncBuiltinESMExports carries
 // the replacement to every `import { execFile }` binding, the kit's runSubprocess included. Every other command goes to
 // the real execFile, so the code under test keeps the programs it runs itself (the private files' access list check,
@@ -21,6 +25,11 @@ type BrowserStandIn = (
 const replaceBrowserCommand = (onCleanup: CleanupRegistrar, standIn: BrowserStandIn): string[] => {
   const opened: string[] = []
   const { execFile } = childProcess
+
+  if (installedFakes.has(execFile)) {
+    throw new Error('A fake browser is already installed; install the next one after the test that holds it finished')
+  }
+
   const promisifiedExecFile = promisify(execFile)
 
   const refusal = ([command, args]: unknown[]): Error =>
@@ -59,6 +68,7 @@ const replaceBrowserCommand = (onCleanup: CleanupRegistrar, standIn: BrowserStan
     },
   })
 
+  installedFakes.add(fake)
   Object.assign(childProcess, { execFile: fake })
   syncBuiltinESMExports()
 
