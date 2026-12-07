@@ -1,7 +1,7 @@
 import childProcess, { spawnSync } from 'node:child_process'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { appendFile, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 
 import { describe, expect, it, onTestFinished } from 'vitest'
 
@@ -91,6 +91,43 @@ describe('[testing] createCliStubs', () => {
     // Assert
     expect(JSON.parse(stdout)).toStrictEqual({ streams: [], format: { duration: '0.1' } })
     expect(stubs.calls(program)).toStrictEqual([['--version']])
+  })
+
+  it('should report a start only once its record holds the arguments, not when the record file is created', async () => {
+    // Arrange - the fakes' folder from the script path a fake reports, and an empty record of claude, as a program killed
+    // between creating its record and writing to it leaves one
+    const stubs = createCliStubs(onTestFinished)
+    stubs.install('ffprobe', 'process.stdout.write(__filename)')
+    const { stdout: script } = await runSubprocess({
+      command: 'ffprobe',
+      args: [],
+      timeoutMs: FAKE_TIMEOUT_MS,
+      label: 'ffprobe',
+    })
+    const record = join(dirname(script), 'claude.calls')
+    await writeFile(record, '')
+    let settle = (): void => undefined
+    const running = new Promise<void>((resolve) => {
+      settle = resolve
+    })
+    let isReported = false
+    const reported = stubs.whenCalled('claude', running).then(() => {
+      isReported = true
+    })
+    onTestFinished(async () => {
+      settle()
+      await reported.catch(() => undefined)
+    })
+
+    // Act
+    await new Promise((resolve) => setImmediate(resolve))
+    const wasReportedWhileEmpty = isReported
+    await appendFile(record, '["--version"]\n')
+    await reported
+
+    // Assert
+    expect(wasReportedWhileEmpty).toBe(false)
+    expect(stubs.calls('claude')).toStrictEqual([['--version']])
   })
 
   it('should refuse a second set of fakes while the first is installed and leave the first in place', async () => {

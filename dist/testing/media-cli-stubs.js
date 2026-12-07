@@ -84,12 +84,13 @@ export const createCliStubs = (onCleanup) => {
                 .split('\n')
                 .map((line) => JSON.parse(line))
             : [],
-        whenCalled: (program, running) => untilExists(dir, callsPath(program), running),
+        whenCalled: (program, running) => untilRecorded(dir, callsPath(program), running),
     };
 };
 const isStubbedProgram = (command) => STUBBED_PROGRAMS.includes(command);
-// Waits on the folder's change events, never on a timer, so it also works on a mocked clock.
-const untilExists = (dir, path, running) => new Promise((resolve, reject) => {
+// Waits on the folder's change events, never on a timer, so it also works on a mocked clock. It waits for the record's
+// bytes, not for the file: a program killed between creating the file and writing its line leaves it empty.
+const untilRecorded = (dir, path, running) => new Promise((resolve, reject) => {
     let isSettled = false;
     const watcher = watch(dir);
     const finish = (settle) => {
@@ -101,7 +102,7 @@ const untilExists = (dir, path, running) => new Promise((resolve, reject) => {
         settle();
     };
     const check = () => {
-        if (!existsSync(path)) {
+        if (!existsSync(path) || readFileSync(path).length === 0) {
             return false;
         }
         finish(resolve);

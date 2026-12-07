@@ -22,7 +22,7 @@ export interface ICliStubs {
   readonly remove: (program: StubbedProgram) => void
   // The argument vector of each start of the program, in start order.
   readonly calls: (program: StubbedProgram) => string[][]
-  // Settles once the program has started; rejects when `running` settles first.
+  // Settles once the program has started and recorded its arguments; rejects when `running` settles first.
   readonly whenCalled: (program: StubbedProgram, running: Promise<unknown>) => Promise<void>
 }
 
@@ -133,15 +133,16 @@ export const createCliStubs = (onCleanup: CleanupRegistrar): ICliStubs => {
             .split('\n')
             .map((line) => JSON.parse(line) as string[])
         : [],
-    whenCalled: (program, running) => untilExists(dir, callsPath(program), running),
+    whenCalled: (program, running) => untilRecorded(dir, callsPath(program), running),
   }
 }
 
 const isStubbedProgram = (command: string): command is StubbedProgram =>
   (STUBBED_PROGRAMS as readonly string[]).includes(command)
 
-// Waits on the folder's change events, never on a timer, so it also works on a mocked clock.
-const untilExists = (dir: string, path: string, running: Promise<unknown>): Promise<void> =>
+// Waits on the folder's change events, never on a timer, so it also works on a mocked clock. It waits for the record's
+// bytes, not for the file: a program killed between creating the file and writing its line leaves it empty.
+const untilRecorded = (dir: string, path: string, running: Promise<unknown>): Promise<void> =>
   new Promise((resolve, reject) => {
     let isSettled = false
     const watcher = watch(dir)
@@ -157,7 +158,7 @@ const untilExists = (dir: string, path: string, running: Promise<unknown>): Prom
     }
 
     const check = (): boolean => {
-      if (!existsSync(path)) {
+      if (!existsSync(path) || readFileSync(path).length === 0) {
         return false
       }
 
