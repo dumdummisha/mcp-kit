@@ -3,6 +3,7 @@ export interface IKeySignInOptions {
     keyLabel: string;
     fileName: string;
     verify?: (key: string) => Promise<void>;
+    keySource?: string;
 }
 export interface IKeyInput extends AsyncIterable<Buffer | string> {
     isTTY?: boolean;
@@ -26,4 +27,4 @@ export interface IKeySignIn {
     login: (input?: IKeyInput, output?: IKeyOutput) => Promise<void>;
 }
 export declare const loginCommand: () => string;
-export declare const createKeySignIn: ({ serverName, keyLabel, fileName, verify }: IKeySignInOptions) => IKeySignIn;
+export declare const createKeySignIn: ({ serverName, keyLabel, fileName, verify, keySource, }: IKeySignInOptions) => IKeySignIn;

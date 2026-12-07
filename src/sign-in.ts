@@ -32,6 +32,9 @@ export interface IKeySignInOptions {
   // Checks a pasted key before it is stored, for example with the cheapest API call it authorizes; throws to refuse it,
   // with a message saying why.
   verify?: (key: string) => Promise<void>
+  // Where the user gets the key, a line login prints before its prompt, for example "Create a key at
+  // https://example.com/settings/api."
+  keySource?: string
 }
 
 export interface IKeyInput extends AsyncIterable<Buffer | string> {
@@ -69,7 +72,13 @@ export interface IKeySignIn {
 export const loginCommand = (): string => `${shellWord(process.execPath)} ${shellWord(process.argv[1] ?? '')} login`
 
 // Sign-in for a server whose credential is a key the user pastes.
-export const createKeySignIn = ({ serverName, keyLabel, fileName, verify }: IKeySignInOptions): IKeySignIn => {
+export const createKeySignIn = ({
+  serverName,
+  keyLabel,
+  fileName,
+  verify,
+  keySource,
+}: IKeySignInOptions): IKeySignIn => {
   const path = join(stateDirectory(serverName), fileName)
   const shown = shownPath(path, homedir())
 
@@ -125,6 +134,10 @@ export const createKeySignIn = ({ serverName, keyLabel, fileName, verify }: IKey
         `This terminal cannot hide what is typed, so the ${keyLabel} is not read from it. Pipe it in instead: ` +
           `<a command that prints the key> | ${loginCommand()}`
       )
+    }
+
+    if (keySource !== undefined) {
+      output.write(`${keySource}\n`)
     }
 
     output.write(`Paste the ${keyLabel} and press Enter (it is not shown): `)

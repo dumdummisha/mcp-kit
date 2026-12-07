@@ -16,7 +16,7 @@ const PLAIN_SHELL_WORD = /^[\w@%+=:,./-]+$/u;
 // whether a client launched it with node, npx or an absolute path.
 export const loginCommand = () => `${shellWord(process.execPath)} ${shellWord(process.argv[1] ?? '')} login`;
 // Sign-in for a server whose credential is a key the user pastes.
-export const createKeySignIn = ({ serverName, keyLabel, fileName, verify }) => {
+export const createKeySignIn = ({ serverName, keyLabel, fileName, verify, keySource, }) => {
     const path = join(stateDirectory(serverName), fileName);
     const shown = shownPath(path, homedir());
     // What to remove names the refused object. A refused folder is moved aside whole, so the other files the server
@@ -54,6 +54,9 @@ export const createKeySignIn = ({ serverName, keyLabel, fileName, verify }) => {
         if (isTerminal && (setRawMode === undefined || input.isRaw !== true)) {
             throw new Error(`This terminal cannot hide what is typed, so the ${keyLabel} is not read from it. Pipe it in instead: ` +
                 `<a command that prints the key> | ${loginCommand()}`);
+        }
+        if (keySource !== undefined) {
+            output.write(`${keySource}\n`);
         }
         output.write(`Paste the ${keyLabel} and press Enter (it is not shown): `);
         const key = (isTerminal && setRawMode !== undefined ? await readHiddenLine(input, setRawMode, wasRaw) : await readAll(input)).trim();

@@ -100,6 +100,31 @@ describe('[sign-in] Key sign-in', () => {
     expect(written.join('')).toMatch(/Stored the Example API key in ~\/\.kit-test-\d+\/api-key\./u)
   })
 
+  it('should print where to get the key on its own line before the prompt', async () => {
+    // Arrange
+    serverCount += 1
+    const serverName = `kit-test-${serverCount}`
+    onTestFinished(() => rm(join(home.path, `.${serverName}`), { recursive: true, force: true }))
+
+    const signIn = createKeySignIn({
+      serverName,
+      keyLabel: 'Example API key',
+      fileName: 'api-key',
+      keySource: 'Create a key at https://example.com/settings/api.',
+    })
+
+    const { output, written } = capture()
+
+    // Act
+    await signIn.login(Readable.from(['key-123\n']) as unknown as IKeyInput, output)
+
+    // Assert
+    expect(written.slice(0, 2)).toStrictEqual([
+      'Create a key at https://example.com/settings/api.\n',
+      'Paste the Example API key and press Enter (it is not shown): ',
+    ])
+  })
+
   it.for<[string, number, boolean]>([
     ['an unsafe key file, warning to rotate the key', 0o644, true],
     ['a private key file without a warning', 0o600, false],
