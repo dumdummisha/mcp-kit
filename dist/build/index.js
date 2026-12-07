@@ -1,11 +1,11 @@
 import { once } from 'node:events';
 import { chmod, cp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { join, posix, sep } from 'node:path';
+import { join, sep } from 'node:path';
 import { z } from 'zod';
 import { errorMessage } from '../errors.js';
 import { sleep } from '../format.js';
-import { statIfPresent } from '../fs.js';
+import { isPackagePath, statIfPresent } from '../fs.js';
 import { KILL_GRACE_MS, within } from '../process-group.js';
 import { loadServedSkills } from '../skills.js';
 // The entry every package's bin runs; dist/ holds it and nothing that needs node_modules.
@@ -407,8 +407,6 @@ const extraEntries = async (root, declared) => {
     }
     return bundles;
 };
-// A relative path inside the package, written the one way path.posix.normalize writes it.
-const isPackagePath = (path) => path === posix.normalize(path) && !posix.isAbsolute(path) && path !== '..' && !path.startsWith('../');
 // dist/ was emptied, so its declaration is always new. A package.json the package keeps in another folder (an
 // OpenCode plugin's, in hooks/) is left as it is when it already declares ES modules, and refused when it does not.
 const declareModuleScope = async (root, folder) => {

@@ -1,6 +1,6 @@
 import { type ChildProcessByStdio, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { cp, mkdtemp, rm } from 'node:fs/promises'
+import { cp, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { type Readable, type Writable } from 'node:stream'
@@ -8,8 +8,9 @@ import { type Readable, type Writable } from 'node:stream'
 import { Client } from '@modelcontextprotocol/client'
 import { deserializeMessage } from '@modelcontextprotocol/server'
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio'
+import { z } from 'zod'
 
-import { statIfPresent } from '../fs.js'
+import { isPackagePath, statIfPresent } from '../fs.js'
 import { KILL_GRACE_MS, terminateGroup } from '../process-group.js'
 import { type CleanupRegistrar } from './in-memory.js'
 
@@ -156,20 +157,59 @@ const watchProtocolOutput = (stdout: Readable): Promise<never> =>
     })
   })
 
-// The parts of the layout (C1) a package ships, each optional: a package with no server and no bundle has no dist/.
-const SHIPPED_PARTS = ['dist', 'skills', 'hooks', 'mcp.json'] as const
+// The parts of the layout (C1) a package without package.json files ships, each optional: a package with no server and
+// no bundle has no dist/.
+const LAYOUT_PARTS = ['dist', 'skills', 'hooks', 'mcp.json'] as const
 
-// What a package runs from: the shipped parts it has, copied without the sources or node_modules into a temporary
-// folder that the teardown removes. Returns the staged folder.
+// A files entry npm expands as a pattern (a glob, or a negation that starts with !), which a plain copy cannot follow.
+const PATTERN_CHARACTERS = /[*?[\]{}!]/u
+
+const PackageFilesSchema = z.object({ files: z.array(z.string()).optional() })
+
+// What a package runs from: what it ships, copied without the sources or node_modules into a temporary folder that the
+// teardown removes. A package ships the entries of its package.json files, so a run-time folder it adds there is staged
+// too; without files, the parts of the layout it has. Returns the staged folder.
 export const stagePackage = async (root: string, onCleanup: CleanupRegistrar): Promise<string> => {
+  const parts = await shippedParts(root)
   const staged = await mkdtemp(join(tmpdir(), 'mcp-kit-staged-'))
   onCleanup(() => rm(staged, { recursive: true, force: true }))
 
-  for (const part of SHIPPED_PARTS) {
-    if ((await statIfPresent(join(root, part))) !== undefined) {
-      await cp(join(root, part), join(staged, part), { recursive: true })
-    }
+  for (const part of parts) {
+    await cp(join(root, part), join(staged, part), { recursive: true })
   }
 
   return staged
+}
+
+// Each files entry is a plain path the package has: a pattern or a missing path would stage something other than what
+// the package ships, so either fails before anything is copied.
+const shippedParts = async (root: string): Promise<string[]> => {
+  const { files } = PackageFilesSchema.parse(JSON.parse(await readFile(join(root, 'package.json'), 'utf8')))
+
+  if (files === undefined) {
+    const present: string[] = []
+
+    for (const part of LAYOUT_PARTS) {
+      if ((await statIfPresent(join(root, part))) !== undefined) {
+        present.push(part)
+      }
+    }
+
+    return present
+  }
+
+  for (const entry of files) {
+    if (!isPackagePath(entry) || PATTERN_CHARACTERS.test(entry)) {
+      throw new Error(
+        `package.json files lists ${entry}; stagePackage copies plain paths inside the package, so list each file or ` +
+          'folder itself'
+      )
+    }
+
+    if ((await statIfPresent(join(root, entry))) === undefined) {
+      throw new Error(`package.json files lists ${entry}, which the package does not have; build it before staging`)
+    }
+  }
+
+  return files
 }

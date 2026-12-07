@@ -70,6 +70,19 @@ const endsWithin = async (pid: number, boundMs: number): Promise<boolean> => {
 const homesMade = async (): Promise<string[]> =>
   Promise.all(vi.mocked(recordedMkdtemp).mock.results.map((result) => result.value as Promise<string>))
 
+// A package folder for stagePackage; `files` maps relative paths to their content.
+const packageWith = async (files: Record<string, string>): Promise<string> => {
+  const root = await mkdtemp(join(tmpdir(), 'mcp-kit-stage-'))
+  onTestFinished(() => rm(root, { recursive: true, force: true }))
+
+  for (const [path, content] of Object.entries(files)) {
+    await mkdir(join(root, path, '..'), { recursive: true })
+    await writeFile(join(root, path), content)
+  }
+
+  return root
+}
+
 describe('[testing] startStdioServer', () => {
   it.for<[string, (folder: string) => Promise<{ executable: string; cwd: string }>, string]>([
     [
@@ -155,17 +168,16 @@ describe('[testing] startStdioServer', () => {
 })
 
 describe('[testing] stagePackage', () => {
-  it('should stage the parts a package without a server ships, its mcp.json included, and no dist/', async () => {
+  it('should stage the parts a package without files and without a server ships, its mcp.json included', async () => {
     // Arrange - hooks/, skills/ and a wrapped server's mcp.json, beside sources that do not ship
-    const root = await mkdtemp(join(tmpdir(), 'mcp-kit-stage-'))
-    onTestFinished(() => rm(root, { recursive: true, force: true }))
-    await mkdir(join(root, 'hooks'))
-    await mkdir(join(root, 'skills', 'guide'), { recursive: true })
-    await mkdir(join(root, 'src'))
-    await writeFile(join(root, 'hooks', 'stop.sh'), '#!/bin/sh\n')
-    await writeFile(join(root, 'skills', 'guide', 'SKILL.md'), '# Guide\n')
-    await writeFile(join(root, 'mcp.json'), '{"mcpServers":{}}\n')
-    await writeFile(join(root, 'src', 'notes.ts'), '')
+    const root = await packageWith({
+      'package.json': '{}',
+      'hooks/stop.sh': '#!/bin/sh\n',
+      'skills/guide/SKILL.md': '# Guide\n',
+      'mcp.json': '{"mcpServers":{}}\n',
+      'src/notes.ts': '',
+    })
+
     const { cleanups, runCleanups } = registrar()
     onTestFinished(runCleanups)
 
@@ -175,5 +187,51 @@ describe('[testing] stagePackage', () => {
     // Assert
     expect((await readdir(staged)).sort()).toStrictEqual(['hooks', 'mcp.json', 'skills'])
     expect(await readFile(join(staged, 'mcp.json'), 'utf8')).toBe('{"mcpServers":{}}\n')
+  })
+
+  it('should stage exactly the entries of package.json files, a run-time folder and a nested file included', async () => {
+    // Arrange - profiles/ is read at run time; hooks/ and src/ are not listed, so they do not ship
+    const root = await packageWith({
+      'package.json': JSON.stringify({ files: ['dist', 'profiles/', 'rules/worker-rules.md'] }),
+      'dist/cli.js': '',
+      'profiles/review.md': '# Review\n',
+      'rules/worker-rules.md': '# Rules\n',
+      'rules/draft.md': '',
+      'hooks/stop.js': '',
+      'src/cli.ts': '',
+    })
+
+    const { cleanups, runCleanups } = registrar()
+    onTestFinished(runCleanups)
+
+    // Act
+    const staged = await stagePackage(root, (cleanup) => cleanups.push(cleanup))
+
+    // Assert
+    expect((await readdir(staged)).sort()).toStrictEqual(['dist', 'profiles', 'rules'])
+    expect(await readdir(join(staged, 'rules'))).toStrictEqual(['worker-rules.md'])
+    expect(await readFile(join(staged, 'profiles', 'review.md'), 'utf8')).toBe('# Review\n')
+  })
+
+  it.for<[string, string, string]>([
+    ['a glob', 'dist/**/*.js', 'package.json files lists dist/**/*.js; stagePackage copies plain paths'],
+    ['a negation', '!dist/test', 'package.json files lists !dist/test; stagePackage copies plain paths'],
+    ['a path out of the package', '../shared', 'package.json files lists ../shared; stagePackage copies plain paths'],
+    [
+      'a path the package does not have',
+      'catalog',
+      'package.json files lists catalog, which the package does not have',
+    ],
+  ])('should fail on a files entry that is %s, staging nothing', async ([, entry, message]) => {
+    // Arrange
+    const root = await packageWith({ 'package.json': JSON.stringify({ files: ['dist', entry] }), 'dist/cli.js': '' })
+    const { cleanups, runCleanups } = registrar()
+    onTestFinished(runCleanups)
+    vi.mocked(recordedMkdtemp).mockClear()
+
+    // Act + Assert
+    await expect(stagePackage(root, (cleanup) => cleanups.push(cleanup))).rejects.toThrow(message)
+    expect(vi.mocked(recordedMkdtemp).mock.calls).toStrictEqual([])
+    expect(cleanups).toStrictEqual([])
   })
 })

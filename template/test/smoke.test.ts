@@ -1,5 +1,6 @@
-// Drives the built server over real stdio from a staged copy of dist/ and skills/ alone, with no sources and no
-// node_modules. Run it with `pnpm test:smoke`, which builds dist/ first.
+// Drives the built server over real stdio from a staged copy of what package.json files lists (dist/ and skills/;
+// add a run-time folder there), with no sources and no node_modules. Run it with `pnpm test:smoke`, which builds dist/
+// first.
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
