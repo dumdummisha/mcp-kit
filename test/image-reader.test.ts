@@ -258,6 +258,17 @@ describe('[image-reader] readImage - downloads', () => {
 })
 
 describe('[image-reader] Sources the reader refuses', () => {
+  it('should refuse a download URL that does not parse without quoting it', async () => {
+    // Act
+    const attempt = readImage({ ...VISION, source: 'https://[bad?X-Signature=secret-token' })
+
+    // Assert
+    await expect(attempt).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+      message: 'Image download URL is not a valid URL.',
+    })
+  })
+
   it('should refuse a relative path when no folder was named', async () => {
     // Act
     const attempt = readImage({ ...VISION, source: 'screen.png' })

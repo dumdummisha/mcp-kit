@@ -43,7 +43,7 @@ export const download = (
   signal: AbortSignal | undefined,
   toExtension: (url: string, contentType: string | null) => string
 ): Promise<{ buffer: Buffer; extension: string }> => {
-  const named = downloadLabel(url)
+  const named = downloadLabel(url, kind)
 
   return fetchWithDeadline(
     url,
@@ -71,11 +71,15 @@ export const download = (
 
 // The URL a download's messages name: without the query string and fragment, where a signed URL carries its
 // credentials, and without any user info, since the message reaches the calling model. A redirect is named by the URL
-// the caller gave, in this form.
-const downloadLabel = (url: string): string => {
-  const { origin, pathname } = new URL(url)
+// the caller gave, in this form. A URL that does not parse is refused without quoting it, for the same reason.
+const downloadLabel = (url: string, kind: MediaKind): string => {
+  const parsed = URL.parse(url)
 
-  return `${origin}${pathname}`
+  if (parsed === null) {
+    throw new ToolError(`${kind} download URL is not a valid URL.`, 'VALIDATION_ERROR')
+  }
+
+  return `${parsed.origin}${parsed.pathname}`
 }
 
 // A fresh folder in the system's temporary folder, readable by the user only, since what goes in it (an attachment, the
