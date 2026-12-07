@@ -45,7 +45,7 @@ export const download = (
   fetchWithDeadline(
     url,
     { redirect: 'follow', headers: { 'User-Agent': DOWNLOAD_USER_AGENT } },
-    { label: `${kind} download from "${url}"`, timeoutMs: DOWNLOAD_TIMEOUT_MS[kind], signal },
+    { label: `${kind} download from "${downloadLabel(url)}"`, timeoutMs: DOWNLOAD_TIMEOUT_MS[kind], signal },
     async (response) => {
       if (!response.ok) {
         throw new ToolError(
@@ -64,6 +64,14 @@ export const download = (
       return { buffer, extension }
     }
   )
+
+// The URL a download's timeout, cancel and connection errors name: without the query string and fragment, where a signed
+// URL carries its credentials, and without any user info, since the message reaches the calling model.
+const downloadLabel = (url: string): string => {
+  const { origin, pathname } = new URL(url)
+
+  return `${origin}${pathname}`
+}
 
 // A fresh folder in the system's temporary folder, readable by the user only, since what goes in it (an attachment, the
 // frames of a video) may be private. The caller removes it with removeTempPath.

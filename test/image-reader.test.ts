@@ -1,11 +1,13 @@
 import { existsSync } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
 import { describe, expect, it, onTestFinished } from 'vitest'
 
 import { readImage, readImageBytes, readImages } from '../src/image-reader.js'
+import { boundPort } from '../src/testing/listeners.js'
 import {
   createCliStubs,
   ECHO_OPENCODE,
@@ -152,6 +154,50 @@ describe('[image-reader] readImage - oversized images', () => {
       message: expect.stringContaining('ffmpeg failed to downscale image'),
     })
     expect(stubs.calls('opencode')).toStrictEqual([])
+  })
+})
+
+describe('[image-reader] readImage - downloads', () => {
+  it('should name a cancelled download by its URL without the query string and fragment', async () => {
+    // Arrange - a host that sends its headers and then stalls the body
+    let markRequested: () => void = () => undefined
+    const requested = new Promise<void>((resolve) => {
+      markRequested = resolve
+    })
+    const server = createServer((_request, response) => {
+      response.writeHead(200, { 'content-type': 'image/png' })
+      response.flushHeaders()
+      markRequested()
+    })
+    server.listen(0, '127.0.0.1')
+    const port = await boundPort(server)
+    onTestFinished(
+      () =>
+        new Promise<void>((resolve) => {
+          server.close(() => resolve())
+          server.closeAllConnections()
+        })
+    )
+    const controller = new AbortController()
+    const running = readImage({
+      ...VISION,
+      source: `http://127.0.0.1:${port}/attachment.png?X-Signature=secret-token#page=2`,
+      signal: controller.signal,
+    })
+    onTestFinished(async () => {
+      controller.abort()
+      await running.catch(() => undefined)
+    })
+    await requested
+
+    // Act
+    controller.abort()
+
+    // Assert
+    await expect(running).rejects.toMatchObject({
+      code: 'ABORTED',
+      message: `Image download from "http://127.0.0.1:${port}/attachment.png" was cancelled.`,
+    })
   })
 })
 
