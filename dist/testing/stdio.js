@@ -7,13 +7,15 @@ import { Client } from '@modelcontextprotocol/client';
 import { deserializeMessage } from '@modelcontextprotocol/server';
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { statIfPresent } from '../fs.js';
+import { KILL_GRACE_MS, terminateGroup } from '../process-group.js';
 // How much of a stray stdout line an error quotes: one 80-column terminal line, so the message stays readable.
 const LINE_START_CHARS = 80;
 // Starts a built server over real stdio and connects an SDK client with 'auto' negotiation, which catches a missing
 // shebang or mode and startup errors; a line on stdout that is not a protocol message before the client connects
 // rejects the start, and one after it rejects strayOutput. The child gets a private HOME, so it never reads or writes
 // the user's own state. A child that cannot be started rejects at once. The teardown, registered before the folder
-// exists, kills a child still running and then always removes HOME.
+// exists, ends the child's process group (SIGTERM, then SIGKILL after the kit's kill grace) and then always removes
+// HOME.
 export const startStdioServer = async ({ executable, args = [], cwd, env = {} }, onCleanup) => {
     if (Object.hasOwn(env, 'HOME')) {
         throw new Error("HOME is the helper's private folder; arrange files under the home it returns instead");
@@ -23,8 +25,10 @@ export const startStdioServer = async ({ executable, args = [], cwd, env = {} },
     let exited;
     onCleanup(async () => {
         try {
-            if (child?.pid !== undefined && child.exitCode === null && child.signalCode === null) {
-                child.kill('SIGKILL');
+            // The child leads its own group, so what it started (a helper holding its stdout, a tunnel) ends with it, even
+            // once the child itself has exited.
+            if (child?.pid !== undefined) {
+                await terminateGroup(child.pid, KILL_GRACE_MS, () => undefined);
                 await exited;
             }
         }
@@ -39,6 +43,7 @@ export const startStdioServer = async ({ executable, args = [], cwd, env = {} },
         cwd,
         env: { PATH: process.env.PATH ?? '', ...env, HOME: home },
         stdio: ['pipe', 'pipe', 'inherit'],
+        detached: true,
     });
     const started = child;
     exited = new Promise((resolve) => {

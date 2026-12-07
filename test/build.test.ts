@@ -8,6 +8,7 @@ import { describe, expect, it, onTestFinished } from 'vitest'
 
 import { buildPackage, writeLaunchDescriptor } from '../src/build/index.js'
 import { statIfPresent } from '../src/fs.js'
+import { isProcessRunning } from '../src/testing/process-fixture.js'
 
 const KIT_ROOT = fileURLToPath(new URL('..', import.meta.url))
 
@@ -435,5 +436,28 @@ describe('[build] writeLaunchDescriptor', () => {
         'JSON-RPC message, starting "ready"'
     )
     expect(await statIfPresent(join(root, 'dist', 'launch.json'))).toBeUndefined()
+  })
+
+  it('should end the process group of the built server, so a helper it started does not outlive the build', async () => {
+    // Arrange - the server starts a long-lived helper in its group and records the helper's pid before serving
+    const { root, mark } = await builtServer(
+      "import { spawn } from 'node:child_process'\n" +
+        "const helper = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })\n" +
+        'appendFileSync(process.env.FIXTURE_MARK, String(helper.pid))\n' +
+        'serve()'
+    )
+    onTestFinished(async () => {
+      const pid = Number(await readFile(mark, 'utf8'))
+
+      if (isProcessRunning(pid)) {
+        process.kill(pid, 'SIGKILL')
+      }
+    })
+
+    // Act
+    await writeLaunchDescriptor(root)
+
+    // Assert
+    expect(isProcessRunning(Number(await readFile(mark, 'utf8')))).toBe(false)
   })
 })
