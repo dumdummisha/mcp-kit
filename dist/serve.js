@@ -3,8 +3,9 @@ import { errorMessage } from './errors.js';
 // Modern protocol only: a client that offers only the 2025 initialize handshake is refused.
 export const SERVE_OPTIONS = { legacy: 'reject' };
 // Serves over stdin and stdout, calling `createServer` once per client connection, and shuts the process down once on
-// SIGINT, SIGTERM, stdin's end or close, a stdout write error or a read buffer overflow: Claude Code and Codex signal
-// without closing stdin, OpenCode and Antigravity close stdin first. Call it before any slow setup, so discovery never
+// SIGINT, SIGTERM, SIGHUP, stdin's end or close, a stdout write error or a read buffer overflow: Claude Code and Codex
+// signal without closing stdin, OpenCode and Antigravity close stdin first, and a terminal that goes away sends SIGHUP,
+// whose default would end the process without releasing what it holds. Call it before any slow setup, so discovery never
 // waits on it.
 export const serveOverStdio = (createServer, { close } = {}) => {
     const transport = new StdioServerTransport();
@@ -34,6 +35,7 @@ export const serveOverStdio = (createServer, { close } = {}) => {
     };
     process.on('SIGINT', shutdown);
     process.on('SIGTERM', shutdown);
+    process.on('SIGHUP', shutdown);
 };
 // The server's command line: no arguments serves MCP over stdio; a known subcommand runs and exits; anything else is
 // refused with the usage on stderr and exit status 2, so a mistyped command never starts a server that waits on stdin.

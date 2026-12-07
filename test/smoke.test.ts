@@ -137,6 +137,7 @@ describe('built package over stdio, from a staged copy of dist/, skills/ and hoo
   it.for<[string, (server: IStdioServer) => void, boolean]>([
     ['SIGINT', ({ child }) => child.kill('SIGINT'), true],
     ['SIGTERM', ({ child }) => child.kill('SIGTERM'), true],
+    ['SIGHUP', ({ child }) => child.kill('SIGHUP'), true],
     ['stdin EOF', ({ child }) => child.stdin.end(), true],
     [
       'a stdin line longer than the read buffer',

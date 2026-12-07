@@ -12,8 +12,9 @@ export interface IServeOptions {
 }
 
 // Serves over stdin and stdout, calling `createServer` once per client connection, and shuts the process down once on
-// SIGINT, SIGTERM, stdin's end or close, a stdout write error or a read buffer overflow: Claude Code and Codex signal
-// without closing stdin, OpenCode and Antigravity close stdin first. Call it before any slow setup, so discovery never
+// SIGINT, SIGTERM, SIGHUP, stdin's end or close, a stdout write error or a read buffer overflow: Claude Code and Codex
+// signal without closing stdin, OpenCode and Antigravity close stdin first, and a terminal that goes away sends SIGHUP,
+// whose default would end the process without releasing what it holds. Call it before any slow setup, so discovery never
 // waits on it.
 export const serveOverStdio = (createServer: () => McpServer, { close }: IServeOptions = {}): void => {
   const transport = new StdioServerTransport()
@@ -53,6 +54,7 @@ export const serveOverStdio = (createServer: () => McpServer, { close }: IServeO
 
   process.on('SIGINT', shutdown)
   process.on('SIGTERM', shutdown)
+  process.on('SIGHUP', shutdown)
 }
 
 export interface ICliOptions {
