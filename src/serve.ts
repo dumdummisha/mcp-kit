@@ -61,38 +61,63 @@ export const serveOverStdio = (createServer: () => McpServer, { close }: IServeO
   process.on('SIGHUP', shutdown)
 }
 
+// A subcommand that takes arguments, such as `login <site>`: it gets every argument after its name and checks them
+// itself. A subcommand given as a plain function takes none.
+export interface ICliCommandWithArguments {
+  // Its arguments as the usage line shows them, for example "<site>" or "[<site>]".
+  usage: string
+  run: (args: string[]) => Promise<void>
+}
+
 export interface ICliOptions {
   // Runs when the server is started with no arguments, as every MCP client starts it.
   serve: () => void | Promise<void>
   // Subcommands a person runs in a terminal, such as `login`.
-  commands?: Record<string, () => Promise<void>>
+  commands?: Record<string, (() => Promise<void>) | ICliCommandWithArguments>
 }
 
 // The server's command line: no arguments serves MCP over stdio; a known subcommand runs and exits; anything else is
 // refused with the usage on stderr and exit status 2, so a mistyped command never starts a server that waits on stdin.
+// A refusal never repeats what was typed, since a person may have pasted a credential as an argument.
 export const runCli = async ({ serve, commands = {} }: ICliOptions, args = process.argv.slice(2)): Promise<void> => {
-  const [command, ...rest] = args
+  const [name, ...rest] = args
 
-  if (command === undefined) {
+  if (name === undefined) {
     await serve()
 
     return
   }
 
   // Only the caller's own entries are commands: an inherited name such as toString or __proto__ is unknown.
-  const run = Object.hasOwn(commands, command) ? commands[command] : undefined
+  const command = Object.hasOwn(commands, name) ? commands[name] : undefined
 
-  if (run === undefined || rest.length > 0) {
-    const usage = ['(no arguments) serve MCP over stdio', ...Object.keys(commands)].join('; ')
-    process.stderr.write(`Unknown command: ${args.join(' ')}. Usage: ${usage}\n`)
+  const refuse = (reason: string): void => {
+    const usage = [
+      '(no arguments) serve MCP over stdio',
+      ...Object.entries(commands).map(([known, entry]) =>
+        typeof entry === 'function' ? known : `${known} ${entry.usage}`
+      ),
+    ].join('; ')
+
+    process.stderr.write(`${reason} Usage: ${usage}\n`)
     process.exitCode = 2
+  }
+
+  if (command === undefined) {
+    refuse('Unknown command.')
+
+    return
+  }
+
+  if (typeof command === 'function' && rest.length > 0) {
+    refuse(`The ${name} command takes no arguments.`)
 
     return
   }
 
   // A command a person runs reports its failure as one line, not a stack trace.
   try {
-    await run()
+    await (typeof command === 'function' ? command() : command.run(rest))
   } catch (error) {
     process.stderr.write(`${errorMessage(error)}\n`)
     process.exitCode = 1

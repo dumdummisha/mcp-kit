@@ -18,7 +18,7 @@ export { confirmGroupEnded, GROUP_POLL_MS, type IGroupExit, type IGroupLeader, t
 export { progressOf } from './progress.js';
 export { LineRedactor, PRIVATE_KEY_WITHHELD, REDACTED, redactError, redactText, SECRET_PATTERNS, type StreamEnd, } from './redaction.js';
 export { errorResult, fitted, type IServerInfo, MAX_LINE_BYTES, stamp, textResult } from './results.js';
-export { type ICliOptions, type IServeOptions, runCli, SERVE_OPTIONS, serveOverStdio } from './serve.js';
+export { type ICliCommandWithArguments, type ICliOptions, type IServeOptions, runCli, SERVE_OPTIONS, serveOverStdio, } from './serve.js';
 export { createKeySignIn, type IKeyInput, type IKeyOutput, type IKeySignIn, type IKeySignInOptions, loginCommand, } from './sign-in.js';
 export { loadServedSkills, skillsDirectory } from './skills.js';
 export { assertMigrationsNumbered, assertSupportedSchema, type ISqliteMigration, migrateSqlite, rollBackOpenTransaction, } from './sqlite-migrations.js';

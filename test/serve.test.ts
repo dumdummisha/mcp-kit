@@ -41,23 +41,41 @@ describe('[serve] runCli - the server command line', () => {
     expect(process.exitCode).toBe(undefined)
   })
 
-  it.for<[string[]]>([[['logn']], [['login', 'extra']], [['toString']], [['__proto__']], [['hasOwnProperty']]])(
-    'should refuse %j with the usage and exit status 2',
+  it.for<[string[], string]>([
+    [['logn'], 'Unknown command.'],
+    [['toString'], 'Unknown command.'],
+    [['__proto__'], 'Unknown command.'],
+    [['hasOwnProperty'], 'Unknown command.'],
+    [['sk-pasted-secret'], 'Unknown command.'],
+    [['login', 'sk-pasted-secret'], 'The login command takes no arguments.'],
+  ])('should refuse %j with the usage alone and exit status 2', async ([args, reason]) => {
+    // Arrange
+    const written = captureStderr()
+    const serve = vi.fn()
+    const login = vi.fn(() => Promise.resolve())
+
+    // Act
+    await runCli({ serve, commands: { login, connect: { usage: '<site>', run: () => Promise.resolve() } } }, args)
+
+    // Assert
+    expect(serve).not.toHaveBeenCalled()
+    expect(login).not.toHaveBeenCalled()
+    expect(process.exitCode).toBe(2)
+    expect(written).toStrictEqual([`${reason} Usage: (no arguments) serve MCP over stdio; login; connect <site>\n`])
+  })
+
+  it.for<[string[]]>([[['connect', 'example.atlassian.net']], [['connect']], [['connect', 'a', 'b']]])(
+    'should pass %j the arguments after its name to a command that takes arguments',
     async ([args]) => {
       // Arrange
-      const written = captureStderr()
-      const serve = vi.fn()
+      const run = vi.fn((_args: string[]) => Promise.resolve())
 
       // Act
-      await runCli({ serve, commands: { login: () => Promise.resolve() } }, args)
+      await runCli({ serve: vi.fn(), commands: { connect: { usage: '[<site>]', run } } }, args)
 
       // Assert
-      expect(serve).not.toHaveBeenCalled()
-      expect(process.exitCode).toBe(2)
-
-      expect(written).toStrictEqual([
-        `Unknown command: ${args.join(' ')}. Usage: (no arguments) serve MCP over stdio; login\n`,
-      ])
+      expect(run.mock.calls).toStrictEqual([[args.slice(1)]])
+      expect(process.exitCode).toBe(undefined)
     }
   )
 

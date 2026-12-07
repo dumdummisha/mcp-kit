@@ -86,7 +86,14 @@ export {
   type StreamEnd,
 } from './redaction.js'
 export { errorResult, fitted, type IServerInfo, MAX_LINE_BYTES, stamp, textResult } from './results.js'
-export { type ICliOptions, type IServeOptions, runCli, SERVE_OPTIONS, serveOverStdio } from './serve.js'
+export {
+  type ICliCommandWithArguments,
+  type ICliOptions,
+  type IServeOptions,
+  runCli,
+  SERVE_OPTIONS,
+  serveOverStdio,
+} from './serve.js'
 export {
   createKeySignIn,
   type IKeyInput,

@@ -42,23 +42,34 @@ export const serveOverStdio = (createServer, { close } = {}) => {
 };
 // The server's command line: no arguments serves MCP over stdio; a known subcommand runs and exits; anything else is
 // refused with the usage on stderr and exit status 2, so a mistyped command never starts a server that waits on stdin.
+// A refusal never repeats what was typed, since a person may have pasted a credential as an argument.
 export const runCli = async ({ serve, commands = {} }, args = process.argv.slice(2)) => {
-    const [command, ...rest] = args;
-    if (command === undefined) {
+    const [name, ...rest] = args;
+    if (name === undefined) {
         await serve();
         return;
     }
     // Only the caller's own entries are commands: an inherited name such as toString or __proto__ is unknown.
-    const run = Object.hasOwn(commands, command) ? commands[command] : undefined;
-    if (run === undefined || rest.length > 0) {
-        const usage = ['(no arguments) serve MCP over stdio', ...Object.keys(commands)].join('; ');
-        process.stderr.write(`Unknown command: ${args.join(' ')}. Usage: ${usage}\n`);
+    const command = Object.hasOwn(commands, name) ? commands[name] : undefined;
+    const refuse = (reason) => {
+        const usage = [
+            '(no arguments) serve MCP over stdio',
+            ...Object.entries(commands).map(([known, entry]) => typeof entry === 'function' ? known : `${known} ${entry.usage}`),
+        ].join('; ');
+        process.stderr.write(`${reason} Usage: ${usage}\n`);
         process.exitCode = 2;
+    };
+    if (command === undefined) {
+        refuse('Unknown command.');
+        return;
+    }
+    if (typeof command === 'function' && rest.length > 0) {
+        refuse(`The ${name} command takes no arguments.`);
         return;
     }
     // A command a person runs reports its failure as one line, not a stack trace.
     try {
-        await run();
+        await (typeof command === 'function' ? command() : command.run(rest));
     }
     catch (error) {
         process.stderr.write(`${errorMessage(error)}\n`);

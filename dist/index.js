@@ -18,7 +18,7 @@ export { confirmGroupEnded, GROUP_POLL_MS, KILL_GRACE_MS, skipKillGrace, spawnGr
 export { progressOf } from './progress.js';
 export { LineRedactor, PRIVATE_KEY_WITHHELD, REDACTED, redactError, redactText, SECRET_PATTERNS, } from './redaction.js';
 export { errorResult, fitted, MAX_LINE_BYTES, stamp, textResult } from './results.js';
-export { runCli, SERVE_OPTIONS, serveOverStdio } from './serve.js';
+export { runCli, SERVE_OPTIONS, serveOverStdio, } from './serve.js';
 export { createKeySignIn, loginCommand, } from './sign-in.js';
 export { loadServedSkills, skillsDirectory } from './skills.js';
 export { assertMigrationsNumbered, assertSupportedSchema, migrateSqlite, rollBackOpenTransaction, } from './sqlite-migrations.js';
