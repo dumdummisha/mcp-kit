@@ -1,3 +1,16 @@
+// A pipe with an even run of backslashes before it (none included) would end the cell, since GFM reads a backslash
+// before a backslash or a pipe as an escape; one more backslash makes it text. A pipe already escaped stays as it is.
+const UNESCAPED_PIPE = /(?<backslashes>\\*)\|/gu
+const LINE_BREAK = /\r\n|\r|\n/gu
+
+// A row holds one line, and a cell ends only at its own pipe, whatever the value holds.
+const tableCell = (value: string): string =>
+  value
+    .replace(LINE_BREAK, ' ')
+    .replace(UNESCAPED_PIPE, (pipe, backslashes: string) => (backslashes.length % 2 === 0 ? `${backslashes}\\|` : pipe))
+
+const tableRow = (cells: string[]): string => `| ${cells.map(tableCell).join(' | ')} |`
+
 export class MarkdownBuilder {
   private readonly lines: string[] = []
 
@@ -29,10 +42,10 @@ export class MarkdownBuilder {
   public readonly build = (): string => this.lines.join('\n')
 
   public readonly table = (headers: string[], rows: string[][]): this => {
-    this.push(`| ${headers.join(' | ')} |`, `| ${headers.map(() => '---').join(' | ')} |`)
+    this.push(tableRow(headers), `| ${headers.map(() => '---').join(' | ')} |`)
 
     for (const row of rows) {
-      this.push(`| ${row.join(' | ')} |`)
+      this.push(tableRow(row))
     }
 
     return this.push('')

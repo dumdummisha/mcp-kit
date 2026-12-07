@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
+import { markdownToAdf } from '../src/adf.js'
 import { MarkdownBuilder } from '../src/markdown.js'
 
 describe('[markdown] MarkdownBuilder', () => {
@@ -35,6 +36,39 @@ describe('[markdown] MarkdownBuilder', () => {
         '',
       ].join('\n')
     )
+  })
+
+  it('should keep each cell in its column and each row on one line, whatever the values hold', () => {
+    const text = MarkdownBuilder.create()
+      .table(
+        ['a|b', 'line\none'],
+        [
+          ['x | y', 'one\r\ntwo\rthree'],
+          ['kept \\| escape', 'trailing \\\\| backslash'],
+        ]
+      )
+      .build()
+
+    expect(text).toBe(
+      [
+        '| a\\|b | line one |',
+        '| --- | --- |',
+        '| x \\| y | one two three |',
+        '| kept \\| escape | trailing \\\\\\| backslash |',
+        '',
+      ].join('\n')
+    )
+  })
+
+  it('should give a GFM parser the cells it was given', () => {
+    const text = MarkdownBuilder.create()
+      .table(['Name', 'Note'], [['a | b', 'c \\\\| d\ne']])
+      .build()
+
+    const [table] = markdownToAdf(text).content
+    const cells = table?.content?.[1]?.content?.map((cell) => cell.content?.[0]?.content?.map((node) => node.text))
+
+    expect(cells).toStrictEqual([['a | b'], ['c \\| d e']])
   })
 
   it('should fence a code block longer than any backtick run in it, at least three', () => {
