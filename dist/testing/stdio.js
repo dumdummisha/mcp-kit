@@ -10,7 +10,7 @@ import { statIfPresent } from '../fs.js';
 // pollution, a missing shebang or mode and startup errors. The child gets a private HOME, so it never reads or writes
 // the user's own state. A child that cannot be started rejects at once. The teardown, registered before the folder
 // exists, kills a child still running and then always removes HOME.
-export const startStdioServer = async ({ executable, cwd, env = {} }, onCleanup) => {
+export const startStdioServer = async ({ executable, args = [], cwd, env = {} }, onCleanup) => {
     if (Object.hasOwn(env, 'HOME')) {
         throw new Error("HOME is the helper's private folder; arrange files under the home it returns instead");
     }
@@ -31,7 +31,7 @@ export const startStdioServer = async ({ executable, cwd, env = {} }, onCleanup)
         }
     });
     home = await mkdtemp(join(tmpdir(), 'mcp-kit-home-'));
-    child = spawn(executable, [], {
+    child = spawn(executable, args, {
         cwd,
         env: { PATH: process.env.PATH ?? '', ...env, HOME: home },
         stdio: ['pipe', 'pipe', 'inherit'],

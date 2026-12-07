@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path'
 
 import { describe, expect, it, onTestFinished } from 'vitest'
 
-import { buildPackage } from '../src/build/index.js'
+import { buildPackage, writeLaunchDescriptor } from '../src/build/index.js'
 import { statIfPresent } from '../src/fs.js'
 
 const VALID_PACKAGE = { name: 'misha-fixture', bin: { 'misha-fixture': 'dist/cli.js' }, engines: { node: '>=24' } }
@@ -122,6 +122,24 @@ describe('[build] buildPackage - the package layout', () => {
         'hooks/package.json': JSON.stringify({ type: 'commonjs' }),
       },
       'hooks/package.json declares the type commonjs, but the bundles the build writes to hooks/ are ES modules',
+    ],
+    [
+      'variables declared for a package with no server',
+      { 'package.json': JSON.stringify({ ...NO_SERVER_PACKAGE, mcpKit: { env: { NOTES_REGION: 'eu' } } }) },
+      'mcpKit.env declares the variables a server is started with, and this package has no server',
+    ],
+    [
+      'a variable name that is not a portable one',
+      {
+        'package.json': JSON.stringify({ ...VALID_PACKAGE, mcpKit: { env: { 'notes-region': 'eu' } } }),
+        'src/cli.ts': ENTRY,
+      },
+      'must be an environment variable name',
+    ],
+    [
+      'HOME among the declared variables',
+      { 'package.json': JSON.stringify({ ...VALID_PACKAGE, mcpKit: { env: { HOME: '/tmp' } } }), 'src/cli.ts': ENTRY },
+      'may not be HOME',
     ],
   ])('should fail on %s', async ([, files, message]) => {
     const root = await packageWith(files)
@@ -247,5 +265,31 @@ describe('[build] buildPackage - the package layout', () => {
 
     // Assert
     expect(await readFile(join(root, 'dist', 'cli.js'), 'utf8')).not.toContain('exports.McpServer')
+  })
+})
+
+describe('[build] writeLaunchDescriptor', () => {
+  it('should write no descriptor for a package with no server', async () => {
+    // Arrange
+    const root = await packageWith({ 'package.json': JSON.stringify(NO_SERVER_PACKAGE) })
+
+    // Act
+    await writeLaunchDescriptor(root)
+
+    // Assert
+    expect(await statIfPresent(join(root, 'dist'))).toBeUndefined()
+  })
+
+  it('should fail, writing nothing, when the built server exits before listing its tools', async () => {
+    // Arrange
+    const root = await packageWith({ 'package.json': JSON.stringify(VALID_PACKAGE), 'src/cli.ts': 'process.exit(3)\n' })
+    await buildPackage(root)
+
+    // Act
+    const attempt = writeLaunchDescriptor(root)
+
+    // Assert
+    await expect(attempt).rejects.toThrow(/^Listing the tools of the built server dist\/cli\.js failed: /u)
+    expect(await statIfPresent(join(root, 'dist', 'launch.json'))).toBeUndefined()
   })
 })

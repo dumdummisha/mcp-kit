@@ -4,12 +4,33 @@ import { join, posix } from 'node:path'
 import { type Metafile } from 'esbuild'
 import { z } from 'zod'
 
+import { errorMessage } from '../errors.js'
+import { sleep } from '../format.js'
 import { statIfPresent } from '../fs.js'
 import { loadServedSkills } from '../skills.js'
 
 // The entry every package's bin runs; dist/ holds it and nothing that needs node_modules.
 export const ENTRY_SOURCE = 'src/cli.ts'
 export const ENTRY_OUTPUT = 'dist/cli.js'
+
+// What other tools connect a package's server from without reading its code (C11), beside the bundle.
+export const LAUNCH_OUTPUT = 'dist/launch.json'
+
+// The server runs as node with its entry, relative to the package folder; a tool that connects it makes the paths
+// absolute.
+const LAUNCH_COMMAND = 'node'
+
+// The longest a client gives a server to connect: Claude Code, OpenCode and Codex wait 30 s (develop-mcp-servers,
+// "Time"). A built server that has not listed its tools by then fails the build.
+const LIST_TOOLS_DEADLINE_MS = 30_000
+
+// Antigravity, the strictest measured client, sends SIGKILL about 300 ms after closing stdin (develop-mcp-servers,
+// "Process and environment"); a server still running by then is killed, as that client would.
+const SHUTDOWN_GRACE_MS = 300
+
+// An environment variable name as POSIX.1-2017 (8.1) writes the portable ones: uppercase letters, digits and
+// underscores, not starting with a digit.
+const ENV_NAME = /^[A-Z_][A-Z0-9_]*$/u
 
 // A folder that holds bundles declares its .js files ES modules itself, so each bundle loads the same under any package
 // scope above it, an explicit CommonJS one included.
@@ -42,11 +63,32 @@ const PackageJsonSchema = z.object({
     .strictObject({
       // Further self-contained bundles: a source file of the package to the .js file under dist/ or hooks/ it becomes.
       entries: z.record(z.string(), z.string()).optional(),
+      // Variables the server is started with, written into the launch descriptor. HOME stays the user's own, since a
+      // server keeps its state under it.
+      env: z
+        .record(
+          z
+            .string()
+            .regex(ENV_NAME, 'must be an environment variable name such as NOTES_REGION')
+            .refine((name) => name !== 'HOME', "may not be HOME: a server keeps its state under the user's own home"),
+          z.string()
+        )
+        .optional(),
     })
     .optional(),
 })
 
 const ScopeSchema = z.object({ type: z.string().optional() })
+
+export interface ILaunchDescriptor {
+  // The server's name, package.json's name.
+  readonly name: string
+  readonly command: string
+  readonly args: string[]
+  readonly env: Record<string, string>
+  // The tool names the built server lists, in its order.
+  readonly tools: string[]
+}
 
 interface IBundle {
   readonly source: string
@@ -109,11 +151,78 @@ export const buildPackage = async (root: string): Promise<void> => {
   }
 }
 
+// Writes dist/launch.json for a built package with a server: its name, the command and arguments that start it, the
+// variables it declares in mcpKit.env, and the tools it lists, read by starting the built server once over stdio in a
+// private HOME. A package with no server gets none.
+export const writeLaunchDescriptor = async (root: string): Promise<void> => {
+  const packageJson = PackageJsonSchema.parse(JSON.parse(await readFile(join(root, 'package.json'), 'utf8')))
+
+  if (packageJson.bin === undefined) {
+    return
+  }
+
+  const args = [ENTRY_OUTPUT]
+  const env = packageJson.mcpKit?.env ?? {}
+  const tools = await listBuiltTools(root, args, env)
+  const descriptor: ILaunchDescriptor = { name: packageJson.name, command: LAUNCH_COMMAND, args, env, tools }
+
+  await writeFile(join(root, LAUNCH_OUTPUT), `${JSON.stringify(descriptor, null, 2)}\n`)
+}
+
+// The SDK client is an optional peer, loaded only for a package with a server.
+const listBuiltTools = async (root: string, args: string[], env: Record<string, string>): Promise<string[]> => {
+  const { startStdioServer } = await import('../testing/stdio.js')
+  const cleanups: (() => Promise<void>)[] = []
+  let timer: NodeJS.Timeout | undefined
+
+  const listing = (async () => {
+    const { client, exited } = await startStdioServer(
+      { executable: process.execPath, args, cwd: root, env },
+      (cleanup) => cleanups.unshift(cleanup)
+    )
+
+    const { tools } = await client.listTools()
+
+    await client.close()
+    await Promise.race([exited, sleep(SHUTDOWN_GRACE_MS)])
+
+    return tools.map(({ name }) => name)
+  })()
+
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`it did not list its tools within ${LIST_TOOLS_DEADLINE_MS / 1000} s`)),
+      LIST_TOOLS_DEADLINE_MS
+    )
+  })
+
+  // After the deadline the teardown kills the server, which settles the listing with nobody waiting on it.
+  void listing.catch(() => undefined)
+
+  try {
+    return await Promise.race([listing, expired])
+  } catch (error) {
+    throw new Error(`Listing the tools of the built server ${ENTRY_OUTPUT} failed: ${errorMessage(error)}`, {
+      cause: error,
+    })
+  } finally {
+    clearTimeout(timer)
+
+    for (const cleanup of cleanups) {
+      await cleanup()
+    }
+  }
+}
+
 // A server is src/cli.ts and the bin that runs its bundle, together; neither alone is a package the build can finish.
 const assertServerParts = async (root: string, packageJson: z.infer<typeof PackageJsonSchema>): Promise<boolean> => {
   const entry = await statIfPresent(join(root, ENTRY_SOURCE))
 
   if (packageJson.bin === undefined) {
+    if (packageJson.mcpKit?.env !== undefined) {
+      throw new Error('mcpKit.env declares the variables a server is started with, and this package has no server')
+    }
+
     if (entry !== undefined) {
       throw new Error(
         `${ENTRY_SOURCE} is a server's entry, so package.json needs a bin mapping ${packageJson.name} to ${ENTRY_OUTPUT}`

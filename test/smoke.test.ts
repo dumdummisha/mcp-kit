@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url'
 import { STDIO_DEFAULT_MAX_BUFFER_SIZE } from '@modelcontextprotocol/server'
 import { beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 
-import { buildPackage } from '../src/build/index.js'
+import { buildPackage, writeLaunchDescriptor } from '../src/build/index.js'
 import { type IStdioServer, stagePackage, startStdioServer } from '../src/testing/stdio.js'
 
 const KIT_ROOT = fileURLToPath(new URL('..', import.meta.url))
@@ -37,6 +37,7 @@ beforeAll(async () => {
     cli.replace("'KIT_SOURCE'", JSON.stringify(join(KIT_ROOT, 'src', 'index.js')))
   )
   await buildPackage(root)
+  await writeLaunchDescriptor(root)
   staged = await stagePackage(root, (cleanup) => cleanups.unshift(cleanup))
   // An explicit CommonJS package scope above the staged copy: dist/ must still load as ES modules.
   await writeFile(join(staged, 'package.json'), JSON.stringify({ type: 'commonjs' }))
@@ -92,6 +93,18 @@ describe('built package over stdio, from a staged copy of dist/, skills/ and hoo
   it('should build an executable entry with its shebang first', async () => {
     expect((await readFile(entry(), 'utf8')).split('\n', 1)[0]).toBe('#!/usr/bin/env node')
     expect((await stat(entry())).mode & 0o777).toBe(0o755)
+  })
+
+  it('should describe how to launch the server, with the tools it lists under its declared environment', async () => {
+    const descriptor: unknown = JSON.parse(await readFile(join(staged, 'dist', 'launch.json'), 'utf8'))
+
+    expect(descriptor).toStrictEqual({
+      name: 'misha-fixture',
+      command: 'node',
+      args: ['dist/cli.js'],
+      env: { FIXTURE_LAUNCH: 'declared' },
+      tools: ['fixture_echo', 'fixture_key_length', 'fixture_launch_env'],
+    })
   })
 
   it('should run the extra entry the package declares from the staged hooks/', () => {

@@ -11,6 +11,9 @@
   "mcpKit": {
     "entries": {
       "src/hooks/stop.ts": "hooks/stop.js"
+    },
+    "env": {
+      "FIXTURE_LAUNCH": "declared"
     }
   }
 }

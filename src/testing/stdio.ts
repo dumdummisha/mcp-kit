@@ -14,6 +14,8 @@ import { type CleanupRegistrar } from './in-memory.js'
 export interface IStdioServerOptions {
   // The built bin, run as an executable, as a client runs it: its shebang and mode are part of what is tested.
   executable: string
+  // Arguments the executable gets, none by default; the build passes the entry when it runs the bin through node.
+  args?: string[]
   // The child's working directory: the staged folder, so nothing it reads resolves from the source checkout.
   cwd: string
   // Added to the child's environment, which otherwise holds only HOME and PATH. HOME is the helper's own private
@@ -35,7 +37,7 @@ export interface IStdioServer {
 // the user's own state. A child that cannot be started rejects at once. The teardown, registered before the folder
 // exists, kills a child still running and then always removes HOME.
 export const startStdioServer = async (
-  { executable, cwd, env = {} }: IStdioServerOptions,
+  { executable, args = [], cwd, env = {} }: IStdioServerOptions,
   onCleanup: CleanupRegistrar
 ): Promise<IStdioServer> => {
   if (Object.hasOwn(env, 'HOME')) {
@@ -61,7 +63,7 @@ export const startStdioServer = async (
 
   home = await mkdtemp(join(tmpdir(), 'mcp-kit-home-'))
 
-  child = spawn(executable, [], {
+  child = spawn(executable, args, {
     cwd,
     env: { PATH: process.env.PATH ?? '', ...env, HOME: home },
     stdio: ['pipe', 'pipe', 'inherit'],

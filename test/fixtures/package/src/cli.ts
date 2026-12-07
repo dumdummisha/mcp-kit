@@ -48,6 +48,15 @@ await runCli({
           )
         )
 
+        // Listed only when the server starts with the variable package.json declares, as the build starts it.
+        if (process.env.FIXTURE_LAUNCH === 'declared') {
+          server.registerTool(
+            'fixture_launch_env',
+            { description: 'Present under the declared environment.', inputSchema: z.object({}) },
+            fitted(SERVER_INFO, TOO_LARGE, () => Promise.resolve(textResult({})))
+          )
+        }
+
         skills?.attach(server)
 
         return server
