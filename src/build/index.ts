@@ -214,14 +214,16 @@ const listBuiltTools = async (root: string, args: string[], env: Record<string, 
   let timer: NodeJS.Timeout | undefined
 
   const listing = (async () => {
-    const { client, exited } = await startStdioServer(
+    const { child, client, exited } = await startStdioServer(
       { executable: process.execPath, args, cwd: root, env },
       (cleanup) => cleanups.unshift(cleanup)
     )
 
     const { tools } = await client.listTools()
 
-    await client.close()
+    // Ending stdin asks the server to stop as OpenCode and Antigravity do, so its shutdown runs; the client's transport
+    // closes once the server's stdout ends, and a server still running after the grace is killed by the teardown.
+    child.stdin.end()
     await Promise.race([exited, sleep(SHUTDOWN_GRACE_MS)])
 
     return tools.map(({ name }) => name)

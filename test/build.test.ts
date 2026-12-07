@@ -2,11 +2,14 @@ import { execFileSync } from 'node:child_process'
 import { cp, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 import { describe, expect, it, onTestFinished } from 'vitest'
 
 import { buildPackage, writeLaunchDescriptor } from '../src/build/index.js'
 import { statIfPresent } from '../src/fs.js'
+
+const KIT_ROOT = fileURLToPath(new URL('..', import.meta.url))
 
 const VALID_PACKAGE = { name: 'misha-fixture', bin: { 'misha-fixture': 'dist/cli.js' }, engines: { node: '>=24' } }
 const NO_SERVER_PACKAGE = { name: 'misha-fixture', engines: { node: '>=24' } }
@@ -31,6 +34,38 @@ const packageWith = async (files: Record<string, string>): Promise<string> => {
   }
 
   return root
+}
+
+// A built server package inside the kit's node_modules/.cache, so its imports resolve the kit's SDK and zod. Its
+// src/cli.ts imports node:fs, McpServer, zod and the kit's serveOverStdio, defines `serve`, which serves one tool, and
+// runs `body`. FIXTURE_MARK, a file under the package, reaches the server through mcpKit.env as the build starts it.
+const builtServer = async (body: string): Promise<{ root: string; mark: string }> => {
+  await mkdir(join(KIT_ROOT, 'node_modules', '.cache'), { recursive: true })
+  const root = await mkdtemp(join(KIT_ROOT, 'node_modules', '.cache', 'mcp-kit-probe-'))
+  onTestFinished(() => rm(root, { recursive: true, force: true }))
+  const mark = join(root, 'mark')
+  const cli = [
+    "import { appendFileSync } from 'node:fs'",
+    "import { McpServer } from '@modelcontextprotocol/server'",
+    "import { z } from 'zod'",
+    `import { serveOverStdio } from ${JSON.stringify(join(KIT_ROOT, 'src', 'serve.js'))}`,
+    'const serve = (close) => serveOverStdio(() => {',
+    "  const server = new McpServer({ name: 'misha-fixture', version: '0.0.0' })",
+    "  server.registerTool('fixture_echo', { description: 'Echo.', inputSchema: z.object({}) }, () => ({ content: [] }))",
+    '  return server',
+    '}, { close })',
+    body,
+  ].join('\n')
+
+  await mkdir(join(root, 'src'))
+  await writeFile(
+    join(root, 'package.json'),
+    JSON.stringify({ ...VALID_PACKAGE, mcpKit: { env: { FIXTURE_MARK: mark } } })
+  )
+  await writeFile(join(root, 'src', 'cli.ts'), cli)
+  await buildPackage(root)
+
+  return { root, mark }
 }
 
 describe('[build] buildPackage - the package layout', () => {
@@ -368,5 +403,22 @@ describe('[build] writeLaunchDescriptor', () => {
     // Assert
     await expect(attempt).rejects.toThrow(/^Listing the tools of the built server dist\/cli\.js failed: /u)
     expect(await statIfPresent(join(root, 'dist', 'launch.json'))).toBeUndefined()
+  })
+
+  it('should end the server by closing its stdin, so its own shutdown runs before any signal', async () => {
+    // Arrange - the server marks a SIGTERM and its shutdown's close separately
+    const { root, mark } = await builtServer(
+      "process.on('SIGTERM', () => appendFileSync(process.env.FIXTURE_MARK, 'SIGTERM\\n'))\n" +
+        "serve(async () => appendFileSync(process.env.FIXTURE_MARK, 'closed\\n'))"
+    )
+
+    // Act
+    await writeLaunchDescriptor(root)
+
+    // Assert
+    expect(await readFile(mark, 'utf8')).toBe('closed\n')
+    expect(JSON.parse(await readFile(join(root, 'dist', 'launch.json'), 'utf8'))).toMatchObject({
+      tools: ['fixture_echo'],
+    })
   })
 })
