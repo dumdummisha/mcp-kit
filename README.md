@@ -56,7 +56,7 @@ The argument is the server's concern: lowercase letters and digits joined by sin
 
 The script copies [`template/`](template) with those names filled in, runs `pnpm add` to pin the kit and write the lockfile, and formats the result. The pin is `--kit-ref <sha>` when given, otherwise the clone's `HEAD`, which must already be pushed for the install to find it. Then `git init -b main`, commit, and create the repository.
 
-The new package has a `createServer` factory in `src/server.ts`, a CLI in `src/cli.ts`, tests that check its protocol, instructions and tool names, a smoke test that drives the built server over stdio, and a CI workflow running all of them. Its `build` script is `mcp-kit-build`, and its `dist/` is gitignored. After `pnpm build`, an MCP client runs it as `node /absolute/path/to/notes-mcp/dist/cli.js`, and `dist/launch.json` [describes that launch](#dumdummishamcp-kitbuild-and-mcp-kit-build) for tools that connect the server.
+The new package has a `createServer` factory in `src/server.ts`, a CLI in `src/cli.ts`, tests that check its protocol, instructions and tool names, a smoke test that drives the built server over stdio, and a CI workflow running all of them. Its `build` script is `mcp-kit-build`, and its `dist/` is gitignored. `files` in its `package.json` lists what it ships (`dist` and `skills`); add a folder the server reads at run time there, and the smoke test stages it too. After `pnpm build`, an MCP client runs it as `node /absolute/path/to/notes-mcp/dist/cli.js`, and `dist/launch.json` [describes that launch](#dumdummishamcp-kitbuild-and-mcp-kit-build) for tools that connect the server.
 
 A package with no server (only skills, hooks or an `mcp.json`) starts from the same template with the server taken out:
 
@@ -102,7 +102,7 @@ A package with no server (only skills, hooks or an `mcp.json`) starts from the s
 | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `connectInMemory`                                                                                                          | Serves your real server factory with the real serving options over an in-memory pair and connects an SDK client.                                                                                                                                                                                                                                                                                                                                                                |
 | `startStdioServer`                                                                                                         | Runs a built bin as an executable (with arguments, if you pass them), with a private temporary `HOME`, in a process group of its own that ends when the bin exits or at the teardown, and connects an SDK client over its stdio. A stdout line that is not a protocol message fails the start, or later rejects `strayOutput`.                                                                                                                                                  |
-| `stagePackage`                                                                                                             | Copies the parts a package ships (`dist/`, `skills/`, `hooks/` and `mcp.json`, each when present) alone into a temporary folder, to prove the build runs without sources.                                                                                                                                                                                                                                                                                                       |
+| `stagePackage`                                                                                                             | Copies what a package ships alone into a temporary folder, to prove the build runs without sources: the entries of `files` in its `package.json`, each a plain path the package has (a glob or a missing path fails), or without `files` the parts of the layout it has (`dist/`, `skills/`, `hooks/`, `mcp.json`).                                                                                                                                                             |
 | `toolNameProblem`, `fullToolName`, `MAX_FULL_TOOL_NAME_LENGTH`                                                             | Checks a tool name against the naming rules the MCP clients impose.                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `boundPort`, `listenSilently`                                                                                              | The port a server bound, and a listener that accepts connections and never answers.                                                                                                                                                                                                                                                                                                                                                                                             |
 | `admitExecutable`                                                                                                          | Runs a fake binary the test has just written once, so the slow first start of a new executable never counts against a timeout under test.                                                                                                                                                                                                                                                                                                                                       |
@@ -135,15 +135,21 @@ Further entries, dependencies that cannot be bundled and the server's environmen
 {
   "mcpKit": {
     "entries": { "src/run-host.ts": "dist/run-host.js", "src/hooks/stop-guard.ts": "hooks/stop-guard.js" },
-    "external": ["playwright-core"],
-    "env": { "NOTES_REGION": "eu" }
+    "external": ["playwright-core", { "name": "robot-ts", "dependencies": "none" }],
+    "env": { "NOTES_REGION": "eu" },
+    "hooks": {
+      "claudeCode": [
+        { "event": "Stop", "matcher": null, "file": "hooks/stop-guard.js", "args": [], "timeoutSeconds": 20 }
+      ],
+      "opencodePlugin": null
+    }
   }
 }
 ```
 
 Each entry is bundled like `dist/cli.js`, into a self-contained `.js` file of its own under `dist/` or `hooks/`. Each folder that receives a bundle gets a `package.json` declaring ES modules, so the bundles load from a copy of the folders alone. In `hooks/` the build writes that file only when it is missing, keeps one of your own that declares `"type": "module"`, and fails on one that declares anything else. Bundles in `hooks/` are build output, so gitignore them.
 
-`external` is for a dependency that cannot live in a bundle, such as one that reads files from its own install folder. The bundles under `dist/` keep importing it, and the build copies it, with the packages it needs at run time, into `dist/node_modules/`, so a copy of `dist/` still runs. Each name must be in `dependencies`. A bundle under `hooks/` still holds everything it runs, so a hook that would bundle a package listed in `external` fails the build.
+`external` is for a dependency that cannot live in a bundle, such as one that reads files from its own install folder. The bundles under `dist/` keep importing it, and the build copies it, with the packages it needs at run time, into `dist/node_modules/`, so a copy of `dist/` still runs. Each name must be in `dependencies`. An entry `{ "name": "<package>", "dependencies": "none" }` ships that package alone, without visiting what it depends on, for one whose declared dependencies are not needed at run time, such as the build tools of a native addon. A bundle under `hooks/` still holds everything it runs, so a hook that would bundle a package listed in `external` fails the build.
 
 For a package with a server, the build then writes `dist/launch.json`, from which other tools connect the server without reading its code:
 
@@ -158,6 +164,8 @@ For a package with a server, the build then writes `dist/launch.json`, from whic
 ```
 
 `args` is relative to the package folder, so a tool that connects the server makes the path absolute. `env` holds the variables from `mcpKit.env`, and is empty when there are none. `tools` comes from starting the built server once over stdio, in a private `HOME`, with that environment; the build then closes its stdin, so its own shutdown runs. A server that has not listed its tools within the time clients give a server to connect fails the build, and so does one that writes anything to stdout that is not a protocol message, during its shutdown or without a final newline included.
+
+`hooks` says which client event each hook file answers, so a tool that connects the package registers its hooks without reading its README. Each Claude Code hook runs `file` with node and `args` when `event` fires: `PreCompact`, `SessionStart` or `Stop`. `matcher` and `timeoutSeconds` are `null` for none. `opencodePlugin` is a folder holding an OpenCode plugin, or `null`. Every path is under `hooks/` and relative to the package folder, and the build fails unless each file and the plugin folder exist once the bundles are written. It then writes the declaration unchanged to `dist/hooks.json`, beside `dist/launch.json`, with or without a server. The kit registers nothing: that is the connecting tool's job.
 
 ### A server on the kit
 
@@ -247,9 +255,16 @@ pnpm format:check
 pnpm build
 ```
 
-`pnpm test:smoke` builds a fixture package (a server, an extra entry in `hooks/` and its launch descriptor) and drives a staged copy of it over stdio.
+`pnpm test:smoke` builds a fixture package (a server, an extra entry in `hooks/` declared as a hook, and its launch descriptor) and drives a staged copy of it over stdio.
 
 `dist/` is committed so that any commit installs by git pin. After changing `src/`, run `pnpm build` and commit `dist/` with the change. The build empties `dist/` first, and CI (`.github/workflows/ci.yml`) rebuilds and fails when the result differs from what is committed, a leftover file included. CI also makes a package from the template with the kit pinned at the pushed commit, on the oldest Node the kit declares, and runs that package's own checks; and it runs the private-file tests on macOS, because the access control list check reads macOS `ls -le` output.
+
+## Release
+
+A release is a tag on a reviewed commit whose CI passed; a breaking change gets a new tag, and a pushed tag never moves.
+
+1. Set `version` in `package.json` to the release's version, in a commit before the tag.
+2. Tag that commit `v<version>` and push the tag.
 
 ## License
 
