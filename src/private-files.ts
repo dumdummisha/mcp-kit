@@ -139,16 +139,17 @@ export const createPrivateFile = async (
   return winner
 }
 
-const ensureDirectoryThen = async <T>(
-  path: string,
-  options: IPrivateFileOptions,
-  run: () => Promise<T>
-): Promise<T> => {
-  const directory = dirname(path)
-
-  await step(`Creating the folder ${directory}`, () =>
-    mkdir(directory, { recursive: true, mode: PRIVATE_DIRECTORY_MODE })
-  )
+// Creates the folder private when it is missing, and refuses an existing one that is not private with
+// UnsafePrivateFileError, as the readers refuse the folder of a file: for files the kit does not write itself, such as a
+// SQLite database, which is opened by path.
+export const ensurePrivateDirectory = async (directory: string, options: IPrivateFileOptions): Promise<void> => {
+  // A recursive mkdir fails with EEXIST only when something other than a folder holds the name; the check below
+  // refuses it as the readers do.
+  await mkdir(directory, { recursive: true, mode: PRIVATE_DIRECTORY_MODE }).catch((error: unknown) => {
+    if (!hasErrorCode(error, 'EEXIST')) {
+      throw failedStep(`Creating the folder ${directory}`, error)
+    }
+  })
 
   assertPrivate(
     await step(`Reading the folder ${directory}`, () => lstat(directory)),
@@ -157,6 +158,14 @@ const ensureDirectoryThen = async <T>(
   )
 
   await assertNoAccessList({ path: directory, kind: 'directory' }, options)
+}
+
+const ensureDirectoryThen = async <T>(
+  path: string,
+  options: IPrivateFileOptions,
+  run: () => Promise<T>
+): Promise<T> => {
+  await ensurePrivateDirectory(dirname(path), options)
 
   return run()
 }

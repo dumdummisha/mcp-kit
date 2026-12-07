@@ -32,6 +32,7 @@ export { type ILoginSteps, loginRequiredHint, STOP_LOOKING_FOR_CREDENTIAL } from
 export { MarkdownBuilder } from './markdown.js'
 export {
   createPrivateFile,
+  ensurePrivateDirectory,
   type IPrivateFileOptions,
   type IRefusedObject,
   PRIVATE_DIRECTORY_MODE,

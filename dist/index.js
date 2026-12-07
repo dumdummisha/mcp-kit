@@ -8,7 +8,7 @@ export { loadOnce } from './load-once.js';
 export { Logger } from './logger.js';
 export { loginRequiredHint, STOP_LOOKING_FOR_CREDENTIAL } from './login-hint.js';
 export { MarkdownBuilder } from './markdown.js';
-export { createPrivateFile, PRIVATE_DIRECTORY_MODE, PRIVATE_FILE_MODE, readPrivateFile, stateDirectory, UnsafePrivateFileError, writePrivateFile, } from './private-files.js';
+export { createPrivateFile, ensurePrivateDirectory, PRIVATE_DIRECTORY_MODE, PRIVATE_FILE_MODE, readPrivateFile, stateDirectory, UnsafePrivateFileError, writePrivateFile, } from './private-files.js';
 export { confirmGroupEnded, GROUP_POLL_MS, KILL_GRACE_MS, spawnGroup, terminateGroup, } from './process-group.js';
 export { LineRedactor, PRIVATE_KEY_WITHHELD, REDACTED, redactError, redactText, SECRET_PATTERNS, } from './redaction.js';
 export { errorResult, fitted, MAX_LINE_BYTES, stamp, textResult } from './results.js';

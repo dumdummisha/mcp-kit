@@ -91,11 +91,22 @@ export const createPrivateFile = async (path, content, options) => {
     }
     return winner;
 };
-const ensureDirectoryThen = async (path, options, run) => {
-    const directory = dirname(path);
-    await step(`Creating the folder ${directory}`, () => mkdir(directory, { recursive: true, mode: PRIVATE_DIRECTORY_MODE }));
+// Creates the folder private when it is missing, and refuses an existing one that is not private with
+// UnsafePrivateFileError, as the readers refuse the folder of a file: for files the kit does not write itself, such as a
+// SQLite database, which is opened by path.
+export const ensurePrivateDirectory = async (directory, options) => {
+    // A recursive mkdir fails with EEXIST only when something other than a folder holds the name; the check below
+    // refuses it as the readers do.
+    await mkdir(directory, { recursive: true, mode: PRIVATE_DIRECTORY_MODE }).catch((error) => {
+        if (!hasErrorCode(error, 'EEXIST')) {
+            throw failedStep(`Creating the folder ${directory}`, error);
+        }
+    });
     assertPrivate(await step(`Reading the folder ${directory}`, () => lstat(directory)), { path: directory, kind: 'directory' }, options.recovery);
     await assertNoAccessList({ path: directory, kind: 'directory' }, options);
+};
+const ensureDirectoryThen = async (path, options, run) => {
+    await ensurePrivateDirectory(dirname(path), options);
     return run();
 };
 // A private temporary file beside `path`, holding `content` in full, in a folder made private when missing.

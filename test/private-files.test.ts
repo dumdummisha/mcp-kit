@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import {
   createPrivateFile,
+  ensurePrivateDirectory,
   type IRefusedObject,
   readPrivateFile,
   stateDirectory,
@@ -122,12 +123,12 @@ describe('[private-files] Private state files', () => {
   })
 
   it('should name the step that failed when the filesystem refuses', async () => {
+    // A file holds the name of the folder's parent, so the folder cannot be created under it.
     const path = await stateFile()
-    await mkdir(join(path, '..', '..'), { recursive: true })
     await writeFile(join(path, '..'), '')
 
-    await expect(writePrivateFile(path, 'content', UNCANCELLED)).rejects.toThrow(
-      `Creating the folder ${join(path, '..')} failed: `
+    await expect(writePrivateFile(join(path, 'inner'), 'content', UNCANCELLED)).rejects.toThrow(
+      `Creating the folder ${path} failed: ENOTDIR`
     )
   })
 
@@ -191,5 +192,54 @@ describe('[private-files] Private state files', () => {
     await promisify(execFile)('/bin/chmod', ['+a', 'group:everyone allow read', path])
 
     await expect(readPrivateFile(path, UNCANCELLED)).rejects.toThrow('access control list')
+  })
+})
+
+describe('[private-files] ensurePrivateDirectory', () => {
+  it('should create a missing folder 0700 and accept it as it is on the next call', async () => {
+    // Arrange
+    const directory = dirname(await stateFile())
+
+    // Act
+    await ensurePrivateDirectory(directory, UNCANCELLED)
+    await ensurePrivateDirectory(directory, UNCANCELLED)
+
+    // Assert
+    expect(await modeOf(directory)).toBe(0o700)
+    expect(await readdir(directory)).toStrictEqual([])
+  })
+
+  it.for<[string, (directory: string) => Promise<unknown>, string]>([
+    [
+      'a folder other accounts can enter',
+      (directory) => mkdir(directory, { mode: 0o755 }),
+      'is readable by other accounts',
+    ],
+    [
+      'a symbolic link to a private folder',
+      async (directory) => {
+        await mkdir(`${directory}.target`, { mode: 0o700 })
+        await symlink(`${directory}.target`, directory)
+      },
+      'is not a regular directory',
+    ],
+    [
+      'a file in place of the folder',
+      (directory) => writeFile(directory, '', { mode: 0o600 }),
+      'is not a regular directory',
+    ],
+  ])('should refuse %s, as the readers refuse the folder of a file', async ([, arrange, problem]) => {
+    // Arrange
+    const directory = dirname(await stateFile())
+    await arrange(directory)
+
+    // Act
+    const ensuring = ensurePrivateDirectory(directory, { ...UNCANCELLED, recovery: RECOVERY })
+
+    // Assert
+    await expect(ensuring).rejects.toThrow(UnsafePrivateFileError)
+    await expect(ensuring).rejects.toMatchObject({ refused: { path: directory, kind: 'directory' } })
+    await expect(ensuring).rejects.toThrow(`${directory} ${problem}`)
+    await expect(ensuring).rejects.toThrow(new RegExp(`\\. Remove the directory ${directory}\\.$`, 'u'))
   })
 })
