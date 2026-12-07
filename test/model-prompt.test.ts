@@ -333,9 +333,9 @@ describe('[model-prompt] runModelPrompt through opencode', () => {
     })
   })
 
-  it('should refuse a server configuration that is not valid JSON before starting opencode', async () => {
-    // Arrange
-    serverConfigContent('{"model": ')
+  it('should refuse a server configuration that is not valid JSON without quoting it, before starting opencode', async () => {
+    // Arrange - Node's parser message would quote the unquoted credential
+    serverConfigContent('{"provider": {"apiKey": sk-live-secret}}')
     const stubs = createCliStubs(onTestFinished)
     stubs.install('opencode', CONFIG_OPENCODE)
 
@@ -351,7 +351,7 @@ describe('[model-prompt] runModelPrompt through opencode', () => {
     // Assert
     await expect(attempt).rejects.toMatchObject({
       code: 'VALIDATION_ERROR',
-      message: expect.stringMatching(/^OPENCODE_CONFIG_CONTENT in the server's environment is not valid JSON: /u),
+      message: "OPENCODE_CONFIG_CONTENT in the server's environment is not valid JSON.",
     })
     expect(stubs.calls('opencode')).toStrictEqual([])
   })

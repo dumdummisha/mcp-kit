@@ -254,11 +254,12 @@ const runConfig = (systemPrompt: string): string => {
 const parseInheritedConfig = (inherited: string): z.infer<typeof INHERITED_CONFIG_SCHEMA> => {
   let value: unknown
 
+  // The parser's message is left out: it can quote the value, and a provider's credentials may be in it.
   try {
     value = JSON.parse(inherited)
-  } catch (error) {
+  } catch {
     throw new ToolError(
-      `${OPENCODE_CONFIG_VARIABLE} in the server's environment is not valid JSON: ${errorMessage(error)}`,
+      `${OPENCODE_CONFIG_VARIABLE} in the server's environment is not valid JSON.`,
       'VALIDATION_ERROR'
     )
   }
