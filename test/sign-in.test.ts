@@ -340,8 +340,10 @@ describe('[sign-in] Key sign-in', () => {
     const expected = `${loginCommand()}-nirvana`
     const missing = signInFor(undefined, { command })
     const unsafe = signInFor(undefined, { command })
+
     await unsafe.login(Readable.from(['key\n']) as unknown as IKeyInput, capture().output)
     await chmod(unsafe.path, 0o644)
+
     const stream = new PassThrough()
     setImmediate(() => stream.end('secret\n'))
     const terminal = Object.assign(stream, { isTTY: true }) as unknown as IKeyInput
@@ -355,6 +357,7 @@ describe('[sign-in] Key sign-in', () => {
 
     // Assert
     const messages = results.map((result) => (result.status === 'rejected' ? errorMessage(result.reason) : ''))
+
     expect(messages).toStrictEqual([
       `No Example API key is stored. Sign in by running this in a terminal: ${expected}`,
       expect.stringContaining(`then sign in again by running this in a terminal: ${expected}`),
@@ -381,6 +384,7 @@ describe('[sign-in] Key sign-in', () => {
     // Assert
     const refused =
       step === 'readKey' ? { path: signIn.path, kind: 'file' } : { path: dirname(signIn.path), kind: 'directory' }
+
     await expect(attempt).rejects.toThrow(`Server recovery for the ${refused.kind} ${refused.path}.`)
     await expect(attempt).rejects.not.toThrow('revoke it with its issuer')
     expect(recovery).toHaveBeenCalledWith(refused)

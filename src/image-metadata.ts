@@ -20,6 +20,7 @@ const HEADER_READ_BYTES = 512 * 1024
 export const readImageMetadata = (path: string): IImageMetadata => {
   const header = readHeader(path)
   const metadata = parsePng(header) ?? parseJpeg(header) ?? parseGif(header) ?? parseWebP(header) ?? parseBmp(header)
+
   if (metadata === null) {
     throw new ToolError(`Could not read image dimensions from "${path}".`, 'VALIDATION_ERROR')
   }
@@ -58,6 +59,7 @@ const isApng = (buffer: Buffer): boolean => {
   while (offset + 8 <= buffer.length) {
     const chunkLength = buffer.readUInt32BE(offset)
     const chunkType = buffer.subarray(offset + 4, offset + 8).toString('ascii')
+
     if (chunkType === 'acTL') {
       return true
     }
@@ -78,6 +80,7 @@ const parseJpeg = (buffer: Buffer): IImageMetadata | null => {
   }
 
   let offset = 2
+
   while (offset + 9 < buffer.length) {
     if (buffer[offset] !== 0xff) {
       offset += 1
@@ -96,6 +99,7 @@ const parseJpeg = (buffer: Buffer): IImageMetadata | null => {
     }
 
     const segmentLength = buffer.readUInt16BE(offset)
+
     if (segmentLength < 2 || offset + segmentLength > buffer.length) {
       return null
     }
@@ -121,6 +125,7 @@ const parseJpeg = (buffer: Buffer): IImageMetadata | null => {
 
 const parseGif = (buffer: Buffer): IImageMetadata | null => {
   const signature = buffer.subarray(0, 6).toString('ascii')
+
   if (buffer.length < 10 || (signature !== 'GIF87a' && signature !== 'GIF89a')) {
     return null
   }
@@ -144,6 +149,7 @@ const parseWebP = (buffer: Buffer): IImageMetadata | null => {
 
   const fourCc = buffer.subarray(12, 16).toString('ascii')
   const size = buffer.readUInt32LE(16)
+
   if (fourCc === 'VP8X' && size >= 10) {
     return {
       format: 'webp',

@@ -69,6 +69,7 @@ describe('[video-reader] readVideoBytes - the source, the frames and their folde
 
     // Assert
     const run = JSON.parse(reading.reply) as string[]
+
     expect(reading).toStrictEqual({
       source: 'recording.mov',
       durationSeconds: 0.1,
@@ -76,10 +77,12 @@ describe('[video-reader] readVideoBytes - the source, the frames and their folde
       model: VISION.model,
       reply: expect.any(String),
     })
+
     expect(run.slice(-2)).toStrictEqual([
       '--',
       'What happens?\n\nContext: 1 frames from a 0.1s video, attached in chronological order (frame 1 @ 0.1s).',
     ])
+
     expect(run.at(-3)?.endsWith('/frame-001.jpg')).toBe(true)
     expectRemoved(probedSource(stubs))
   })
@@ -100,15 +103,18 @@ describe('[video-reader] readVideoBytes - the source, the frames and their folde
     // Arrange
     const stubs = installStubs({ ffmpeg: HANGING })
     const controller = new AbortController()
+
     const running = readVideoBytes(VIDEO_BYTES, '.mov', {
       ...VISION,
       source: 'recording.mov',
       signal: controller.signal,
     })
+
     onTestFinished(async () => {
       controller.abort()
       await running.catch(() => undefined)
     })
+
     await stubs.whenCalled('ffmpeg', running)
 
     // Act

@@ -98,22 +98,28 @@ describe('[testing] createCliStubs', () => {
     // between creating its record and writing to it leaves one
     const stubs = createCliStubs(onTestFinished)
     stubs.install('ffprobe', 'process.stdout.write(__filename)')
+
     const { stdout: script } = await runSubprocess({
       command: 'ffprobe',
       args: [],
       timeoutMs: FAKE_TIMEOUT_MS,
       label: 'ffprobe',
     })
+
     const record = join(dirname(script), 'claude.calls')
     await writeFile(record, '')
     let settle = (): void => undefined
+
     const running = new Promise<void>((resolve) => {
       settle = resolve
     })
+
     let isReported = false
+
     const reported = stubs.whenCalled('claude', running).then(() => {
       isReported = true
     })
+
     onTestFinished(async () => {
       settle()
       await reported.catch(() => undefined)
@@ -140,12 +146,14 @@ describe('[testing] createCliStubs', () => {
 
     // Assert
     expect(second).toThrow(/^The media fakes are already installed in this process; /u)
+
     const { stdout } = await runSubprocess({
       command: 'ffprobe',
       args: [],
       timeoutMs: FAKE_TIMEOUT_MS,
       label: 'ffprobe',
     })
+
     expect(JSON.parse(stdout)).toStrictEqual({ streams: [], format: { duration: '0.1' } })
   })
 })
@@ -187,6 +195,7 @@ describe('[testing] fakes of execFile', () => {
         timeoutMs: SUBPROCESS_TIMEOUT_MS,
         label: BROWSER_COMMAND,
       })
+
       const probe = await runSubprocess({ command: 'ffprobe', args: [], timeoutMs: FAKE_TIMEOUT_MS, label: 'ffprobe' })
       await writePrivateFile(path, 'secret', { signal: AbortSignal.timeout(SUBPROCESS_TIMEOUT_MS) })
 
@@ -205,17 +214,21 @@ describe('[testing] fakes of execFile', () => {
       const real = childProcess.execFile
       const browserCleanups: (() => Promise<void>)[] = []
       const stubCleanups: (() => Promise<void>)[] = []
+
       onTestFinished(async () => {
         await Promise.all([...browserCleanups, ...stubCleanups].map((cleanup) => cleanup()))
       })
+
       mockOpeningBrowser((cleanup) => browserCleanups.push(cleanup))
       const stubs = createCliStubs((cleanup) => stubCleanups.push(cleanup))
       stubs.install('ffprobe', SHORT_VIDEO_FFPROBE)
+
       const [first, second] =
         order === 'in install order' ? [browserCleanups, stubCleanups] : [stubCleanups, browserCleanups]
 
       // Act - the first fake's cleanup, a call to the other fake's command, then the other cleanup
       await Promise.all(first.splice(0).map((cleanup) => cleanup()))
+
       const remaining =
         second === stubCleanups
           ? runSubprocess({ command: 'ffprobe', args: [], timeoutMs: FAKE_TIMEOUT_MS, label: 'ffprobe' })
@@ -225,6 +238,7 @@ describe('[testing] fakes of execFile', () => {
               timeoutMs: SUBPROCESS_TIMEOUT_MS,
               label: BROWSER_COMMAND,
             })
+
       const remainingRun = await remaining
       await Promise.all(second.splice(0).map((cleanup) => cleanup()))
 

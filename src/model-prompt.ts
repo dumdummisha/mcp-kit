@@ -50,9 +50,11 @@ export const CLAUDE_MEMORY_OFF_ENV = { CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1', CLAU
 
 const CLAUDE_PROGRAM = 'claude'
 const OPENCODE_PROGRAM = 'opencode'
+
 const CLAUDE_NOT_FOUND_HINT =
   'Install Claude Code (https://claude.com/claude-code) and put claude on the PATH, or name a provider/model id that ' +
   'OpenCode serves.'
+
 const OPENCODE_NOT_FOUND_HINT =
   'Install OpenCode (https://opencode.ai) and put opencode on the PATH, or name a Claude model.'
 

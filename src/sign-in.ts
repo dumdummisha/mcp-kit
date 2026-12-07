@@ -167,6 +167,7 @@ export const createKeySignIn = ({
     }
 
     await verify?.(key)
+
     const replaced = await writePrivateFile(path, `${key}\n`, { signal: new AbortController().signal, recovery })
     output.write(`Stored the ${keyLabel} in ${shown}. The server reads it on its next call; no restart is needed.\n`)
 

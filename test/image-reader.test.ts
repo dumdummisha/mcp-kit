@@ -91,10 +91,12 @@ describe('[image-reader] readImageBytes - the private folder of the bytes', () =
     stubs.install('opencode', HANGING_RUN_OPENCODE)
     const controller = new AbortController()
     const running = readImageBytes(PNG_BYTES, '.png', { ...VISION, source: 'capture.png', signal: controller.signal })
+
     onTestFinished(async () => {
       controller.abort()
       await running.catch(() => undefined)
     })
+
     await stubs.whenCalled('opencode', running)
 
     // Act
@@ -122,6 +124,7 @@ describe('[image-reader] readImage - oversized images', () => {
     // Assert
     const [attached = ''] = attachedFiles(stubs)
     expect(reading.source).toBe(original)
+
     expect(stubs.calls('ffmpeg')[0]).toStrictEqual([
       '-v',
       'error',
@@ -134,6 +137,7 @@ describe('[image-reader] readImage - oversized images', () => {
       '-y',
       attached,
     ])
+
     expect(attached.endsWith('/resized-1.png')).toBe(true)
   })
 
@@ -153,6 +157,7 @@ describe('[image-reader] readImage - oversized images', () => {
       code: 'EXTERNAL_API_ERROR',
       message: expect.stringContaining('ffmpeg failed to downscale image'),
     })
+
     expect(stubs.calls('opencode')).toStrictEqual([])
   })
 })
@@ -161,16 +166,20 @@ describe('[image-reader] readImage - downloads', () => {
   it('should name a cancelled download by its URL without the query string and fragment', async () => {
     // Arrange - a host that sends its headers and then stalls the body
     let markRequested: () => void = () => undefined
+
     const requested = new Promise<void>((resolve) => {
       markRequested = resolve
     })
+
     const server = createServer((_request, response) => {
       response.writeHead(200, { 'content-type': 'image/png' })
       response.flushHeaders()
       markRequested()
     })
+
     server.listen(0, '127.0.0.1')
     const port = await boundPort(server)
+
     onTestFinished(
       () =>
         new Promise<void>((resolve) => {
@@ -178,16 +187,20 @@ describe('[image-reader] readImage - downloads', () => {
           server.closeAllConnections()
         })
     )
+
     const controller = new AbortController()
+
     const running = readImage({
       ...VISION,
       source: `http://127.0.0.1:${port}/attachment.png?X-Signature=secret-token#page=2`,
       signal: controller.signal,
     })
+
     onTestFinished(async () => {
       controller.abort()
       await running.catch(() => undefined)
     })
+
     await requested
 
     // Act
@@ -232,8 +245,10 @@ describe('[image-reader] readImage - downloads', () => {
         '/empty.png': () => response.writeHead(200, { 'content-type': 'image/png' }).end(),
         '/notes': () => response.writeHead(200, { 'content-type': 'text/plain' }).end('text'),
       }
+
       routes[new URL(request.url ?? '/', 'http://host').pathname]?.()
     })
+
     server.listen(0, '127.0.0.1')
     const origin = `http://127.0.0.1:${await boundPort(server)}`
     onTestFinished(() => new Promise<void>((resolve) => server.close(() => resolve())))
@@ -293,6 +308,7 @@ describe('[image-reader] Sources the reader refuses', () => {
       code: 'VALIDATION_ERROR',
       message: expect.stringMatching(/^Unsupported image extension "\/\.\.\/escaped\.png" for "capture\.png"\./u),
     })
+
     expect(stubs.calls('opencode')).toStrictEqual([])
   })
 

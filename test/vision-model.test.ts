@@ -10,12 +10,14 @@ describe('[vision-model] clientName', () => {
     // Arrange
     const createServer = (): McpServer => {
       const server = new McpServer({ name: 'kit-test', version: '1.0.0' })
+
       server.registerTool('example_client', { inputSchema: z.object({}) }, async (_args, ctx) => ({
         content: [{ type: 'text', text: String(clientName(ctx)) }],
       }))
 
       return server
     }
+
     const client = await connectInMemory(createServer, onTestFinished)
 
     // Act
@@ -39,6 +41,7 @@ describe('[vision-model] visionModel', () => {
       model: 'claude-opus-5-5',
       variant: 'high',
     })
+
     expect(visionModel({ model: 'openai/gpt-6-astra' }, undefined)).toStrictEqual({
       model: 'openai/gpt-6-astra',
       variant: 'medium',

@@ -68,6 +68,7 @@ const TOOL_FREE_AGENT_CONFIG = {
 // Sets the server's own OPENCODE_CONFIG_CONTENT for this test alone (undefined unsets it); vitest restores the value.
 const serverConfigContent = (value: string | undefined): void => {
   vi.stubEnv('OPENCODE_CONFIG_CONTENT', value)
+
   onTestFinished(() => {
     vi.unstubAllEnvs()
   })
@@ -174,6 +175,7 @@ describe('[model-prompt] runModelPrompt through claude', () => {
       code: 'VALIDATION_ERROR',
       message: expect.stringContaining('not ".svg"'),
     })
+
     expect(stubs.calls('claude')).toStrictEqual([])
   })
 
@@ -241,6 +243,7 @@ describe('[model-prompt] runModelPrompt through opencode', () => {
 
     // Assert
     const [run] = stubs.calls('opencode')
+
     expect(run).toStrictEqual([
       'run',
       '--standalone',
@@ -259,6 +262,7 @@ describe('[model-prompt] runModelPrompt through opencode', () => {
       '--',
       'Describe the image.',
     ])
+
     expect(JSON.parse(reply)).toStrictEqual(run)
     expect(stubs.calls('opencode')).toStrictEqual([run, ['--standalone', 'session', 'delete', sessionOf(run)]])
   })
@@ -313,6 +317,7 @@ describe('[model-prompt] runModelPrompt through opencode', () => {
         agents: { reviewer: { mode: 'subagent' }, 'mcp-kit-prompt': { system: 'theirs', permissions: [] } },
       })
     )
+
     const stubs = createCliStubs(onTestFinished)
     stubs.install('opencode', CONFIG_OPENCODE)
 
@@ -353,6 +358,7 @@ describe('[model-prompt] runModelPrompt through opencode', () => {
       code: 'VALIDATION_ERROR',
       message: "OPENCODE_CONFIG_CONTENT in the server's environment is not valid JSON.",
     })
+
     expect(stubs.calls('opencode')).toStrictEqual([])
   })
 
@@ -375,6 +381,7 @@ describe('[model-prompt] runModelPrompt through opencode', () => {
       code: 'EXTERNAL_API_ERROR',
       message: `Plan subprocess exited with code 1. Details: warning: slow start | Model unavailable: ${OPENCODE_MODEL}`,
     })
+
     const [run, deletion] = stubs.calls('opencode')
     expect(deletion).toStrictEqual(['--standalone', 'session', 'delete', sessionOf(run)])
   })
@@ -384,6 +391,7 @@ describe('[model-prompt] runModelPrompt through opencode', () => {
     const stubs = createCliStubs(onTestFinished)
     stubs.install('opencode', SILENT_HANGING_OPENCODE)
     const controller = new AbortController()
+
     const running = runModelPrompt({
       purpose: 'Plan',
       prompt: 'Plan it.',
@@ -392,10 +400,12 @@ describe('[model-prompt] runModelPrompt through opencode', () => {
       timeoutMs: STUB_TIMEOUT_MS,
       signal: controller.signal,
     })
+
     onTestFinished(async () => {
       controller.abort()
       await running.catch(() => undefined)
     })
+
     await stubs.whenCalled('opencode', running)
 
     // Act
@@ -433,6 +443,7 @@ describe('[model-prompt] runModelPrompt through opencode', () => {
     const stubs = createCliStubs(onTestFinished)
     stubs.remove('opencode')
     const stderrWrite = vi.spyOn(process.stderr, 'write')
+
     onTestFinished(() => {
       stderrWrite.mockRestore()
     })
@@ -451,6 +462,7 @@ describe('[model-prompt] runModelPrompt through opencode', () => {
       code: 'INTERNAL_ERROR',
       message: expect.stringMatching(/^opencode is not installed or not on PATH\. /u),
     })
+
     const written = stderrWrite.mock.calls.map(([chunk]) => String(chunk))
     expect(written.filter((line) => line.includes('OpenCode session'))).toStrictEqual([])
   })
