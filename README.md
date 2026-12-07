@@ -1,6 +1,6 @@
 # mcp-kit
 
-A shared library and repository template for local stdio MCP servers written in TypeScript on the MCP TypeScript SDK v2, speaking protocol revision 2026-07-28 and nothing older. The library gives a server its serving loop, result size limits, errors, private credential files, sign-in, redaction and test helpers; the template turns a name into a new server repository with tests and CI. The kit is public, and its first users are a family of private servers named `misha-<concern>`, whose naming the template follows.
+A shared library and repository template for local stdio MCP servers written in TypeScript on the MCP TypeScript SDK v2, speaking protocol revision 2026-07-28 and nothing older. The library gives a server its serving loop, result size limits, errors, private credential files, sign-in, subprocesses, redaction and test helpers; the template turns a name into a new server repository with tests and CI. The kit is public, and its first users are a family of private servers named `misha-<concern>`, whose naming the template follows.
 
 - **Building a server on the kit?** [Install it](#install) and read [what each entry point exports](#what-each-entry-point-exports).
 - **Starting a new server repository?** [Make a package from the template](#make-a-package-from-the-template).
@@ -19,7 +19,7 @@ pnpm add -D @modelcontextprotocol/client esbuild
 
 The kit is not on npm yet, so a git pin is the way to install it. That works because `dist/` is committed: installing a commit runs no build and no install script of the kit's own. A full sha names one commit for good, which is why the template's script accepts nothing shorter.
 
-`@modelcontextprotocol/client` and `esbuild` are optional peers, needed only by `./testing` and `./build`. esbuild runs an install script of its own, so allow it in `pnpm-workspace.yaml` (the template does):
+`@modelcontextprotocol/client` and `esbuild` are optional peers. `./testing` needs the client; `./build` needs esbuild to bundle and the client to list a built server's tools. esbuild runs an install script of its own, so allow it in `pnpm-workspace.yaml` (the template does):
 
 ```yaml
 allowBuilds:
@@ -27,6 +27,14 @@ allowBuilds:
 ```
 
 The peer version ranges are in [`package.json`](package.json).
+
+`./adf` needs `extended-markdown-adf-parser`, an optional peer pinned to one exact version, with a fix the kit ships in [`patches/`](patches). pnpm applies only the installing project's patches, so a server that imports `./adf`:
+
+1. adds the parser at the exact version in the kit's `peerDependencies`;
+2. copies `node_modules/@dumdummisha/mcp-kit/patches/extended-markdown-adf-parser@<version>.patch` into its own `patches/`;
+3. lists that file under `patchedDependencies` in its `pnpm-workspace.yaml`, as the kit's own does.
+
+The first conversion refuses an unpatched parser with an error that says so.
 
 ## Make a package from the template
 
@@ -48,7 +56,7 @@ The argument is the server's concern: lowercase letters and digits joined by sin
 
 The script copies [`template/`](template) with those names filled in, runs `pnpm add` to pin the kit and write the lockfile, and formats the result. The pin is `--kit-ref <sha>` when given, otherwise the clone's `HEAD`, which must already be pushed for the install to find it. Then `git init -b main`, commit, and create the repository.
 
-The new package has a `createServer` factory in `src/server.ts`, a CLI in `src/cli.ts`, tests that check its protocol, instructions and tool names, a smoke test that drives the built server over stdio, and a CI workflow running all of them. Its `build` script is `mcp-kit-build`, and its `dist/` is gitignored. After `pnpm build`, an MCP client runs it as `node /absolute/path/to/notes-mcp/dist/cli.js`.
+The new package has a `createServer` factory in `src/server.ts`, a CLI in `src/cli.ts`, tests that check its protocol, instructions and tool names, a smoke test that drives the built server over stdio, and a CI workflow running all of them. Its `build` script is `mcp-kit-build`, and its `dist/` is gitignored. After `pnpm build`, an MCP client runs it as `node /absolute/path/to/notes-mcp/dist/cli.js`, and `dist/launch.json` [describes that launch](#dumdummishamcp-kitbuild-and-mcp-kit-build) for tools that connect the server.
 
 A package with no server (only skills, hooks or an `mcp.json`) starts from the same template with the server taken out:
 
@@ -64,33 +72,83 @@ A package with no server (only skills, hooks or an `mcp.json`) starts from the s
 
 ### `@dumdummisha/mcp-kit`
 
-| Area          | Exports                                                                                                | What they do                                                                                                                                                                                                                                                   |
-| ------------- | ------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Serving       | `serveOverStdio`, `runCli`, `SERVE_OPTIONS`                                                            | Serves one `McpServer` per client connection, refuses clients that offer only the 2025 handshake, and exits once on a signal or when stdin closes. `runCli` serves with no arguments, runs a subcommand such as `login`, and exits 2 on anything else.         |
-| Results       | `fitted`, `textResult`, `errorResult`, `stamp`, `MAX_LINE_BYTES`                                       | `fitted` wraps a tool handler: a thrown `ToolError` becomes an error result with its code, and a result too large for one stdio line of the SDK client becomes an error carrying your advice.                                                                  |
-| Errors        | `ToolError`, `ERROR_CODES`, `errorMessage`, `hasErrorCode`                                             | An expected failure with a message the model can act on and a code from a fixed list.                                                                                                                                                                          |
-| HTTP          | `fetchWithDeadline`, `statusErrorCode`, `readErrorJson`                                                | A fetch with a deadline that also stops when the tool call is cancelled, failing as `TIMEOUT`, `ABORTED` or `CONNECTION_ERROR`.                                                                                                                                |
-| Private files | `stateDirectory`, `readPrivateFile`, `writePrivateFile`, `createPrivateFile`, `UnsafePrivateFileError` | Files under `~/.<server name>/` that only you can read. Reading refuses a file or folder that is a link, another account's, or open to other accounts; `writePrivateFile` replaces the file whole, an unsafe one included, and reports what was wrong with it. |
-| Sign-in       | `createKeySignIn`, `loginCommand`                                                                      | A `login` subcommand that reads a pasted key without echo (or from a pipe), optionally verifies it, and stores it; tools read it on every call, so no restart is needed.                                                                                       |
-| Redaction     | `redactText`, `redactError`, `LineRedactor`, `SECRET_PATTERNS`                                         | Hides credentials of known shapes and private key blocks in tool output. It recognises only those shapes.                                                                                                                                                      |
-| Skills        | `loadServedSkills`, `skillsDirectory`                                                                  | Loads the package's `skills/` folder strictly, for each connection's server to serve through the MCP skills extension and as `skill://` resources.                                                                                                             |
-| Output        | `Logger`, `MarkdownBuilder`, `shownPath`                                                               | A logger that writes to stderr only, since stdout carries MCP messages; a Markdown builder; a path shown with `~` for the home folder.                                                                                                                         |
+| Area             | Exports                                                                                                | What they do                                                                                                                                                                                                                                                                                                                    |
+| ---------------- | ------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Serving          | `serveOverStdio`, `runCli`, `SERVE_OPTIONS`                                                            | Serves one `McpServer` per client connection, refuses clients that offer only the 2025 handshake, and exits once on a signal or when stdin closes. `runCli` serves with no arguments, runs a subcommand such as `login`, and exits 2 on anything else.                                                                          |
+| Results          | `fitted`, `textResult`, `errorResult`, `stamp`, `MAX_LINE_BYTES`                                       | `fitted` wraps a tool handler: a thrown `ToolError` becomes an error result with its code, and a result too large for one stdio line of the SDK client becomes an error carrying your advice.                                                                                                                                   |
+| Errors           | `ToolError`, `ERROR_CODES`, `errorMessage`, `hasErrorCode`                                             | An expected failure with a message the model can act on and a code from a fixed list.                                                                                                                                                                                                                                           |
+| HTTP             | `fetchWithDeadline`, `statusErrorCode`, `readErrorJson`                                                | A fetch with a deadline that also stops when the tool call is cancelled, failing as `TIMEOUT`, `ABORTED` or `CONNECTION_ERROR`.                                                                                                                                                                                                 |
+| Private files    | `stateDirectory`, `readPrivateFile`, `writePrivateFile`, `createPrivateFile`, `UnsafePrivateFileError` | Files under `~/.<server name>/` that only you can read. Reading refuses a file or folder that is a link, another account's, or open to other accounts; `writePrivateFile` replaces the file whole, an unsafe one included, and reports what was wrong with it.                                                                  |
+| Key sign-in      | `createKeySignIn`, `loginCommand`, `loginRequiredHint`, `STOP_LOOKING_FOR_CREDENTIAL`                  | A `login` subcommand that can first print where to get the key, reads a pasted key without echo (or from a pipe), optionally verifies it, and stores it; tools read it on every call, so no restart is needed. `loginRequiredHint` writes a missing-login message that stops a model from looking for the credential elsewhere. |
+| Browser sign-in  | `runBrowserLogin`, `BROWSER_COMMAND`, `LOGIN_TIMEOUT_MS`                                               | Serves the browser side of a sign-in on a loopback port, opens the browser only once the listener is up, and settles with what your callback handler returns.                                                                                                                                                                   |
+| Google OAuth     | `signInWithGoogle`, `refreshGoogleToken`, `requireGoogleClient`, and the steps they are built from     | Google sign-in for a Desktop OAuth client the user makes in their own Google Cloud project, with PKCE over a loopback callback. The kit ships no client: the server reads the user's client file.                                                                                                                               |
+| Subprocesses     | `runSubprocess`, `stderrDetail`                                                                        | Runs a program with a deadline, cancellation and an optional output bound; `stderrDetail` keeps the last lines of a failed command's stderr, without stack frames.                                                                                                                                                              |
+| Process groups   | `spawnGroup`, `terminateGroup`, `confirmGroupEnded`, `KILL_GRACE_MS`, `GROUP_POLL_MS`                  | Runs a program as the leader of its own process group and ends the whole group, SIGTERM then SIGKILL, so nothing it started in the background outlives the call. Every wait is bounded.                                                                                                                                         |
+| Setup and config | `loadOnce`, `readJsonConfig`                                                                           | One load shared by every caller and tried again after a failure, for setup a server does after it starts serving; a JSON config file read through a zod schema, `null` when the file does not exist.                                                                                                                            |
+| SQLite           | `migrateSqlite`, `assertMigrationsNumbered`, `assertSupportedSchema`, `rollBackOpenTransaction`        | Forward-only migrations of a `node:sqlite` database by its `PRAGMA user_version`, in one transaction, refusing a file that a newer build saved.                                                                                                                                                                                 |
+| Temporary files  | `tempPath`, `hasContent`, `removeTempPath`                                                             | A fresh path in the system's temporary folder, and a cleanup that logs a failure instead of throwing it.                                                                                                                                                                                                                        |
+| Redaction        | `redactText`, `redactError`, `LineRedactor`, `SECRET_PATTERNS`                                         | Hides credentials of known shapes and private key blocks in tool output. It recognises only those shapes.                                                                                                                                                                                                                       |
+| Skills           | `loadServedSkills`, `skillsDirectory`                                                                  | Loads the package's `skills/` folder strictly, for each connection's server to serve through the MCP skills extension and as `skill://` resources.                                                                                                                                                                              |
+| Output           | `Logger`, `MarkdownBuilder`, `shownPath`, `formatBytes`, `fillTemplate`, `sleep`                       | A logger that writes to stderr only, since stdout carries MCP messages; a Markdown builder whose table cells cannot break the table; a path shown with `~` for the home folder; and small helpers for sizes, `{{placeholder}}` templates and waiting.                                                                           |
 
 ### `@dumdummisha/mcp-kit/testing`
 
-| Export                                                         | What it does                                                                                                     |
-| -------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `connectInMemory`                                              | Serves your real server factory with the real serving options over an in-memory pair and connects an SDK client. |
-| `startStdioServer`                                             | Runs a built bin as an executable, with a private temporary `HOME`, and connects an SDK client over its stdio.   |
-| `stagePackage`                                                 | Copies a package's `dist/` and `skills/` alone into a temporary folder, to prove the build runs without sources. |
-| `toolNameProblem`, `fullToolName`, `MAX_FULL_TOOL_NAME_LENGTH` | Checks a tool name against the naming rules the MCP clients impose.                                              |
-| `boundPort`, `listenSilently`                                  | The port a server bound, and a listener that accepts connections and never answers.                              |
+| Export                                                                                                             | What it does                                                                                                                                                                                                |
+| ------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `connectInMemory`                                                                                                  | Serves your real server factory with the real serving options over an in-memory pair and connects an SDK client.                                                                                            |
+| `startStdioServer`                                                                                                 | Runs a built bin as an executable (with arguments, if you pass them), with a private temporary `HOME`, and connects an SDK client over its stdio.                                                           |
+| `stagePackage`                                                                                                     | Copies a package's `dist/`, `skills/` and `hooks/` alone into a temporary folder, to prove the build runs without sources.                                                                                  |
+| `toolNameProblem`, `fullToolName`, `MAX_FULL_TOOL_NAME_LENGTH`                                                     | Checks a tool name against the naming rules the MCP clients impose.                                                                                                                                         |
+| `boundPort`, `listenSilently`                                                                                      | The port a server bound, and a listener that accepts connections and never answers.                                                                                                                         |
+| `admitExecutable`                                                                                                  | Runs a fake binary the test has just written once, so the slow first start of a new executable never counts against a timeout under test.                                                                   |
+| `recordPidSource`, `recordedPid`, `killRecorded`, `isProcessRunning`, `writeDeafScript`, `writeUnspawnableProgram` | A fixture process that records its pid once it is up, a wait for that pid that needs no timer, and the teardown that ends that one process; a script that ignores SIGTERM, and a program whose spawn fails. |
+| `mockOpeningBrowser`, `mockGoogleBrowser`                                                                          | Replace the browser command for a sign-in test, so no real browser opens. The Google one returns to the loopback callback with a code, a denial or a foreign state.                                         |
+| `ownStart`, `OPEN_WATCHDOG_MS`                                                                                     | Owns a started browser sign-in for the whole test: it aborts the start in teardown, and fails the wait for the browser at once when the start settles first.                                                |
 
 Each helper takes a cleanup registrar such as Vitest's `onTestFinished` and registers its teardown before it first waits.
 
+### `@dumdummisha/mcp-kit/adf`
+
+`markdownToAdf` and `adfToMarkdown` convert between Markdown and the Atlassian Document Format that Jira and Confluence store. `markdownToAdf` also repairs two shapes the parser emits and Jira rejects: inline code inside bold or italic, and table cells holding inline nodes directly. It is an entry point of its own, so only a server that imports it bundles the parser; [Install](#install) has the steps it needs.
+
 ### `@dumdummisha/mcp-kit/build` and `mcp-kit-build`
 
-`buildPackage(root)` builds a package laid out like the template, and the `mcp-kit-build` bin runs it on the current folder. It checks `package.json` (the name, `bin` mapping the name to `dist/cli.js`, and an `engines.node` floor such as `">=24"`), validates `skills/`, `hooks/` and `mcp.json` when present, and bundles `src/cli.ts` with every dependency into an executable `dist/cli.js`. The build fails when the bundle would hold two copies of the SDK or zod, or both the ES module and CommonJS builds of the SDK.
+`buildPackage(root)` builds a package laid out like the template, `writeLaunchDescriptor(root)` writes its launch descriptor, and the `mcp-kit-build` bin runs both on the current folder. Every part of a package is optional except `package.json`:
+
+| Part                            | What the build does with it                                                                                                                                                       |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `package.json`                  | Checks the name (the server name), an `engines.node` floor such as `">=24"`, and, for a package with a server, a `bin` mapping the name to `dist/cli.js`.                         |
+| `src/cli.ts`                    | With the `bin`, bundles it and every dependency into an executable `dist/cli.js`. A package with neither has no server and gets no bundle; one without the other fails the build. |
+| `skills/`, `hooks/`, `mcp.json` | Validates each one that is present.                                                                                                                                               |
+
+The build fails when a bundle would hold two copies of the SDK or zod, or both the ES module and CommonJS builds of the SDK.
+
+Further entries and the server's environment go under `mcpKit` in `package.json`:
+
+```json
+{
+  "mcpKit": {
+    "entries": { "src/run-host.ts": "dist/run-host.js", "src/hooks/stop-guard.ts": "hooks/stop-guard.js" },
+    "env": { "NOTES_REGION": "eu" }
+  }
+}
+```
+
+Each entry is bundled like `dist/cli.js`, into a self-contained `.js` file of its own under `dist/` or `hooks/`. Each folder that receives a bundle gets a `package.json` declaring ES modules, so the bundles load from a copy of the folders alone. In `hooks/` the build writes that file only when it is missing, keeps one of your own that declares `"type": "module"`, and fails on one that declares anything else. Bundles in `hooks/` are build output, so gitignore them.
+
+For a package with a server, the build then writes `dist/launch.json`, from which other tools connect the server without reading its code:
+
+```json
+{
+  "name": "misha-notes",
+  "command": "node",
+  "args": ["dist/cli.js"],
+  "env": { "NOTES_REGION": "eu" },
+  "tools": ["notes_get"]
+}
+```
+
+`args` is relative to the package folder, so a tool that connects the server makes the path absolute. `env` holds the variables from `mcpKit.env`, and is empty when there are none. `tools` comes from starting the built server once over stdio, in a private `HOME`, with that environment. A server that has not listed its tools within the time clients give a server to connect fails the build.
 
 ### A server on the kit
 
@@ -179,7 +237,7 @@ pnpm format:check
 pnpm build
 ```
 
-`pnpm test:smoke` builds a fixture package with `buildPackage` and drives a staged copy of it over stdio.
+`pnpm test:smoke` builds a fixture package (a server, an extra entry in `hooks/` and its launch descriptor) and drives a staged copy of it over stdio.
 
 `dist/` is committed so that any commit installs by git pin. After changing `src/`, run `pnpm build` and commit `dist/` with the change. The build empties `dist/` first, and CI (`.github/workflows/ci.yml`) rebuilds and fails when the result differs from what is committed, a leftover file included. CI also makes a package from the template with the kit pinned at the pushed commit, on the oldest Node the kit declares, and runs that package's own checks; and it runs the private-file tests on macOS, because the access control list check reads macOS `ls -le` output.
 
