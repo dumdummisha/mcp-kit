@@ -14,6 +14,18 @@
     },
     "env": {
       "FIXTURE_LAUNCH": "declared"
+    },
+    "hooks": {
+      "claudeCode": [
+        {
+          "event": "Stop",
+          "matcher": null,
+          "file": "hooks/stop.js",
+          "args": [],
+          "timeoutSeconds": 20
+        }
+      ],
+      "opencodePlugin": null
     }
   }
 }

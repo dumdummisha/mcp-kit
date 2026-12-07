@@ -117,9 +117,18 @@ describe('built package over stdio, from a staged copy of dist/, skills/ and hoo
     })
   })
 
-  it('should run the extra entry the package declares from the staged hooks/', () => {
+  it('should run the hook the staged dist/hooks.json declares, built from the extra entry into hooks/', async () => {
+    // Arrange
+    const manifest: unknown = JSON.parse(await readFile(join(staged, 'dist', 'hooks.json'), 'utf8'))
+
+    // Act
     const output = execFileSync(process.execPath, [join(staged, 'hooks', 'stop.js')], { encoding: 'utf8' })
 
+    // Assert
+    expect(manifest).toStrictEqual({
+      claudeCode: [{ event: 'Stop', matcher: null, file: 'hooks/stop.js', args: [], timeoutSeconds: 20 }],
+      opencodePlugin: null,
+    })
     expect(output).toBe('stop hook ran')
   })
 

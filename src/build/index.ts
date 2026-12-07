@@ -19,6 +19,17 @@ export const ENTRY_OUTPUT = 'dist/cli.js'
 // What other tools connect a package's server from without reading its code (C11), beside the bundle.
 export const LAUNCH_OUTPUT = 'dist/launch.json'
 
+// What other tools register a package's hooks from, beside the launch descriptor; written for any package that declares
+// mcpKit.hooks, with or without a server.
+export const HOOKS_OUTPUT = 'dist/hooks.json'
+
+// The folder a package's hook files and OpenCode plugin live in (C1).
+const HOOKS_FOLDER = 'hooks'
+
+// The Claude Code events a declared hook may answer: those of the hooks the servers ship (handoff compaction's
+// PreCompact and SessionStart, the async run guard's Stop).
+const HOOK_EVENTS = ['PreCompact', 'SessionStart', 'Stop'] as const
+
 // The server runs as node with its entry, relative to the package folder; a tool that connects it makes the paths
 // absolute.
 const LAUNCH_COMMAND = 'node'
@@ -88,6 +99,22 @@ const PackageJsonSchema = z.object({
           z.string()
         )
         .optional(),
+      // The client events the package's built hooks answer, published in the built package so a connecting tool
+      // registers them without reading its README.
+      hooks: z
+        .strictObject({
+          claudeCode: z.array(
+            z.strictObject({
+              event: z.enum(HOOK_EVENTS),
+              matcher: z.string().nullable(),
+              file: z.string(),
+              args: z.array(z.string()),
+              timeoutSeconds: z.number().positive().nullable(),
+            })
+          ),
+          opencodePlugin: z.string().nullable(),
+        })
+        .optional(),
     })
     .optional(),
 })
@@ -120,6 +147,25 @@ export interface ILaunchDescriptor {
   readonly tools: string[]
 }
 
+// One Claude Code command hook: the client runs node with `file` and `args` when `event` fires.
+export interface IClaudeCodeHook {
+  readonly event: (typeof HOOK_EVENTS)[number]
+  // The event's matcher (a tool name pattern, or a SessionStart source such as compact), or null for none.
+  readonly matcher: string | null
+  // A file under hooks/, relative to the package folder.
+  readonly file: string
+  readonly args: string[]
+  // How long the client lets the hook run, or null for the client's own default.
+  readonly timeoutSeconds: number | null
+}
+
+// What dist/hooks.json holds: the declaration in package.json's mcpKit.hooks, checked against the built package.
+export interface IHooksManifest {
+  readonly claudeCode: IClaudeCodeHook[]
+  // A folder under hooks/ holding an OpenCode plugin, relative to the package folder, or null for none.
+  readonly opencodePlugin: string | null
+}
+
 interface IBundle {
   readonly source: string
   readonly output: string
@@ -140,8 +186,10 @@ const McpJsonSchema = z.object({ mcpServers: z.record(z.string(), z.record(z.str
 // has neither src/cli.ts nor a bin. Each entry declared in package.json's mcpKit.entries is bundled the same way into
 // its own file under dist/ or hooks/, and each of those folders gets a package.json marking it an ES module scope. The
 // dependencies declared in mcpKit.external stay imports in the bundles under dist/ and ship in dist/node_modules/ with
-// what they need at run time, or alone when declared so; a bundle under hooks/ still holds everything it runs, so one that would hold a declared
-// external fails the build. A missing optional part is skipped; a malformed one fails the build.
+// what they need at run time, or alone when declared so; a bundle under hooks/ still holds everything it runs, so one
+// that would hold a declared external fails the build. The hooks declared in mcpKit.hooks must name files and a plugin
+// folder the build leaves under hooks/, and are published in dist/hooks.json. A missing optional part is skipped; a
+// malformed one fails the build.
 export const buildPackage = async (root: string): Promise<void> => {
   const packageJson = PackageJsonSchema.parse(JSON.parse(await readFile(join(root, 'package.json'), 'utf8')))
   const hasServer = await assertServerParts(root, packageJson)
@@ -150,26 +198,23 @@ export const buildPackage = async (root: string): Promise<void> => {
   const declared = declaredExternal(packageJson, bundles)
   const external = declared.map(({ name }) => name)
   const shipped = await runtimePackages(root, declared)
+  const hooks = declaredHooks(packageJson)
 
   await loadServedSkills(join(root, 'skills'))
-  await assertHooks(join(root, 'hooks'))
+  await assertHooks(join(root, HOOKS_FOLDER))
   await assertMcpJson(join(root, 'mcp.json'))
 
   await rm(join(root, 'dist'), { recursive: true, force: true })
-
-  if (bundles.length === 0) {
-    return
-  }
 
   for (const folder of new Set(bundles.map(({ output }) => output.split('/')[0] ?? ''))) {
     await declareModuleScope(root, folder)
   }
 
-  // esbuild is an optional peer: a package with nothing to bundle builds without it.
-  const { build } = await import('esbuild')
-
   // One build per bundle, so each holds everything it runs and the copy checks judge it alone.
   for (const { source, output } of bundles) {
+    // esbuild is an optional peer: a package with nothing to bundle builds without it.
+    const { build } = await import('esbuild')
+
     const { metafile } = await build({
       absWorkingDir: root,
       entryPoints: [source],
@@ -204,6 +249,10 @@ export const buildPackage = async (root: string): Promise<void> => {
 
   if (hasServer) {
     await chmod(join(root, ENTRY_OUTPUT), ENTRY_MODE)
+  }
+
+  if (hooks !== undefined) {
+    await publishHooks(root, hooks)
   }
 }
 
@@ -440,6 +489,57 @@ const installedPackage = async (name: string, from: string): Promise<IInstalledP
   }
 
   return undefined
+}
+
+// The declared hooks name paths under hooks/, written the one way the build writes them, and declare at least one hook.
+// Whether those paths exist is known only once the bundles are written.
+const declaredHooks = (packageJson: z.infer<typeof PackageJsonSchema>): IHooksManifest | undefined => {
+  const hooks = packageJson.mcpKit?.hooks
+
+  if (hooks === undefined) {
+    return undefined
+  }
+
+  if (hooks.claudeCode.length === 0 && hooks.opencodePlugin === null) {
+    throw new Error('mcpKit.hooks declares no Claude Code hook and no OpenCode plugin; remove it or declare one')
+  }
+
+  const paths = [
+    ...hooks.claudeCode.map(({ file }) => file),
+    ...(hooks.opencodePlugin === null ? [] : [hooks.opencodePlugin]),
+  ]
+
+  for (const path of paths) {
+    if (!isPackagePath(path) || !path.startsWith(`${HOOKS_FOLDER}/`)) {
+      throw new Error(`mcpKit.hooks names ${path}; a hook file or plugin folder is a path under ${HOOKS_FOLDER}/`)
+    }
+  }
+
+  return hooks
+}
+
+// Checks each declared file and the plugin folder against the built package, then writes the declaration as it is.
+const publishHooks = async (root: string, hooks: IHooksManifest): Promise<void> => {
+  for (const { file } of hooks.claudeCode) {
+    const stats = await statIfPresent(join(root, file))
+
+    if (stats === undefined || !stats.isFile()) {
+      throw new Error(`mcpKit.hooks names the hook file ${file}, which is not a file after the build`)
+    }
+  }
+
+  if (hooks.opencodePlugin !== null) {
+    const stats = await statIfPresent(join(root, hooks.opencodePlugin))
+
+    if (stats === undefined || !stats.isDirectory()) {
+      throw new Error(
+        `mcpKit.hooks names the OpenCode plugin ${hooks.opencodePlugin}, which is not a folder after the build`
+      )
+    }
+  }
+
+  await mkdir(join(root, 'dist'), { recursive: true })
+  await writeFile(join(root, HOOKS_OUTPUT), `${JSON.stringify(hooks, null, 2)}\n`)
 }
 
 const assertHooks = async (path: string): Promise<void> => {

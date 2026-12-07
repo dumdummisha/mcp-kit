@@ -26,6 +26,13 @@ type ExternalEntry = string | { name: string; dependencies: 'none' }
 const withExternal = (external: ExternalEntry[], dependencies: Record<string, string> = { dep: '1.0.0' }): string =>
   JSON.stringify({ ...VALID_PACKAGE, dependencies, mcpKit: { external } })
 
+// The workers Stop hook as its package declares it: one built file, no arguments.
+const STOP_HOOK = { event: 'Stop', matcher: null, file: 'hooks/stop.js', args: [], timeoutSeconds: 20 }
+
+// A package with no server that bundles src/hooks/stop.ts into hooks/stop.js and declares `hooks`.
+const withHooks = (hooks: unknown): string =>
+  JSON.stringify({ ...NO_SERVER_PACKAGE, mcpKit: { entries: { 'src/hooks/stop.ts': 'hooks/stop.js' }, hooks } })
+
 // A package folder outside the kit, so nothing resolves from the kit's own node_modules; `files` maps relative paths to
 // their content.
 const packageWith = async (files: Record<string, string>): Promise<string> => {
@@ -239,6 +246,59 @@ describe('[build] buildPackage - the package layout', () => {
       'mcpKit.external would ship zod (needed by dep) in dist/node_modules/',
     ],
     [
+      'a hook for an event the manifest does not know',
+      {
+        'package.json': withHooks({ claudeCode: [{ ...STOP_HOOK, event: 'PreToolUse' }], opencodePlugin: null }),
+        'src/hooks/stop.ts': ENTRY,
+      },
+      'PreCompact',
+    ],
+    [
+      'hook arguments that are not strings',
+      {
+        'package.json': withHooks({ claudeCode: [{ ...STOP_HOOK, args: ['--quiet', 1] }], opencodePlugin: null }),
+        'src/hooks/stop.ts': ENTRY,
+      },
+      'args',
+    ],
+    [
+      'a hook declaration without its timeout',
+      {
+        'package.json': withHooks({ claudeCode: [{ ...STOP_HOOK, timeoutSeconds: undefined }], opencodePlugin: null }),
+        'src/hooks/stop.ts': ENTRY,
+      },
+      'timeoutSeconds',
+    ],
+    [
+      'a hooks declaration that declares no hook',
+      { 'package.json': withHooks({ claudeCode: [], opencodePlugin: null }), 'src/hooks/stop.ts': ENTRY },
+      'mcpKit.hooks declares no Claude Code hook and no OpenCode plugin',
+    ],
+    [
+      'a hook file outside hooks/',
+      {
+        'package.json': withHooks({ claudeCode: [{ ...STOP_HOOK, file: 'dist/stop.js' }], opencodePlugin: null }),
+        'src/hooks/stop.ts': ENTRY,
+      },
+      'mcpKit.hooks names dist/stop.js; a hook file or plugin folder is a path under hooks/',
+    ],
+    [
+      'a hook file the build does not leave',
+      {
+        'package.json': withHooks({ claudeCode: [{ ...STOP_HOOK, file: 'hooks/guard.js' }], opencodePlugin: null }),
+        'src/hooks/stop.ts': ENTRY,
+      },
+      'mcpKit.hooks names the hook file hooks/guard.js, which is not a file after the build',
+    ],
+    [
+      'an OpenCode plugin that is a file, not a folder',
+      {
+        'package.json': withHooks({ claudeCode: [STOP_HOOK], opencodePlugin: 'hooks/stop.js' }),
+        'src/hooks/stop.ts': ENTRY,
+      },
+      'mcpKit.hooks names the OpenCode plugin hooks/stop.js, which is not a folder after the build',
+    ],
+    [
       'HOME among the declared variables',
       { 'package.json': JSON.stringify({ ...VALID_PACKAGE, mcpKit: { env: { HOME: '/tmp' } } }), 'src/cli.ts': ENTRY },
       'may not be HOME',
@@ -419,6 +479,63 @@ describe('[build] buildPackage - the package layout', () => {
     await expect(buildPackage(root)).rejects.toThrow(
       'The hook bundle hooks/stop.js would inline dep, which mcpKit.external declares; hooks cannot use externals'
     )
+  })
+
+  it('should publish the declared hooks in dist/hooks.json beside the server bundle once the files they name are built', async () => {
+    // Arrange - handoff compaction's shape: one built script for two events, and a hand-written OpenCode plugin
+    const hooks = {
+      claudeCode: [
+        {
+          event: 'PreCompact',
+          matcher: '',
+          file: 'hooks/compaction.js',
+          args: ['pre-compact', '--writer-timeout-seconds', '840'],
+          timeoutSeconds: 900,
+        },
+        {
+          event: 'SessionStart',
+          matcher: 'compact',
+          file: 'hooks/compaction.js',
+          args: ['session-start'],
+          timeoutSeconds: null,
+        },
+      ],
+      opencodePlugin: 'hooks/opencode',
+    }
+
+    const root = await packageWith({
+      'package.json': JSON.stringify({
+        ...VALID_PACKAGE,
+        mcpKit: { entries: { 'src/hooks/compaction.ts': 'hooks/compaction.js' }, hooks },
+      }),
+      'src/cli.ts': ENTRY,
+      'src/hooks/compaction.ts': ENTRY,
+      'hooks/opencode/index.js': 'export default {}\n',
+    })
+
+    // Act
+    await buildPackage(root)
+
+    // Assert
+    expect(JSON.parse(await readFile(join(root, 'dist', 'hooks.json'), 'utf8'))).toStrictEqual(hooks)
+    expect((await readdir(join(root, 'dist'))).sort()).toStrictEqual(['cli.js', 'hooks.json', 'package.json'])
+  })
+
+  it('should publish dist/hooks.json for a package with nothing to bundle', async () => {
+    // Arrange - a hook file kept as it is in hooks/, no server, no entries
+    const hooks = { claudeCode: [{ ...STOP_HOOK, file: 'hooks/stop.js' }], opencodePlugin: null }
+
+    const root = await packageWith({
+      'package.json': JSON.stringify({ ...NO_SERVER_PACKAGE, mcpKit: { hooks } }),
+      'hooks/stop.js': ENTRY,
+    })
+
+    // Act
+    await buildPackage(root)
+
+    // Assert
+    expect(await readdir(join(root, 'dist'))).toStrictEqual(['hooks.json'])
+    expect(JSON.parse(await readFile(join(root, 'dist', 'hooks.json'), 'utf8'))).toStrictEqual(hooks)
   })
 
   it('should write dist/package.json declaring the bundle an ES module', async () => {
