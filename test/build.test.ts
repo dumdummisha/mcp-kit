@@ -19,8 +19,11 @@ const ENTRY = "process.stderr.write('built')\n"
 const withEntries = (entries: Record<string, string>): string =>
   JSON.stringify({ ...NO_SERVER_PACKAGE, mcpKit: { entries } })
 
+// An mcpKit.external entry: a name, or a name shipped without its dependencies.
+type ExternalEntry = string | { name: string; dependencies: 'none' }
+
 // A server package that depends on `dep` and declares it external.
-const withExternal = (external: string[], dependencies: Record<string, string> = { dep: '1.0.0' }): string =>
+const withExternal = (external: ExternalEntry[], dependencies: Record<string, string> = { dep: '1.0.0' }): string =>
   JSON.stringify({ ...VALID_PACKAGE, dependencies, mcpKit: { external } })
 
 // A package folder outside the kit, so nothing resolves from the kit's own node_modules; `files` maps relative paths to
@@ -191,6 +194,25 @@ describe('[build] buildPackage - the package layout', () => {
       'mcpKit.external names dep twice',
     ],
     [
+      'an external package shipped alone that is not a dependency',
+      { 'package.json': withExternal([{ name: 'dep', dependencies: 'none' }], {}), 'src/cli.ts': ENTRY },
+      'mcpKit.external names dep, which is not in package.json dependencies',
+    ],
+    [
+      'an external name declared once plainly and once shipped alone',
+      { 'package.json': withExternal(['dep', { name: 'dep', dependencies: 'none' }]), 'src/cli.ts': ENTRY },
+      'mcpKit.external names dep twice',
+    ],
+    [
+      'zod declared external to ship alone, which the bundle holds already',
+      {
+        'package.json': withExternal([{ name: 'zod', dependencies: 'none' }], { zod: '4.0.0' }),
+        'src/cli.ts': ENTRY,
+        'node_modules/zod/package.json': JSON.stringify({ name: 'zod' }),
+      },
+      'mcpKit.external would ship zod (needed by package.json) in dist/node_modules/',
+    ],
+    [
       'external packages for a package that bundles nothing under dist/',
       {
         'package.json': JSON.stringify({
@@ -303,6 +325,72 @@ describe('[build] buildPackage - the package layout', () => {
     expect(await readFile(join(root, 'dist', 'cli.js'), 'utf8')).not.toContain('word.txt')
     expect((await readdir(join(root, 'dist', 'node_modules'))).sort()).toStrictEqual(['dep', 'leaf'])
     expect((await lstat(join(root, 'dist', 'node_modules', 'dep'))).isDirectory()).toBe(true)
+  })
+
+  it('should ship an external package declared without dependencies alone, though they hold two installs of one name', async () => {
+    // Arrange - addon depends on two build tools, each with its own install of mini, as robot-ts's cmake-js brings two
+    // minipass versions; at run time addon reads only its own files
+    const addon = 'node_modules/addon'
+
+    const files = {
+      'src/cli.ts': "import { word } from 'addon'\n\nprocess.stdout.write(word)\n",
+      [`${addon}/package.json`]: JSON.stringify({
+        name: 'addon',
+        main: 'index.js',
+        dependencies: { 'tool-a': '1.0.0', 'tool-b': '1.0.0' },
+      }),
+      [`${addon}/index.js`]:
+        "exports.word = require('node:fs').readFileSync(require('node:path').join(__dirname, 'word.txt'), 'utf8')\n",
+      [`${addon}/word.txt`]: 'addon alone',
+      [`${addon}/node_modules/tool-a/package.json`]: JSON.stringify({
+        name: 'tool-a',
+        dependencies: { mini: '1.0.0' },
+      }),
+      [`${addon}/node_modules/tool-a/node_modules/mini/package.json`]: JSON.stringify({
+        name: 'mini',
+        version: '1.0.0',
+      }),
+      [`${addon}/node_modules/tool-b/package.json`]: JSON.stringify({
+        name: 'tool-b',
+        dependencies: { mini: '2.0.0' },
+      }),
+      [`${addon}/node_modules/tool-b/node_modules/mini/package.json`]: JSON.stringify({
+        name: 'mini',
+        version: '2.0.0',
+      }),
+    }
+
+    const plain = await packageWith({ ...files, 'package.json': withExternal(['addon'], { addon: '1.0.0' }) })
+
+    const alone = await packageWith({
+      ...files,
+      'package.json': withExternal([{ name: 'addon', dependencies: 'none' }], { addon: '1.0.0' }),
+    })
+
+    const staged = await packageWith({})
+
+    // Act
+    const plainFailure = await buildPackage(plain).then(
+      () => undefined,
+      (error: unknown) => error
+    )
+
+    await buildPackage(alone)
+    await cp(join(alone, 'dist'), join(staged, 'dist'), { recursive: true })
+
+    // Assert
+    expect(plainFailure).toMatchObject({
+      message: expect.stringContaining(
+        'dist/node_modules/ holds one install per name, and mcpKit.external needs two of mini'
+      ),
+    })
+    expect(execFileSync(process.execPath, [join(staged, 'dist', 'cli.js')], { encoding: 'utf8' })).toBe('addon alone')
+    expect(await readdir(join(alone, 'dist', 'node_modules'))).toStrictEqual(['addon'])
+    expect((await readdir(join(alone, 'dist', 'node_modules', 'addon'))).sort()).toStrictEqual([
+      'index.js',
+      'package.json',
+      'word.txt',
+    ])
   })
 
   it.for<[string, string]>([

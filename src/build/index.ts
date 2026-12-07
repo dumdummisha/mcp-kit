@@ -71,8 +71,12 @@ const PackageJsonSchema = z.object({
       // Further self-contained bundles: a source file of the package to the .js file under dist/ or hooks/ it becomes.
       entries: z.record(z.string(), z.string()).optional(),
       // Dependencies the bundles under dist/ leave as imports, such as a package that reads files from its own install
-      // folder at run time; each ships, with what it needs at run time, in dist/node_modules/.
-      external: z.array(z.string()).optional(),
+      // folder at run time; each ships, with what it needs at run time, in dist/node_modules/. The object form ships
+      // the package alone, for one whose declared dependencies are not needed at run time (build tools of a native
+      // addon).
+      external: z
+        .array(z.union([z.string(), z.strictObject({ name: z.string(), dependencies: z.literal('none') })]))
+        .optional(),
       // Variables the server is started with, written into the launch descriptor. HOME stays the user's own, since a
       // server keeps its state under it.
       env: z
@@ -121,6 +125,12 @@ interface IBundle {
   readonly output: string
 }
 
+// A package declared in mcpKit.external: its name, and whether what it depends on ships with it.
+interface IExternal {
+  readonly name: string
+  readonly hasDependencies: boolean
+}
+
 // The wrapped official servers keep their vendor's names; each entry is the client configuration of one.
 const McpJsonSchema = z.object({ mcpServers: z.record(z.string(), z.record(z.string(), z.unknown())) })
 
@@ -130,15 +140,16 @@ const McpJsonSchema = z.object({ mcpServers: z.record(z.string(), z.record(z.str
 // has neither src/cli.ts nor a bin. Each entry declared in package.json's mcpKit.entries is bundled the same way into
 // its own file under dist/ or hooks/, and each of those folders gets a package.json marking it an ES module scope. The
 // dependencies declared in mcpKit.external stay imports in the bundles under dist/ and ship in dist/node_modules/ with
-// what they need at run time; a bundle under hooks/ still holds everything it runs, so one that would hold a declared
+// what they need at run time, or alone when declared so; a bundle under hooks/ still holds everything it runs, so one that would hold a declared
 // external fails the build. A missing optional part is skipped; a malformed one fails the build.
 export const buildPackage = async (root: string): Promise<void> => {
   const packageJson = PackageJsonSchema.parse(JSON.parse(await readFile(join(root, 'package.json'), 'utf8')))
   const hasServer = await assertServerParts(root, packageJson)
   const entries = await extraEntries(root, packageJson.mcpKit?.entries ?? {})
   const bundles = hasServer ? [{ source: ENTRY_SOURCE, output: ENTRY_OUTPUT }, ...entries] : entries
-  const external = declaredExternal(packageJson, bundles)
-  const shipped = await runtimePackages(root, external)
+  const declared = declaredExternal(packageJson, bundles)
+  const external = declared.map(({ name }) => name)
+  const shipped = await runtimePackages(root, declared)
 
   await loadServedSkills(join(root, 'skills'))
   await assertHooks(join(root, 'hooks'))
@@ -320,19 +331,21 @@ const isUnderDist = (output: string): boolean => output.startsWith('dist/')
 
 // Each name in mcpKit.external is a dependency of the package, declared once, and only a bundle under dist/ can import
 // it from dist/node_modules/.
-const declaredExternal = (packageJson: z.infer<typeof PackageJsonSchema>, bundles: IBundle[]): string[] => {
-  const external = packageJson.mcpKit?.external ?? []
+const declaredExternal = (packageJson: z.infer<typeof PackageJsonSchema>, bundles: IBundle[]): IExternal[] => {
+  const external = (packageJson.mcpKit?.external ?? []).map((entry) =>
+    typeof entry === 'string' ? { name: entry, hasDependencies: true } : { name: entry.name, hasDependencies: false }
+  )
 
   if (external.length > 0 && !bundles.some(({ output }) => isUnderDist(output))) {
     throw new Error('mcpKit.external ships packages for the bundles under dist/, and this package builds none')
   }
 
-  for (const [index, name] of external.entries()) {
+  for (const [index, { name }] of external.entries()) {
     if (packageJson.dependencies === undefined || !Object.hasOwn(packageJson.dependencies, name)) {
       throw new Error(`mcpKit.external names ${name}, which is not in package.json dependencies`)
     }
 
-    if (external.indexOf(name) !== index) {
+    if (external.findIndex((other) => other.name === name) !== index) {
       throw new Error(`mcpKit.external names ${name} twice`)
     }
   }
@@ -341,11 +354,13 @@ const declaredExternal = (packageJson: z.infer<typeof PackageJsonSchema>, bundle
 }
 
 // The installs dist/node_modules/ needs, by name: each declared package and, transitively, its dependencies and its
-// peers that are not optional; its optional dependencies and optional peers when they are installed. Node resolves a
-// bare import by name from there, so one name can have only one install, and the SDK and zod, which a bundle holds
-// once already, cannot ship beside it.
-const runtimePackages = async (root: string, external: string[]): Promise<Map<string, IInstalledPackage>> => {
+// peers that are not optional; its optional dependencies and optional peers when they are installed. A package declared
+// with "dependencies": "none" ships alone wherever the walk reaches it, since the declaration is about what that
+// package needs at run time. Node resolves a bare import by name from there, so one name can have only one install, and
+// the SDK and zod, which a bundle holds once already, cannot ship beside it.
+const runtimePackages = async (root: string, external: IExternal[]): Promise<Map<string, IInstalledPackage>> => {
   const found = new Map<string, IInstalledPackage>()
+  const alone = new Set(external.filter(({ hasDependencies }) => !hasDependencies).map(({ name }) => name))
 
   const visit = async (name: string, from: string, neededBy: string, isOptional: boolean): Promise<void> => {
     const installed = await installedPackage(name, from)
@@ -380,6 +395,10 @@ const runtimePackages = async (root: string, external: string[]): Promise<Map<st
 
     found.set(name, installed)
 
+    if (alone.has(name)) {
+      return
+    }
+
     const { dependencies = {}, optionalDependencies = {}, peerDependencies = {} } = installed.packageJson
     const { peerDependenciesMeta = {} } = installed.packageJson
 
@@ -397,7 +416,7 @@ const runtimePackages = async (root: string, external: string[]): Promise<Map<st
     }
   }
 
-  for (const name of external) {
+  for (const { name } of external) {
     await visit(name, root, 'package.json', false)
   }
 
