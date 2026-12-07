@@ -69,6 +69,9 @@ export const mockGoogleBrowser = (onCleanup, mode = 'success') => {
         answer = resolve;
         fail = reject;
     });
+    // A failed browser also reaches the sign-in through the callback, so a test that awaits only the sign-in leaves
+    // finished unread; its rejection is still there for a test that reads it.
+    void finished.catch(() => undefined);
     const { execFile } = childProcess;
     const opened = replaceBrowserCommand(onCleanup, (url, options, callback) => execFile(process.execPath, ['-e', GOOGLE_BROWSER, url, mode], options, (error, stdout, stderr) => {
         if (error === null) {
