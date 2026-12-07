@@ -7,5 +7,10 @@
   },
   "engines": {
     "node": ">=24"
+  },
+  "mcpKit": {
+    "entries": {
+      "src/hooks/stop.ts": "hooks/stop.js"
+    }
   }
 }

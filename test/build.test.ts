@@ -1,4 +1,5 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { execFileSync } from 'node:child_process'
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -10,6 +11,9 @@ import { statIfPresent } from '../src/fs.js'
 const VALID_PACKAGE = { name: 'misha-fixture', bin: { 'misha-fixture': 'dist/cli.js' }, engines: { node: '>=24' } }
 const NO_SERVER_PACKAGE = { name: 'misha-fixture', engines: { node: '>=24' } }
 const ENTRY = "process.stderr.write('built')\n"
+
+const withEntries = (entries: Record<string, string>): string =>
+  JSON.stringify({ ...NO_SERVER_PACKAGE, mcpKit: { entries } })
 
 // A package folder outside the kit, so nothing resolves from the kit's own node_modules; `files` maps relative paths to
 // their content.
@@ -66,6 +70,59 @@ describe('[build] buildPackage - the package layout', () => {
       },
       '',
     ],
+    [
+      'an entry bundled outside dist/ and hooks/',
+      { 'package.json': withEntries({ 'src/a.ts': 'lib/a.js' }), 'src/a.ts': ENTRY },
+      'mcpKit.entries maps src/a.ts to lib/a.js; a bundle is a .js file under dist/ or hooks/, other than dist/cli.js',
+    ],
+    [
+      'an entry bundled into the server bundle',
+      { 'package.json': withEntries({ 'src/a.ts': 'dist/cli.js' }), 'src/a.ts': ENTRY },
+      'mcpKit.entries maps src/a.ts to dist/cli.js',
+    ],
+    [
+      'an entry bundled into a file other than .js',
+      { 'package.json': withEntries({ 'src/a.ts': 'dist/a.mjs' }), 'src/a.ts': ENTRY },
+      'mcpKit.entries maps src/a.ts to dist/a.mjs',
+    ],
+    [
+      'an entry bundled out of the package through ..',
+      { 'package.json': withEntries({ 'src/a.ts': 'dist/../../a.js' }), 'src/a.ts': ENTRY },
+      'mcpKit.entries maps src/a.ts to dist/../../a.js',
+    ],
+    [
+      'two entries bundled into one file',
+      {
+        'package.json': withEntries({ 'src/a.ts': 'dist/a.js', 'src/b.ts': 'dist/a.js' }),
+        'src/a.ts': ENTRY,
+        'src/b.ts': ENTRY,
+      },
+      'mcpKit.entries maps two sources to dist/a.js',
+    ],
+    [
+      'an entry whose source is missing',
+      { 'package.json': withEntries({ 'src/a.ts': 'dist/a.js' }) },
+      'mcpKit.entries names src/a.ts, which is not a file of the package',
+    ],
+    [
+      'an entry whose source is outside the package',
+      { 'package.json': withEntries({ '../a.ts': 'dist/a.js' }) },
+      'mcpKit.entries names ../a.ts, which is not a file of the package',
+    ],
+    [
+      'an unknown key under mcpKit',
+      { 'package.json': JSON.stringify({ ...NO_SERVER_PACKAGE, mcpKit: { entires: {} } }) },
+      'entires',
+    ],
+    [
+      'a hooks/package.json that declares CommonJS',
+      {
+        'package.json': withEntries({ 'src/guard.ts': 'hooks/guard.js' }),
+        'src/guard.ts': ENTRY,
+        'hooks/package.json': JSON.stringify({ type: 'commonjs' }),
+      },
+      'hooks/package.json declares the type commonjs, but the bundles the build writes to hooks/ are ES modules',
+    ],
   ])('should fail on %s', async ([, files, message]) => {
     const root = await packageWith(files)
 
@@ -83,6 +140,33 @@ describe('[build] buildPackage - the package layout', () => {
     await buildPackage(root)
 
     expect(await statIfPresent(join(root, 'dist'))).toBeUndefined()
+  })
+
+  it('should bundle each declared entry into a self-contained file that runs from a staged copy', async () => {
+    // Arrange - two entries share a dependency from node_modules; the staged copy sits under a CommonJS scope
+    const root = await packageWith({
+      'package.json': withEntries({ 'src/run-host.ts': 'dist/run-host.js', 'src/hooks/guard.ts': 'hooks/guard.js' }),
+      'src/run-host.ts': "import { word } from 'dep'\n\nprocess.stdout.write(`host ${word}`)\n",
+      'src/hooks/guard.ts': "import { word } from 'dep'\n\nprocess.stdout.write(`guard ${word}`)\n",
+      'node_modules/dep/package.json': JSON.stringify({ name: 'dep', type: 'module', main: 'index.js' }),
+      'node_modules/dep/index.js': "export const word = 'bundled'\n",
+      'hooks/session-start.sh': '#!/bin/sh\n',
+    })
+
+    const staged = await packageWith({ 'package.json': JSON.stringify({ type: 'commonjs' }) })
+
+    // Act
+    await buildPackage(root)
+    await cp(join(root, 'dist'), join(staged, 'dist'), { recursive: true })
+    await cp(join(root, 'hooks'), join(staged, 'hooks'), { recursive: true })
+
+    // Assert
+    const run = (output: string): string => execFileSync(process.execPath, [join(staged, output)], { encoding: 'utf8' })
+
+    expect([run('dist/run-host.js'), run('hooks/guard.js')]).toStrictEqual(['host bundled', 'guard bundled'])
+    expect(await readFile(join(root, 'dist', 'package.json'), 'utf8')).toBe('{"type":"module"}\n')
+    expect(await readFile(join(root, 'hooks', 'package.json'), 'utf8')).toBe('{"type":"module"}\n')
+    expect(await statIfPresent(join(root, 'dist', 'cli.js'))).toBeUndefined()
   })
 
   it('should write dist/package.json declaring the bundle an ES module', async () => {
@@ -111,7 +195,7 @@ describe('[build] buildPackage - the package layout', () => {
 
     // Act + Assert
     await expect(buildPackage(root)).rejects.toThrow(
-      'The bundle holds 2 copies of zod: node_modules/zod/, node_modules/dep/node_modules/zod/'
+      'The bundle dist/cli.js holds 2 copies of zod: node_modules/zod/, node_modules/dep/node_modules/zod/'
     )
   })
 
@@ -135,7 +219,7 @@ describe('[build] buildPackage - the package layout', () => {
 
     // Act + Assert
     await expect(buildPackage(root)).rejects.toThrow(
-      'The bundle holds both the ES module and the CommonJS build of @modelcontextprotocol/server'
+      'The bundle dist/cli.js holds both the ES module and the CommonJS build of @modelcontextprotocol/server'
     )
   })
 

@@ -48,14 +48,16 @@ export const startStdioServer = async ({ executable, cwd, env = {} }, onCleanup)
     await client.connect(new StdioServerTransport(child.stdout, child.stdin));
     return { child, client, exited, home };
 };
-// What a package runs from: its dist/ folder and, when it has one, its skills/ folder, copied without the sources or
-// node_modules into a temporary folder that the teardown removes. Returns the staged folder.
+// What a package runs from: its dist/ folder and, when it has them, its skills/ and hooks/ folders, copied without the
+// sources or node_modules into a temporary folder that the teardown removes. Returns the staged folder.
 export const stagePackage = async (root, onCleanup) => {
     const staged = await mkdtemp(join(tmpdir(), 'mcp-kit-staged-'));
     onCleanup(() => rm(staged, { recursive: true, force: true }));
     await cp(join(root, 'dist'), join(staged, 'dist'), { recursive: true });
-    if ((await statIfPresent(join(root, 'skills'))) !== undefined) {
-        await cp(join(root, 'skills'), join(staged, 'skills'), { recursive: true });
+    for (const part of ['skills', 'hooks']) {
+        if ((await statIfPresent(join(root, part))) !== undefined) {
+            await cp(join(root, part), join(staged, part), { recursive: true });
+        }
     }
     return staged;
 };

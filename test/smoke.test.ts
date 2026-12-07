@@ -1,6 +1,6 @@
 // Builds a fixture package with buildPackage, stages dist/ and skills/ alone, and drives the staged server over real
 // stdio. Run it with `pnpm test:smoke`.
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -88,10 +88,16 @@ const runCommand = async (
   return { code, stderr }
 }
 
-describe('built package over stdio, from a staged copy of dist/ and skills/', () => {
+describe('built package over stdio, from a staged copy of dist/, skills/ and hooks/', () => {
   it('should build an executable entry with its shebang first', async () => {
     expect((await readFile(entry(), 'utf8')).split('\n', 1)[0]).toBe('#!/usr/bin/env node')
     expect((await stat(entry())).mode & 0o777).toBe(0o755)
+  })
+
+  it('should run the extra entry the package declares from the staged hooks/', () => {
+    const output = execFileSync(process.execPath, [join(staged, 'hooks', 'stop.js')], { encoding: 'utf8' })
+
+    expect(output).toBe('stop hook ran')
   })
 
   it('should answer discovery on 2026-07-28, list its tools, call one and serve its skill', async () => {
