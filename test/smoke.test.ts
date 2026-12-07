@@ -1,4 +1,4 @@
-// Builds a fixture package with buildPackage, stages dist/ and skills/ alone, and drives the staged server over real
+// Builds a fixture package with buildPackage, stages the parts it ships alone, and drives the staged server over real
 // stdio. Run it with `pnpm test:smoke`.
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
