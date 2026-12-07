@@ -57,12 +57,22 @@ process.exit(1)`
 // Runs until the caller's abort kills it.
 export const HANGING = `setTimeout(() => {}, 60_000)`
 
+// Whether a set of fakes holds child_process.execFile now: one set at a time, since each restores the execFile it found.
+let areInstalled = false
+
 // Replaces child_process.execFile until the cleanup restores it, as the fake browsers do: syncBuiltinESMExports
 // carries the replacement to every `import { execFile }` binding, the kit's runSubprocess included. A stubbed program
 // runs as `node <script>` with the options it was given, so no new executable is written and its first start is not
 // slowed by the system's check of a new file. A stubbed program with no fake fails rather than start the real one (a
 // model call on the user's account, or ffmpeg); every other command runs as it would.
 export const createCliStubs = (onCleanup: CleanupRegistrar): ICliStubs => {
+  if (areInstalled) {
+    throw new Error(
+      'The media fakes are already installed in this process; use the ICliStubs that createCliStubs returned, since a ' +
+        'second set would restore the real programs, or the first set, while the other is still in use.'
+    )
+  }
+
   const dir = mkdtempSync(join(tmpdir(), 'mcp-kit-cli-stubs-'))
   const scripts = new Map<string, string | null>()
   const { execFile } = childProcess
@@ -94,10 +104,12 @@ export const createCliStubs = (onCleanup: CleanupRegistrar): ICliStubs => {
 
   Object.assign(childProcess, { execFile: fake })
   syncBuiltinESMExports()
+  areInstalled = true
 
   onCleanup(async () => {
     Object.assign(childProcess, { execFile })
     syncBuiltinESMExports()
+    areInstalled = false
     rmSync(dir, { recursive: true, force: true })
   })
 

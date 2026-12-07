@@ -7,10 +7,13 @@ import { describe, expect, it, onTestFinished } from 'vitest'
 
 import { runSubprocess } from '../src/subprocess.js'
 import { mockOpeningBrowser } from '../src/testing/browsers.js'
-import { createCliStubs } from '../src/testing/media-cli-stubs.js'
+import { createCliStubs, SHORT_VIDEO_FFPROBE } from '../src/testing/media-cli-stubs.js'
 import { admitExecutable } from '../src/testing/executable.js'
 import { ownStart } from '../src/testing/owned-start.js'
 import { isProcessRunning, writeUnspawnableProgram } from '../src/testing/process-fixture.js'
+
+// Far longer than a fake takes to start and answer, so only a hang meets it (the reader tests use the same bound).
+const FAKE_TIMEOUT_MS = 30_000
 
 const fixtureRoot = async (): Promise<string> => {
   const root = await mkdtemp(join(tmpdir(), 'mcp-kit-fixtures-'))
@@ -64,6 +67,25 @@ describe('[testing] createCliStubs', () => {
       await expect(attempt).rejects.toThrow(`${program} has no fake in this test`)
     }
   )
+
+  it('should refuse a second set of fakes while the first is installed and leave the first in place', async () => {
+    // Arrange
+    const stubs = createCliStubs(onTestFinished)
+    stubs.install('ffprobe', SHORT_VIDEO_FFPROBE)
+
+    // Act
+    const second = (): unknown => createCliStubs(onTestFinished)
+
+    // Assert
+    expect(second).toThrow(/^The media fakes are already installed in this process; /u)
+    const { stdout } = await runSubprocess({
+      command: 'ffprobe',
+      args: [],
+      timeoutMs: FAKE_TIMEOUT_MS,
+      label: 'ffprobe',
+    })
+    expect(JSON.parse(stdout)).toStrictEqual({ streams: [], format: { duration: '0.1' } })
+  })
 })
 
 describe('[testing] mockOpeningBrowser', () => {
