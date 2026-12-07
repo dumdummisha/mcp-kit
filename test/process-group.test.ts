@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { promiseHooks } from 'node:v8'
 
 import { describe, expect, it, onTestFinished } from 'vitest'
 
@@ -139,6 +140,37 @@ describe('[process-group] terminateGroup and confirmGroupEnded', () => {
       isRunning: false,
       signal: 'SIGKILL',
     })
+  })
+
+  it('should leave no subscription behind after an ordinary stop waits out its grace', async () => {
+    // Arrange - a deaf leader, so the stop polls through its whole grace
+    const root = await fixtureRoot()
+    const pidFile = join(root, 'pid')
+    const script = join(root, 'deaf.mjs')
+    writeDeafScript(script, pidFile)
+    onTestFinished(async () => killRecorded(pidFile))
+    const child = spawn(process.execPath, [script], { detached: true, stdio: 'ignore' })
+    const pid = await recordedPid(pidFile, new Promise((resolve) => child.once('exit', resolve)))
+
+    // Every continuation made during the stop on a promise made before it: such a promise outlives the stop, and so
+    // does each reaction it holds.
+    const madeDuringStop = new WeakSet<Promise<unknown>>()
+    const continuedFromBefore: Promise<unknown>[] = []
+    const stopHook = promiseHooks.onInit((promise, parent) => {
+      madeDuringStop.add(promise)
+
+      if (parent !== undefined && !madeDuringStop.has(parent)) {
+        continuedFromBefore.push(parent)
+      }
+    })
+    onTestFinished(() => stopHook())
+
+    // Act
+    await terminateGroup(pid, TEST_GRACE_MS, () => undefined)
+    stopHook()
+
+    // Assert
+    expect(continuedFromBefore).toStrictEqual([])
   })
 
   it('should fail when the group was not seen gone', async () => {

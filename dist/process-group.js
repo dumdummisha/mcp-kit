@@ -11,13 +11,10 @@ export const KILL_GRACE_MS = 2_000;
 // How often a terminating process group is checked for members still alive. Carried over unchanged from the code this
 // was extracted from: it bounds how late an ended group is noticed, and no measurement is recorded behind it.
 export const GROUP_POLL_MS = 50;
-// Set for the rest of the process once skipKillGrace runs; graceSkipped resolves at that moment, which wakes the stops
-// waiting out their grace.
+// Set for the rest of the process once skipKillGrace runs, which then wakes the stops waiting out their grace. Each such
+// wait holds one waker here for its whole length and removes it when it ends, so only current waits are subscribed.
 let isGraceSkipped = false;
-let endGraces = () => undefined;
-const graceSkipped = new Promise((resolve) => {
-    endGraces = resolve;
-});
+const graceWakers = new Set();
 // From now on every group the kit ends (spawnGroup, terminateGroup) gets SIGKILL right after SIGTERM, and a stop that is
 // waiting out its grace sends it at once. serveOverStdio calls it when the server shuts down: the measured clients kill
 // the server 300 to 500 ms after asking it to stop (develop-mcp-servers, clients.md), which would take a two-second
@@ -25,7 +22,9 @@ const graceSkipped = new Promise((resolve) => {
 // groups. It holds until the process exits.
 export const skipKillGrace = () => {
     isGraceSkipped = true;
-    endGraces();
+    for (const wake of graceWakers) {
+        wake();
+    }
 };
 // The program leads its own process group. A timeout, an abort or a stop sends the group SIGTERM, then SIGKILL after
 // the grace; the group is also killed once the leader exits, so a process it left in the background does not outlive
@@ -141,11 +140,23 @@ export const within = async (promise, timeoutMs) => {
 // or, for a grace, when skipKillGrace ended it.
 const waitForGroupExit = async (pid, timeoutMs, onGone, isGrace) => {
     const deadline = performance.now() + timeoutMs;
-    while (isGroupAlive(pid)) {
-        if (performance.now() >= deadline || (isGrace && isGraceSkipped)) {
-            return false;
+    let wake = () => undefined;
+    const graceEnded = new Promise((resolve) => {
+        wake = resolve;
+    });
+    if (isGrace) {
+        graceWakers.add(wake);
+    }
+    try {
+        while (isGroupAlive(pid)) {
+            if (performance.now() >= deadline || (isGrace && isGraceSkipped)) {
+                return false;
+            }
+            await (isGrace ? Promise.race([sleep(GROUP_POLL_MS), graceEnded]) : sleep(GROUP_POLL_MS));
         }
-        await (isGrace ? Promise.race([sleep(GROUP_POLL_MS), graceSkipped]) : sleep(GROUP_POLL_MS));
+    }
+    finally {
+        graceWakers.delete(wake);
     }
     onGone();
     return true;

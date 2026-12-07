@@ -15,14 +15,10 @@ export const KILL_GRACE_MS = 2_000
 // was extracted from: it bounds how late an ended group is noticed, and no measurement is recorded behind it.
 export const GROUP_POLL_MS = 50
 
-// Set for the rest of the process once skipKillGrace runs; graceSkipped resolves at that moment, which wakes the stops
-// waiting out their grace.
+// Set for the rest of the process once skipKillGrace runs, which then wakes the stops waiting out their grace. Each such
+// wait holds one waker here for its whole length and removes it when it ends, so only current waits are subscribed.
 let isGraceSkipped = false
-let endGraces = (): void => undefined
-
-const graceSkipped = new Promise<void>((resolve) => {
-  endGraces = resolve
-})
+const graceWakers = new Set<() => void>()
 
 // From now on every group the kit ends (spawnGroup, terminateGroup) gets SIGKILL right after SIGTERM, and a stop that is
 // waiting out its grace sends it at once. serveOverStdio calls it when the server shuts down: the measured clients kill
@@ -31,7 +27,10 @@ const graceSkipped = new Promise<void>((resolve) => {
 // groups. It holds until the process exits.
 export const skipKillGrace = (): void => {
   isGraceSkipped = true
-  endGraces()
+
+  for (const wake of graceWakers) {
+    wake()
+  }
 }
 
 export interface IGroupSpawn {
@@ -226,13 +225,26 @@ const waitForGroupExit = async (
   isGrace: boolean
 ): Promise<boolean> => {
   const deadline = performance.now() + timeoutMs
+  let wake = (): void => undefined
 
-  while (isGroupAlive(pid)) {
-    if (performance.now() >= deadline || (isGrace && isGraceSkipped)) {
-      return false
+  const graceEnded = new Promise<void>((resolve) => {
+    wake = resolve
+  })
+
+  if (isGrace) {
+    graceWakers.add(wake)
+  }
+
+  try {
+    while (isGroupAlive(pid)) {
+      if (performance.now() >= deadline || (isGrace && isGraceSkipped)) {
+        return false
+      }
+
+      await (isGrace ? Promise.race([sleep(GROUP_POLL_MS), graceEnded]) : sleep(GROUP_POLL_MS))
     }
-
-    await (isGrace ? Promise.race([sleep(GROUP_POLL_MS), graceSkipped]) : sleep(GROUP_POLL_MS))
+  } finally {
+    graceWakers.delete(wake)
   }
 
   onGone()
