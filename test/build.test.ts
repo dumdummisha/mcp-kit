@@ -300,6 +300,26 @@ describe('[build] buildPackage - the package layout', () => {
     expect((await lstat(join(root, 'dist', 'node_modules', 'dep'))).isDirectory()).toBe(true)
   })
 
+  it('should fail when a hook bundle would inline a package declared external', async () => {
+    // Arrange - the server and a hook both import dep, which mcpKit.external declares
+    const root = await packageWith({
+      'package.json': JSON.stringify({
+        ...VALID_PACKAGE,
+        dependencies: { dep: '1.0.0' },
+        mcpKit: { external: ['dep'], entries: { 'src/hooks/stop.ts': 'hooks/stop.js' } },
+      }),
+      'src/cli.ts': "import { word } from 'dep'\n\nprocess.stdout.write(word)\n",
+      'src/hooks/stop.ts': "import { word } from 'dep'\n\nprocess.stdout.write(word)\n",
+      'node_modules/dep/package.json': JSON.stringify({ name: 'dep', type: 'module', main: 'index.js' }),
+      'node_modules/dep/index.js': "export const word = 'external'\n",
+    })
+
+    // Act + Assert
+    await expect(buildPackage(root)).rejects.toThrow(
+      'The hook bundle hooks/stop.js would inline dep, which mcpKit.external declares; hooks cannot use externals'
+    )
+  })
+
   it('should write dist/package.json declaring the bundle an ES module', async () => {
     const root = await packageWith({
       'package.json': JSON.stringify(VALID_PACKAGE),

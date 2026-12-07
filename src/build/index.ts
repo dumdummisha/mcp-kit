@@ -128,8 +128,8 @@ const McpJsonSchema = z.object({ mcpServers: z.record(z.string(), z.record(z.str
 // has neither src/cli.ts nor a bin. Each entry declared in package.json's mcpKit.entries is bundled the same way into
 // its own file under dist/ or hooks/, and each of those folders gets a package.json marking it an ES module scope. The
 // dependencies declared in mcpKit.external stay imports in the bundles under dist/ and ship in dist/node_modules/ with
-// what they need at run time; a bundle under hooks/ still holds everything it runs. A missing optional part is skipped;
-// a malformed one fails the build.
+// what they need at run time; a bundle under hooks/ still holds everything it runs, so one that would hold a declared
+// external fails the build. A missing optional part is skipped; a malformed one fails the build.
 export const buildPackage = async (root: string): Promise<void> => {
   const packageJson = PackageJsonSchema.parse(JSON.parse(await readFile(join(root, 'package.json'), 'utf8')))
   const hasServer = await assertServerParts(root, packageJson)
@@ -172,6 +172,10 @@ export const buildPackage = async (root: string): Promise<void> => {
 
     assertSingleCopies(metafile, output)
     assertOneBuild(metafile, output)
+
+    if (!isUnderDist(output)) {
+      assertNoExternalInlined(metafile, output, external)
+    }
   }
 
   // Each install is copied whole with links resolved, apart from a node_modules/ of its own: what it needs at run time
@@ -486,6 +490,23 @@ const assertSingleCopies = (metafile: Metafile, output: string): void => {
 
     if (copies.size > 1) {
       throw new Error(`The bundle ${output} holds ${copies.size} copies of ${name}: ${[...copies].join(', ')}`)
+    }
+  }
+}
+
+// A package is declared external because a bundle cannot hold it (it reads files of its own install folder), and only
+// dist/ ships it, so a hook bundle that would hold one is refused rather than shipped broken.
+const assertNoExternalInlined = (metafile: Metafile, output: string, external: string[]): void => {
+  const inlined = Object.entries(metafile.outputs[output]?.inputs ?? {})
+    .filter(([, input]) => input.bytesInOutput > 0)
+    .map(([path]) => path)
+
+  for (const name of external) {
+    if (inlined.some((input) => input.includes(`node_modules/${name}/`))) {
+      throw new Error(
+        `The hook bundle ${output} would inline ${name}, which mcpKit.external declares; hooks cannot use externals, ` +
+          `since only the bundles under dist/ get ${SHIPPED_PACKAGES_FOLDER}/`
+      )
     }
   }
 }
