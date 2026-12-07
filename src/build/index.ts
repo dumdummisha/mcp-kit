@@ -1,7 +1,7 @@
 import { chmod, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
-import { build, type Metafile } from 'esbuild'
+import { type Metafile } from 'esbuild'
 import { z } from 'zod'
 
 import { statIfPresent } from '../fs.js'
@@ -34,27 +34,33 @@ const PackageJsonSchema = z.object({
   name: z
     .string()
     .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/u, 'must be the server name: lowercase letters and digits joined by hyphens'),
-  bin: z.record(z.string(), z.string()),
+  bin: z.record(z.string(), z.string()).optional(),
   engines: z.object({ node: z.string().regex(/^>=\d+$/u, 'must be a Node floor such as ">=24"') }),
 })
 
 // The wrapped official servers keep their vendor's names; each entry is the client configuration of one.
 const McpJsonSchema = z.object({ mcpServers: z.record(z.string(), z.record(z.string(), z.unknown())) })
 
-// Builds a package of the kit's layout (C1): validates the optional parts that are present (skills/, hooks/,
-// mcp.json) and bundles src/cli.ts with every dependency into dist/cli.js, beside a dist/package.json marking it an ES
-// module, so a copy of dist/ and skills/ alone runs with no sources and no node_modules. A missing optional part is skipped; a malformed one fails the build.
+// Builds a package of the kit's layout (C1), where every part is optional: validates the parts that are present
+// (skills/, hooks/, mcp.json) and, for a package with a server, bundles src/cli.ts with every dependency into
+// dist/cli.js, beside a dist/package.json marking it an ES module, so a copy of dist/ and skills/ alone runs with no
+// sources and no node_modules. A package with no server has neither src/cli.ts nor a bin, and gets no bundle. A missing
+// optional part is skipped; a malformed one fails the build.
 export const buildPackage = async (root: string): Promise<void> => {
   const packageJson = PackageJsonSchema.parse(JSON.parse(await readFile(join(root, 'package.json'), 'utf8')))
-
-  if (packageJson.bin[packageJson.name] !== ENTRY_OUTPUT) {
-    throw new Error(`package.json bin must map ${packageJson.name} to ${ENTRY_OUTPUT}`)
-  }
+  const hasServer = await assertServerParts(root, packageJson)
 
   await loadServedSkills(join(root, 'skills'))
   await assertHooks(join(root, 'hooks'))
   await assertMcpJson(join(root, 'mcp.json'))
   await rm(join(root, 'dist'), { recursive: true, force: true })
+
+  if (!hasServer) {
+    return
+  }
+
+  // esbuild is an optional peer: a package with nothing to bundle builds without it.
+  const { build } = await import('esbuild')
 
   const { metafile } = await build({
     absWorkingDir: root,
@@ -73,6 +79,31 @@ export const buildPackage = async (root: string): Promise<void> => {
   assertOneBuild(metafile)
   await chmod(join(root, ENTRY_OUTPUT), ENTRY_MODE)
   await writeFile(join(root, DIST_PACKAGE_JSON), `${JSON.stringify(DIST_PACKAGE)}\n`)
+}
+
+// A server is src/cli.ts and the bin that runs its bundle, together; neither alone is a package the build can finish.
+const assertServerParts = async (root: string, packageJson: z.infer<typeof PackageJsonSchema>): Promise<boolean> => {
+  const entry = await statIfPresent(join(root, ENTRY_SOURCE))
+
+  if (packageJson.bin === undefined) {
+    if (entry !== undefined) {
+      throw new Error(
+        `${ENTRY_SOURCE} is a server's entry, so package.json needs a bin mapping ${packageJson.name} to ${ENTRY_OUTPUT}`
+      )
+    }
+
+    return false
+  }
+
+  if (packageJson.bin[packageJson.name] !== ENTRY_OUTPUT) {
+    throw new Error(`package.json bin must map ${packageJson.name} to ${ENTRY_OUTPUT}`)
+  }
+
+  if (entry === undefined || !entry.isFile()) {
+    throw new Error(`package.json has a bin, so the package needs its server's entry ${ENTRY_SOURCE}`)
+  }
+
+  return true
 }
 
 const assertHooks = async (path: string): Promise<void> => {

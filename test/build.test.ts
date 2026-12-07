@@ -5,8 +5,11 @@ import { dirname, join } from 'node:path'
 import { describe, expect, it, onTestFinished } from 'vitest'
 
 import { buildPackage } from '../src/build/index.js'
+import { statIfPresent } from '../src/fs.js'
 
 const VALID_PACKAGE = { name: 'misha-fixture', bin: { 'misha-fixture': 'dist/cli.js' }, engines: { node: '>=24' } }
+const NO_SERVER_PACKAGE = { name: 'misha-fixture', engines: { node: '>=24' } }
+const ENTRY = "process.stderr.write('built')\n"
 
 // A package folder outside the kit, so nothing resolves from the kit's own node_modules; `files` maps relative paths to
 // their content.
@@ -31,20 +34,34 @@ describe('[build] buildPackage - the package layout', () => {
     ],
     [
       'a bin that is not dist/cli.js under the server name',
-      { 'package.json': JSON.stringify({ ...VALID_PACKAGE, bin: { 'misha-fixture': 'cli.js' } }) },
+      { 'package.json': JSON.stringify({ ...VALID_PACKAGE, bin: { 'misha-fixture': 'cli.js' } }), 'src/cli.ts': ENTRY },
       'package.json bin must map misha-fixture to dist/cli.js',
+    ],
+    [
+      'a bin without the server entry',
+      { 'package.json': JSON.stringify(VALID_PACKAGE) },
+      "package.json has a bin, so the package needs its server's entry src/cli.ts",
+    ],
+    [
+      'a server entry without a bin',
+      { 'package.json': JSON.stringify(NO_SERVER_PACKAGE), 'src/cli.ts': ENTRY },
+      "src/cli.ts is a server's entry, so package.json needs a bin mapping misha-fixture to dist/cli.js",
     ],
     ['no Node floor', { 'package.json': JSON.stringify({ ...VALID_PACKAGE, engines: {} }) }, 'engines'],
     [
       'a malformed mcp.json',
-      { 'package.json': JSON.stringify(VALID_PACKAGE), 'mcp.json': JSON.stringify({ servers: {} }) },
+      { 'package.json': JSON.stringify(NO_SERVER_PACKAGE), 'mcp.json': JSON.stringify({ servers: {} }) },
       'is not { "mcpServers"',
     ],
-    ['a hooks file instead of a folder', { 'package.json': JSON.stringify(VALID_PACKAGE), hooks: '' }, 'hooks/ holds'],
+    [
+      'a hooks file instead of a folder',
+      { 'package.json': JSON.stringify(NO_SERVER_PACKAGE), hooks: '' },
+      'hooks/ holds',
+    ],
     [
       'a skill that fails validation',
       {
-        'package.json': JSON.stringify(VALID_PACKAGE),
+        'package.json': JSON.stringify(NO_SERVER_PACKAGE),
         'skills/guide/SKILL.md': '---\nname: other\ndescription: x\n---\n',
       },
       '',
@@ -55,10 +72,23 @@ describe('[build] buildPackage - the package layout', () => {
     await expect(buildPackage(root)).rejects.toThrow(message)
   })
 
+  it('should validate a package with no server and write no bundle', async () => {
+    const root = await packageWith({
+      'package.json': JSON.stringify(NO_SERVER_PACKAGE),
+      'mcp.json': JSON.stringify({ mcpServers: { vendor: { command: 'vendor-mcp' } } }),
+      'skills/guide/SKILL.md': '---\nname: guide\ndescription: A guide.\n---\n',
+      'dist/stale.js': '',
+    })
+
+    await buildPackage(root)
+
+    expect(await statIfPresent(join(root, 'dist'))).toBeUndefined()
+  })
+
   it('should write dist/package.json declaring the bundle an ES module', async () => {
     const root = await packageWith({
       'package.json': JSON.stringify(VALID_PACKAGE),
-      'src/cli.ts': "process.stderr.write('built')\n",
+      'src/cli.ts': ENTRY,
     })
 
     await buildPackage(root)

@@ -50,6 +50,14 @@ The script copies [`template/`](template) with those names filled in, runs `pnpm
 
 The new package has a `createServer` factory in `src/server.ts`, a CLI in `src/cli.ts`, tests that check its protocol, instructions and tool names, a smoke test that drives the built server over stdio, and a CI workflow running all of them. Its `build` script is `mcp-kit-build`, and its `dist/` is gitignored. After `pnpm build`, an MCP client runs it as `node /absolute/path/to/notes-mcp/dist/cli.js`.
 
+A package with no server (only skills, hooks or an `mcp.json`) starts from the same template with the server taken out:
+
+1. Delete `src/cli.ts`, `src/server.ts`, `test/server.test.ts` and `test/smoke.test.ts`.
+2. In `package.json`, delete `bin` and the `test:smoke` script, then `pnpm remove @modelcontextprotocol/server zod @modelcontextprotocol/client esbuild`.
+3. Delete the `pnpm test:smoke` step from `.github/workflows/ci.yml`.
+
+`pnpm build` then validates the parts that are present and writes no bundle. Keep at least one test of your own, such as one that checks `mcp.json`, since Vitest fails a run that finds no test files.
+
 ## What each entry point exports
 
 [`src/index.ts`](src/index.ts), [`src/testing/index.ts`](src/testing/index.ts) and [`src/build/index.ts`](src/build/index.ts) list every export.
