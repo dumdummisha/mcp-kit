@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 
 import { describe, expect, it, onTestFinished } from 'vitest'
 
@@ -14,6 +14,9 @@ import { isProcessRunning, writeUnspawnableProgram } from '../src/testing/proces
 
 // Far longer than a fake takes to start and answer, so only a hang meets it (the reader tests use the same bound).
 const FAKE_TIMEOUT_MS = 30_000
+const STUBBED = ['claude', 'opencode', 'ffmpeg', 'ffprobe'] as const
+// A folder no machine has, so a regression that lets a path through starts nothing real.
+const ABSENT_BIN = '/mcp-kit-absent/bin'
 
 const fixtureRoot = async (): Promise<string> => {
   const root = await mkdtemp(join(tmpdir(), 'mcp-kit-fixtures-'))
@@ -54,19 +57,37 @@ describe('[testing] process fixtures', () => {
 })
 
 describe('[testing] createCliStubs', () => {
-  it.for(['claude', 'opencode', 'ffmpeg', 'ffprobe'])(
+  it.for(STUBBED.flatMap((program) => [program, `${ABSENT_BIN}/${program}`]))(
     'should refuse to start the real %s when the test gave it no fake',
-    async (program) => {
+    async (command) => {
       // Arrange
       createCliStubs(onTestFinished)
 
       // Act
-      const attempt = runSubprocess({ command: program, args: ['--version'], timeoutMs: 1_000, label: program })
+      const attempt = runSubprocess({ command, args: ['--version'], timeoutMs: 1_000, label: command })
 
       // Assert
-      await expect(attempt).rejects.toThrow(`${program} has no fake in this test`)
+      await expect(attempt).rejects.toThrow(`${basename(command)} has no fake in this test`)
     }
   )
+
+  it.for(STUBBED)('should run the fake of %s when the code under test names it by a path', async (program) => {
+    // Arrange
+    const stubs = createCliStubs(onTestFinished)
+    stubs.install(program, SHORT_VIDEO_FFPROBE)
+
+    // Act
+    const { stdout } = await runSubprocess({
+      command: `${ABSENT_BIN}/${program}`,
+      args: ['--version'],
+      timeoutMs: FAKE_TIMEOUT_MS,
+      label: program,
+    })
+
+    // Assert
+    expect(JSON.parse(stdout)).toStrictEqual({ streams: [], format: { duration: '0.1' } })
+    expect(stubs.calls(program)).toStrictEqual([['--version']])
+  })
 
   it('should refuse a second set of fakes while the first is installed and leave the first in place', async () => {
     // Arrange

@@ -2,7 +2,7 @@ import childProcess, { type ExecFileException, type ExecFileOptionsWithStringEnc
 import { existsSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 
 import { type CleanupRegistrar } from './in-memory.js'
 
@@ -74,7 +74,7 @@ export const createCliStubs = (onCleanup: CleanupRegistrar): ICliStubs => {
   }
 
   const dir = mkdtempSync(join(tmpdir(), 'mcp-kit-cli-stubs-'))
-  const scripts = new Map<string, string | null>()
+  const scripts = new Map<StubbedProgram, string | null>()
   const { execFile } = childProcess
   const callsPath = (program: StubbedProgram): string => join(dir, `${program}.calls`)
 
@@ -84,21 +84,24 @@ export const createCliStubs = (onCleanup: CleanupRegistrar): ICliStubs => {
     options: ExecFileOptionsWithStringEncoding,
     callback: ExecFileCallback
   ): childProcess.ChildProcess => {
-    const script = scripts.get(command)
+    // A path to one of the programs is the program too, so `/usr/local/bin/opencode` does not reach the real one.
+    const program = basename(command)
 
-    if (script === undefined) {
-      if (isStubbedProgram(command)) {
-        throw new Error(
-          `${command} has no fake in this test: install one or remove it through createCliStubs; the real ${command} ` +
-            'does not run under the fakes.'
-        )
-      }
-
+    if (!isStubbedProgram(program)) {
       return execFile(command, args, options, callback)
     }
 
+    const script = scripts.get(program)
+
+    if (script === undefined) {
+      throw new Error(
+        `${program} has no fake in this test: install one or remove it through createCliStubs; the real ${program} ` +
+          'does not run under the fakes.'
+      )
+    }
+
     return script === null
-      ? execFile(join(dir, `missing-${command}`), args, options, callback)
+      ? execFile(join(dir, `missing-${program}`), args, options, callback)
       : execFile(process.execPath, [script, ...args], options, callback)
   }
 
