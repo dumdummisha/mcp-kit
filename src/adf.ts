@@ -42,6 +42,7 @@ const ADF_INLINE_NODE_TYPES = new Set([
 // ADF allows the code mark to share a text node only with these marks.
 const ADF_MARKS_COMBINABLE_WITH_CODE = new Set(['code', 'link'])
 const ADF_TABLE_CELL_TYPES = new Set(['tableCell', 'tableHeader'])
+
 // A text with a date after a space: the patched parser keeps the space, the unpatched one drops it.
 const DATE_PATCH_PROBE = 'on 2024-01-02'
 const DATE_PATCH_PROBE_TEXT = 'on '

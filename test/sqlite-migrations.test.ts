@@ -90,6 +90,7 @@ describe('[sqlite-migrations] migrateSqlite', () => {
   it('should roll back a migration that leaves foreign key violations and turn foreign keys back on', () => {
     // Arrange
     const db = migratedDatabase()
+
     const migrations = [
       ...MIGRATIONS,
       { version: NEXT, sql: 'CREATE TABLE later (id INTEGER); INSERT INTO children (id, parent) VALUES (1, 404)' },

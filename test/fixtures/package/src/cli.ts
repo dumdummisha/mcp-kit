@@ -23,6 +23,7 @@ const TOO_LARGE = (): string => 'The result is too large.'
 const signIn = createKeySignIn({ serverName: 'misha-fixture', keyLabel: 'Fixture API key', fileName: 'api-key' })
 // setTimeout's largest delay: the deaf group lives as long as the server.
 const SERVER_LIFETIME_MS = 2 ** 31 - 1
+
 // A child that ignores SIGTERM and records its pid in $HOME/deaf-pid, as a tunnel that does not stop on request.
 const DEAF_CHILD = `process.on('SIGTERM', () => undefined)
 setInterval(() => undefined, 1000)

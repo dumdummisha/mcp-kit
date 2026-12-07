@@ -80,6 +80,7 @@ class MarkerScanner {
       case 'keyword': {
         if (char === `${keyword} `[this.matched - MARKER_DASHES]) {
           this.matched += 1
+
           if (this.matched === MARKER_DASHES + keyword.length + 1) {
             this.phase = 'label'
             this.startWord(false)
@@ -121,6 +122,7 @@ class MarkerScanner {
         if (char === '-') {
           this.dashes += 1
           this.matched += 1
+
           if (this.dashes < MARKER_DASHES) {
             return 0
           }
@@ -254,6 +256,7 @@ export class LineRedactor {
     }
 
     this.pending += rest
+
     if (Buffer.byteLength(this.pending) > this.maxLineBytes) {
       this.isDiscarding = true
       this.marker.reset()
@@ -312,6 +315,7 @@ export const redactText = (text: string, maxLineBytes: number): string => {
   const redactor = new LineRedactor(maxLineBytes, (part) => {
     output += part
   })
+
   redactor.push(Buffer.from(text, 'utf8'))
   redactor.end('eof')
 

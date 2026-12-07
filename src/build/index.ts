@@ -143,6 +143,7 @@ export const buildPackage = async (root: string): Promise<void> => {
   await loadServedSkills(join(root, 'skills'))
   await assertHooks(join(root, 'hooks'))
   await assertMcpJson(join(root, 'mcp.json'))
+
   await rm(join(root, 'dist'), { recursive: true, force: true })
 
   if (bundles.length === 0) {
@@ -241,6 +242,7 @@ const listBuiltTools = async (root: string, args: string[], env: Record<string, 
     // end listener runs before this one, so a last line it refuses wins even when both settle in the one end event.
     const outputChecked = Promise.race([strayOutput, once(child.stdout, 'end')])
     void outputChecked.catch(() => undefined)
+
     const { tools } = await Promise.race([client.listTools(), strayOutput])
 
     // Ending stdin asks the server to stop as OpenCode and Antigravity do, so its shutdown runs; the client's transport

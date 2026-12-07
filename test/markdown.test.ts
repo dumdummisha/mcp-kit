@@ -71,9 +71,11 @@ describe('[markdown] MarkdownBuilder', () => {
 
     // Act
     const started = performance.now()
+
     const text = MarkdownBuilder.create()
       .table(['Run'], [[`${run}a`]])
       .build()
+
     const elapsed = performance.now() - started
 
     // Assert

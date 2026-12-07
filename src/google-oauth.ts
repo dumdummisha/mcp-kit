@@ -111,6 +111,7 @@ export const googleCallbackCode = (address: string, redirectUri: string, state: 
   })
 
   url.search = ''
+
   if (url.href !== new URL(redirectUri).href || !query.success || query.data.state[0] !== state) {
     throw new ToolError('Google callback was denied or returned an unexpected state. Reconnect Google.', 'AUTH_INVALID')
   }
@@ -150,6 +151,7 @@ export const exchangeGoogleCode = async (
 // Never its contents or the parser's words.
 export const requireGoogleClient = async (clientPath: string): Promise<IGoogleClient> => {
   const shown = shownPath(clientPath, homedir())
+
   const client = await readJsonConfig(clientPath, GoogleClientSchema).catch(() => {
     throw new ToolError(
       `Google OAuth client file ${shown} is unreadable or invalid. It must be JSON with a clientId and a clientSecret.`,

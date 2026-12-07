@@ -60,10 +60,12 @@ describe('[process-group] skipKillGrace', () => {
 
       // Assert
       expect(wasWaiting).toBe(true)
+
       expect([waitingExit, laterExit]).toStrictEqual([
         { code: null, signalName: 'SIGKILL', stopReason: 'release' },
         { code: null, signalName: 'SIGKILL', stopReason: 'release' },
       ])
+
       expect(elapsed).toBeLessThan(LONG_GRACE_MS)
     },
     LONG_GRACE_MS * 3

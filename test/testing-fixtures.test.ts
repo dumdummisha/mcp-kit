@@ -108,13 +108,17 @@ describe('[testing] fake browsers', () => {
   it('should report a failed Google browser through the callback alone, with no unhandled rejection', async () => {
     // Arrange - a redirect that is not loopback makes the stand-in browser exit 1; unhandled rejections are recorded
     const unhandled: unknown[] = []
+
     const record = (reason: unknown): void => {
       unhandled.push(reason)
     }
+
     process.on('unhandledRejection', record)
+
     onTestFinished(() => {
       process.off('unhandledRejection', record)
     })
+
     const browser = mockGoogleBrowser(onTestFinished)
     const url = `https://accounts.example/auth?redirect_uri=${encodeURIComponent('https://example.com/callback')}`
 
@@ -125,6 +129,7 @@ describe('[testing] fake browsers', () => {
       timeoutMs: SUBPROCESS_TIMEOUT_MS,
       label: 'browser',
     })
+
     await new Promise((resolve) => setImmediate(resolve))
 
     // Assert

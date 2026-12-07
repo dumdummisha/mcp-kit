@@ -113,6 +113,7 @@ export const startStdioServer = async (
   const strayOutput = watchProtocolOutput(child.stdout)
   // A test that never reads strayOutput leaves it unread; its rejection is still there for one that reads it.
   void strayOutput.catch(() => undefined)
+
   const client = new Client({ name: 'smoke', version: '1.0.0' }, { versionNegotiation: { mode: 'auto' } })
   await Promise.race([client.connect(new StdioServerTransport(child.stdout, child.stdin)), strayOutput])
 

@@ -16,6 +16,7 @@ export const progressOf = (ctx: ServerContext): ((message: string) => void) => {
     }
 
     progress += 1
+
     ctx.mcpReq
       .notify({ method: 'notifications/progress', params: { progressToken, progress, message } })
       .catch((error: unknown) => logger.warn('Sending a progress notification failed', error))

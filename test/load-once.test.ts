@@ -26,6 +26,7 @@ describe('[load-once] loadOnce', () => {
 
     const once = loadOnce(async () => {
       calls += 1
+
       if (calls === 1) {
         throw new Error('first attempt failed')
       }

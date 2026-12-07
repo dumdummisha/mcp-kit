@@ -45,6 +45,7 @@ const builtServer = async (body: string): Promise<{ root: string; mark: string }
   const root = await mkdtemp(join(KIT_ROOT, 'node_modules', '.cache', 'mcp-kit-probe-'))
   onTestFinished(() => rm(root, { recursive: true, force: true }))
   const mark = join(root, 'mark')
+
   const cli = [
     "import { appendFileSync } from 'node:fs'",
     "import { McpServer } from '@modelcontextprotocol/server'",
@@ -59,11 +60,14 @@ const builtServer = async (body: string): Promise<{ root: string; mark: string }
   ].join('\n')
 
   await mkdir(join(root, 'src'))
+
   await writeFile(
     join(root, 'package.json'),
     JSON.stringify({ ...VALID_PACKAGE, mcpKit: { env: { FIXTURE_MARK: mark } } })
   )
+
   await writeFile(join(root, 'src', 'cli.ts'), cli)
+
   await buildPackage(root)
 
   return { root, mark }
@@ -267,6 +271,7 @@ describe('[build] buildPackage - the package layout', () => {
     // Arrange - dep is linked into node_modules/ as pnpm links it, reads a file of its own install folder as Playwright
     // does, needs leaf (installed beside it in pnpm's store) and absent (optional, not installed)
     const store = 'node_modules/.pnpm/dep@1.0.0/node_modules'
+
     const root = await packageWith({
       'package.json': withExternal(['dep']),
       'src/cli.ts': "import { word } from 'dep'\n\nprocess.stdout.write(word)\n",
@@ -446,6 +451,7 @@ describe('[build] writeLaunchDescriptor', () => {
 
     // Assert
     expect(await readFile(mark, 'utf8')).toBe('closed\n')
+
     expect(JSON.parse(await readFile(join(root, 'dist', 'launch.json'), 'utf8'))).toMatchObject({
       tools: ['fixture_echo'],
     })
@@ -463,6 +469,7 @@ describe('[build] writeLaunchDescriptor', () => {
       'Listing the tools of the built server dist/cli.js failed: The server wrote a line to stdout that is not a ' +
         'JSON-RPC message, starting "ready"'
     )
+
     expect(await statIfPresent(join(root, 'dist', 'launch.json'))).toBeUndefined()
   })
 
@@ -493,6 +500,7 @@ describe('[build] writeLaunchDescriptor', () => {
       await expect(attempt).rejects.toThrow(
         `The server wrote a line to stdout that is not a JSON-RPC message, starting ${JSON.stringify(line)}`
       )
+
       expect(await statIfPresent(join(root, 'dist', 'launch.json'))).toBeUndefined()
     }
   )
@@ -505,6 +513,7 @@ describe('[build] writeLaunchDescriptor', () => {
         'appendFileSync(process.env.FIXTURE_MARK, String(helper.pid))\n' +
         'serve()'
     )
+
     onTestFinished(async () => {
       const pid = Number(await readFile(mark, 'utf8'))
 

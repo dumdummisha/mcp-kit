@@ -156,6 +156,7 @@ describe('[process-group] terminateGroup and confirmGroupEnded', () => {
     // does each reaction it holds.
     const madeDuringStop = new WeakSet<Promise<unknown>>()
     const continuedFromBefore: Promise<unknown>[] = []
+
     const stopHook = promiseHooks.onInit((promise, parent) => {
       madeDuringStop.add(promise)
 
@@ -163,6 +164,7 @@ describe('[process-group] terminateGroup and confirmGroupEnded', () => {
         continuedFromBefore.push(parent)
       }
     })
+
     onTestFinished(() => stopHook())
 
     // Act

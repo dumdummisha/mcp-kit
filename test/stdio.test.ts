@@ -117,9 +117,11 @@ describe('[testing] startStdioServer', () => {
     await writeFile(join(folder, 'cli.mjs'), leavingHelperServer(pidFile))
     const { cleanups, runCleanups } = registrar()
     onTestFinished(runCleanups)
+
     const server = await startStdioServer({ executable: process.execPath, args: ['cli.mjs'], cwd: folder }, (cleanup) =>
       cleanups.push(cleanup)
     )
+
     const helper = await recordedPid(pidFile, server.exited)
 
     // Act

@@ -33,12 +33,15 @@ beforeAll(async () => {
   cleanups.push(() => rm(root, { recursive: true, force: true }))
   await cp(FIXTURE, root, { recursive: true })
   const cli = await readFile(join(root, 'src', 'cli.ts'), 'utf8')
+
   await writeFile(
     join(root, 'src', 'cli.ts'),
     cli.replace("'KIT_SOURCE'", JSON.stringify(join(KIT_ROOT, 'src', 'index.js')))
   )
+
   await buildPackage(root)
   await writeLaunchDescriptor(root)
+
   staged = await stagePackage(root, (cleanup) => cleanups.unshift(cleanup))
   // An explicit CommonJS package scope above the staged copy: dist/ must still load as ES modules.
   await writeFile(join(staged, 'package.json'), JSON.stringify({ type: 'commonjs' }))
@@ -74,17 +77,22 @@ const runCommand = async (
     env: { ...env, HOME: home, PATH: process.env.PATH ?? '' },
     stdio: ['pipe', 'ignore', 'pipe'],
   })
+
   const exited = once(child, 'exit') as Promise<[number | null, NodeJS.Signals | null]>
+
   onTestFinished(async () => {
     if (child.exitCode === null && child.signalCode === null) {
       child.kill('SIGKILL')
       await exited
     }
   })
+
   let stderr = ''
+
   child.stderr.on('data', (data: Buffer) => {
     stderr += data.toString()
   })
+
   child.stdin.end(input)
   const [code] = await exited
 
