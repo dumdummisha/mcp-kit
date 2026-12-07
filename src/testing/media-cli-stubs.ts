@@ -7,7 +7,9 @@ import { join } from 'node:path'
 import { type CleanupRegistrar } from './in-memory.js'
 
 // The programs the model call and the media readers start.
-export type StubbedProgram = 'claude' | 'opencode' | 'ffmpeg' | 'ffprobe'
+const STUBBED_PROGRAMS = ['claude', 'opencode', 'ffmpeg', 'ffprobe'] as const
+
+export type StubbedProgram = (typeof STUBBED_PROGRAMS)[number]
 
 type ExecFileCallback = (error: ExecFileException | null, stdout: string, stderr: string) => void
 
@@ -58,7 +60,8 @@ export const HANGING = `setTimeout(() => {}, 60_000)`
 // Replaces child_process.execFile until the cleanup restores it, as the fake browsers do: syncBuiltinESMExports
 // carries the replacement to every `import { execFile }` binding, the kit's runSubprocess included. A stubbed program
 // runs as `node <script>` with the options it was given, so no new executable is written and its first start is not
-// slowed by the system's check of a new file; every other command runs as it would.
+// slowed by the system's check of a new file. A stubbed program with no fake fails rather than start the real one (a
+// model call on the user's account, or ffmpeg); every other command runs as it would.
 export const createCliStubs = (onCleanup: CleanupRegistrar): ICliStubs => {
   const dir = mkdtempSync(join(tmpdir(), 'mcp-kit-cli-stubs-'))
   const scripts = new Map<string, string | null>()
@@ -74,6 +77,13 @@ export const createCliStubs = (onCleanup: CleanupRegistrar): ICliStubs => {
     const script = scripts.get(command)
 
     if (script === undefined) {
+      if (isStubbedProgram(command)) {
+        throw new Error(
+          `${command} has no fake in this test: install one or remove it through createCliStubs; the real ${command} ` +
+            'does not run under the fakes.'
+        )
+      }
+
       return execFile(command, args, options, callback)
     }
 
@@ -111,6 +121,9 @@ export const createCliStubs = (onCleanup: CleanupRegistrar): ICliStubs => {
     whenCalled: (program, running) => untilExists(dir, callsPath(program), running),
   }
 }
+
+const isStubbedProgram = (command: string): command is StubbedProgram =>
+  (STUBBED_PROGRAMS as readonly string[]).includes(command)
 
 // Waits on the folder's change events, never on a timer, so it also works on a mocked clock.
 const untilExists = (dir: string, path: string, running: Promise<unknown>): Promise<void> =>

@@ -7,6 +7,7 @@ import { describe, expect, it, onTestFinished } from 'vitest'
 
 import { runSubprocess } from '../src/subprocess.js'
 import { mockOpeningBrowser } from '../src/testing/browsers.js'
+import { createCliStubs } from '../src/testing/media-cli-stubs.js'
 import { admitExecutable } from '../src/testing/executable.js'
 import { ownStart } from '../src/testing/owned-start.js'
 import { isProcessRunning, writeUnspawnableProgram } from '../src/testing/process-fixture.js'
@@ -47,6 +48,22 @@ describe('[testing] process fixtures', () => {
     // Assert
     expect(error).toMatchObject({ code: 'ENOENT' })
   })
+})
+
+describe('[testing] createCliStubs', () => {
+  it.for(['claude', 'opencode', 'ffmpeg', 'ffprobe'])(
+    'should refuse to start the real %s when the test gave it no fake',
+    async (program) => {
+      // Arrange
+      createCliStubs(onTestFinished)
+
+      // Act
+      const attempt = runSubprocess({ command: program, args: ['--version'], timeoutMs: 1_000, label: program })
+
+      // Assert
+      await expect(attempt).rejects.toThrow(`${program} has no fake in this test`)
+    }
+  )
 })
 
 describe('[testing] mockOpeningBrowser', () => {
