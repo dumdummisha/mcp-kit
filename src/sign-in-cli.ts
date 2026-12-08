@@ -57,6 +57,8 @@ export interface ISignInCliOptions {
   // What the human approves in the browser once it opened (public text).
   readonly approve: string
   // How long the CLI gets after SIGTERM on a cancel before SIGKILL, from what the CLI needs to leave its cache whole.
+  // The guard waits for `command` alone: a wrapper that hands the work to a child must exec the CLI, or the guard can
+  // end, and kill that child, before the grace is over.
   readonly killGraceMs: number
 }
 
