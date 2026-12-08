@@ -1,8 +1,8 @@
-export { BROWSER_COMMAND, LOGIN_TIMEOUT_MS, runBrowserLogin, } from './browser-login.js';
+export { browserConsent } from './browser-consent.js';
 export { readJsonConfig } from './config-file.js';
 export { ERROR_CODES, errorMessage, hasErrorCode, ToolError } from './errors.js';
 export { fillTemplate, formatBytes, shownPath, sleep } from './format.js';
-export { createGoogleChallenge, exchangeGoogleCode, GOOGLE_AUTH_URL, GOOGLE_CALLBACK_PATH, GOOGLE_TOKEN_TIMEOUT_MS, GOOGLE_TOKEN_URL, googleAuthorizationUrl, googleCallbackCode, GoogleClientSchema, refreshGoogleToken, requireGoogleClient, signInWithGoogle, } from './google-oauth.js';
+export { exchangeGoogleCode, GOOGLE_AUTH_URL, GOOGLE_CALLBACK_PATH, GOOGLE_TOKEN_TIMEOUT_MS, GOOGLE_TOKEN_URL, googleAuthorizationUrl, GoogleClientSchema, GoogleGrantSchema, refreshGoogleToken, requireGoogleClient, signInWithGoogle, } from './google-oauth.js';
 export { fetchWithDeadline, readErrorJson, statusErrorCode } from './http.js';
 export { readImageMetadata } from './image-metadata.js';
 export { DEFAULT_IMAGE_PROMPT, IMAGE_MIME_TO_EXTENSION, readImage, readImageBytes, readImages, } from './image-reader.js';
@@ -21,7 +21,7 @@ export { errorResult, fitted, MAX_LINE_BYTES, stamp, textResult } from './result
 export { runCli, SERVE_OPTIONS, serveOverStdio, } from './serve.js';
 export { createKeySignIn, loginCommand, } from './key-sign-in.js';
 export { secretPage } from './secret-page.js';
-export { createSignIn, NO_TARGET, SignInRequiredError, storedSignIn, } from './sign-in.js';
+export { BROWSER_COMMAND, createSignIn, NO_TARGET, SignInRequiredError, storedSignIn, } from './sign-in.js';
 export { loadServedSkills, skillsDirectory } from './skills.js';
 export { assertMigrationsNumbered, assertSupportedSchema, migrateSqlite, rollBackOpenTransaction, } from './sqlite-migrations.js';
 export { runSubprocess, stderrDetail } from './subprocess.js';

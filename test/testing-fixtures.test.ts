@@ -5,8 +5,8 @@ import { basename, dirname, join } from 'node:path'
 
 import { describe, expect, it, onTestFinished } from 'vitest'
 
-import { BROWSER_COMMAND } from '../src/browser-login.js'
 import { readPrivateFile, writePrivateFile } from '../src/private-files.js'
+import { BROWSER_COMMAND } from '../src/sign-in.js'
 import { runSubprocess } from '../src/subprocess.js'
 import { mockGoogleBrowser, mockOpeningBrowser } from '../src/testing/browsers.js'
 import { createCliStubs, SHORT_VIDEO_FFPROBE } from '../src/testing/media-cli-stubs.js'
@@ -248,7 +248,7 @@ describe('[testing] fakes of execFile', () => {
     }
   )
 
-  it('should still refuse the browser command without exactly one URL', async () => {
+  it('should still refuse the browser command without exactly one path', async () => {
     // Arrange
     const browser = mockOpeningBrowser(onTestFinished)
 
@@ -262,7 +262,7 @@ describe('[testing] fakes of execFile', () => {
 
     // Assert
     await expect(attempt).rejects.toThrow(
-      `The fake browser expected ${BROWSER_COMMAND} <url> with a callback, not ${BROWSER_COMMAND} https://example.com extra`
+      `The fake browser expected ${BROWSER_COMMAND} <path> with a callback, not ${BROWSER_COMMAND} https://example.com extra`
     )
 
     expect(browser.opened).toStrictEqual([])
@@ -282,7 +282,8 @@ describe('[testing] fakes of execFile', () => {
   })
 
   it('should report a failed Google browser through the callback alone, with no unhandled rejection', async () => {
-    // Arrange - a redirect that is not loopback makes the stand-in browser exit 1; unhandled rejections are recorded
+    // Arrange - a launch page forwarding to a redirect that is not loopback makes the stand-in browser exit 1; unhandled
+    // rejections are recorded
     const unhandled: unknown[] = []
 
     const record = (reason: unknown): void => {
@@ -296,12 +297,14 @@ describe('[testing] fakes of execFile', () => {
     })
 
     const browser = mockGoogleBrowser(onTestFinished)
+    const page = join(await fixtureRoot(), 'launch.html')
     const url = `https://accounts.example/auth?redirect_uri=${encodeURIComponent('https://example.com/callback')}`
+    await writeFile(page, `<meta http-equiv="refresh" content="0;url=${url.replaceAll('&', '&#38;')}">`)
 
     // Act
     const ran = await runSubprocess({
       command: BROWSER_COMMAND,
-      args: [url],
+      args: [page],
       timeoutMs: SUBPROCESS_TIMEOUT_MS,
       label: 'browser',
     })

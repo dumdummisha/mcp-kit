@@ -1,8 +1,8 @@
-export { BROWSER_COMMAND, type IBrowserLogin, LOGIN_TIMEOUT_MS, type LoopbackHandler, runBrowserLogin, } from './browser-login.js';
+export { browserConsent, type IConsentCode, type IConsentOptions, type IConsentRequest } from './browser-consent.js';
 export { readJsonConfig } from './config-file.js';
 export { ERROR_CODES, type ErrorCode, errorMessage, hasErrorCode, ToolError } from './errors.js';
 export { fillTemplate, formatBytes, shownPath, sleep } from './format.js';
-export { createGoogleChallenge, exchangeGoogleCode, GOOGLE_AUTH_URL, GOOGLE_CALLBACK_PATH, GOOGLE_TOKEN_TIMEOUT_MS, GOOGLE_TOKEN_URL, googleAuthorizationUrl, googleCallbackCode, GoogleClientSchema, type IGoogleChallenge, type IGoogleClient, type IGoogleTokens, refreshGoogleToken, requireGoogleClient, signInWithGoogle, } from './google-oauth.js';
+export { exchangeGoogleCode, GOOGLE_AUTH_URL, GOOGLE_CALLBACK_PATH, GOOGLE_TOKEN_TIMEOUT_MS, GOOGLE_TOKEN_URL, googleAuthorizationUrl, GoogleClientSchema, GoogleGrantSchema, type IGoogleClient, type IGoogleGrant, refreshGoogleToken, requireGoogleClient, signInWithGoogle, } from './google-oauth.js';
 export { fetchWithDeadline, type IDeadline, readErrorJson, statusErrorCode } from './http.js';
 export { readImageMetadata, type IImageMetadata } from './image-metadata.js';
 export { DEFAULT_IMAGE_PROMPT, IMAGE_MIME_TO_EXTENSION, type IImageReading, type IMediaSource, type IVisionRequest, readImage, readImageBytes, readImages, } from './image-reader.js';
@@ -21,7 +21,7 @@ export { errorResult, fitted, type IServerInfo, MAX_LINE_BYTES, stamp, textResul
 export { type ICliCommandWithArguments, type ICliOptions, type IServeOptions, runCli, SERVE_OPTIONS, serveOverStdio, } from './serve.js';
 export { createKeySignIn, type IKeyInput, type IKeyOutput, type IKeySignIn, type IKeySignInOptions, loginCommand, } from './key-sign-in.js';
 export { type ISecretPageOptions, secretPage } from './secret-page.js';
-export { type AttemptPhase, type AuthErrorCode, createSignIn, type IAttemptContext, type IAttemptView, type ICredentialCheck, type ISignIn, type ISignInOptions, type ISignInStatus, type IStartResult, type IStoredSignIn, type IStoredSignInOptions, NO_TARGET, type NoTarget, SignInRequiredError, storedSignIn, } from './sign-in.js';
+export { type AttemptPhase, type AuthErrorCode, BROWSER_COMMAND, createSignIn, type IAttemptContext, type IAttemptView, type ICredentialCheck, type ISignIn, type ISignInOptions, type ISignInStatus, type IStartResult, type IStoredSignIn, type IStoredSignInOptions, NO_TARGET, type NoTarget, SignInRequiredError, storedSignIn, } from './sign-in.js';
 export { loadServedSkills, skillsDirectory } from './skills.js';
 export { assertMigrationsNumbered, assertSupportedSchema, type ISqliteMigration, migrateSqlite, rollBackOpenTransaction, } from './sqlite-migrations.js';
 export { type IRunSubprocessOptions, type ISubprocessResult, runSubprocess, stderrDetail } from './subprocess.js';

@@ -1,11 +1,11 @@
-import { createHash, randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
 import { z } from 'zod';
-import { runBrowserLogin } from './browser-login.js';
+import { browserConsent } from './browser-consent.js';
 import { readJsonConfig } from './config-file.js';
 import { ToolError } from './errors.js';
 import { shownPath } from './format.js';
 import { fetchWithDeadline, readErrorJson } from './http.js';
+import { SignInRequiredError } from './sign-in.js';
 // Google's OAuth for a Desktop client. Each server names its own scopes and its own client file: the OAuth client is
 // the user's, made in their own Google Cloud project, and never ships with the kit or a server.
 export const GOOGLE_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
@@ -41,50 +41,31 @@ const TokenErrorSchema = z.object({
         'admin_policy_enforced',
     ]),
 });
-const CallbackQuerySchema = z.object({
-    code: z.tuple([z.string().min(1)]),
-    state: z.tuple([z.string().min(1)]),
-    error: z.never().optional(),
+// A Google sign-in as a sign-in stores it: bound to the OAuth client that made it and the account it signed in.
+export const GoogleGrantSchema = z.object({
+    access: z.string(),
+    refresh: z.string(),
+    expires: z.number(),
+    scopes: z.array(z.string()),
+    email: z.string(),
+    clientId: z.string(),
 });
-export const createGoogleChallenge = () => ({
-    state: randomBytes(32).toString('base64url'),
-    verifier: randomBytes(32).toString('base64url'),
-});
-export const googleAuthorizationUrl = (clientId, redirectUri, scopes, challenge, address) => `${GOOGLE_AUTH_URL}?${new URLSearchParams({
+export const googleAuthorizationUrl = (clientId, redirectUri, scopes, { state, challenge }, address) => `${GOOGLE_AUTH_URL}?${new URLSearchParams({
     client_id: clientId,
     redirect_uri: redirectUri,
     response_type: 'code',
     scope: scopes.join(' '),
-    state: challenge.state,
-    code_challenge: createHash('sha256').update(challenge.verifier).digest('base64url'),
+    state,
+    code_challenge: challenge,
     code_challenge_method: 'S256',
     access_type: 'offline',
     prompt: 'consent',
     ...(address === undefined ? {} : { login_hint: address }),
 })}`;
-export const googleCallbackCode = (address, redirectUri, state) => {
-    let url;
-    try {
-        url = new URL(address);
-    }
-    catch {
-        throw new ToolError('Google callback is not a URL. Reconnect Google.', 'AUTH_INVALID');
-    }
-    const query = CallbackQuerySchema.safeParse({
-        code: url.searchParams.getAll('code'),
-        state: url.searchParams.getAll('state'),
-        error: url.searchParams.get('error') ?? undefined,
-    });
-    url.search = '';
-    if (url.href !== new URL(redirectUri).href || !query.success || query.data.state[0] !== state) {
-        throw new ToolError('Google callback was denied or returned an unexpected state. Reconnect Google.', 'AUTH_INVALID');
-    }
-    return query.data.code[0];
-};
 export const exchangeGoogleCode = async (code, client, redirectUri, verifier, signal) => {
     const issued = CodeTokenResponseSchema.safeParse(await requestToken(client, { grant_type: 'authorization_code', code, code_verifier: verifier, redirect_uri: redirectUri }, signal));
     if (!issued.success) {
-        throw new ToolError('Google did not grant offline access, identity, or scopes. Reconnect Google.', 'AUTH_INVALID');
+        throw new ToolError('Google did not grant offline access, identity, or scopes.', 'AUTH_INVALID');
     }
     return {
         access: issued.data.access_token,
@@ -107,44 +88,45 @@ export const requireGoogleClient = async (clientPath) => {
     }
     return client;
 };
-// Desktop clients may redirect to any loopback port, and PKCE binds the code to this process. progress and opened hear
-// of the browser side as runBrowserLogin reports it.
-export const signInWithGoogle = async (address, client, { progress, opened }, signal, scopes) => {
-    const challenge = createGoogleChallenge();
-    const redirectUri = (origin) => `${origin}${GOOGLE_CALLBACK_PATH}`;
-    const { code, origin } = await runBrowserLogin({
-        label: 'Google sign-in',
+// The Google exchange on the consent lifecycle, as an attempt's acquire step. A Desktop client may redirect to any
+// loopback port (Google's documented loopback flow), and PKCE binds the code to this attempt. With an address, Google is
+// asked for that account and a sign-in to another is refused.
+export const signInWithGoogle = async (ctx, client, scopes, address) => {
+    const { code, redirectUri, verifier } = await browserConsent(ctx, {
         port: 0,
-        startUrl: (listening) => googleAuthorizationUrl(client.clientId, redirectUri(listening), scopes, challenge, address),
-        handle: (request, response, listening) => {
-            const url = new URL(request.url ?? '/', listening);
-            if (url.pathname !== GOOGLE_CALLBACK_PATH) {
-                response.writeHead(404).end();
-                return undefined;
-            }
-            try {
-                const authorizationCode = googleCallbackCode(url.href, redirectUri(listening), challenge.state);
-                response.end('Signed in to Google. You can close this tab.');
-                return { code: authorizationCode, origin: listening };
-            }
-            catch (error) {
-                response.writeHead(400).end('Google sign-in failed. Return to the terminal.');
-                throw error;
-            }
-        },
-        progress,
-        opened,
-        signal,
+        redirectUri: (port) => `http://127.0.0.1:${port}${GOOGLE_CALLBACK_PATH}`,
+        authorizationUrl: ({ redirectUri: redirect, state, challenge }) => googleAuthorizationUrl(client.clientId, redirect, scopes, { state, challenge }, address),
+        approve: `Choose ${address ?? 'the Google account'} on Google's consent screen in the browser and allow access.`,
     });
-    const issued = await exchangeGoogleCode(code, client, redirectUri(origin), challenge.verifier, signal);
-    const signedIn = issued.email;
-    if (address !== undefined && signedIn !== address) {
-        throw new ToolError(`Google signed in ${signedIn}, not ${address}. Log in again and pick ${address} in the browser.`, 'AUTH_INVALID');
+    const issued = await exchangeGoogleCode(code, client, redirectUri, verifier, ctx.signal);
+    if (address !== undefined && issued.email !== address) {
+        throw new ToolError(`Google signed in ${issued.email}, not ${address}; pick ${address} in the browser.`, 'AUTH_INVALID');
     }
-    return issued;
+    return { ...issued, clientId: client.clientId };
 };
-export const refreshGoogleToken = async (refresh, client, signal) => {
-    const refreshed = TokenResponseSchema.safeParse(await requestToken(client, { grant_type: 'refresh_token', refresh_token: refresh }, signal));
+// The stored grant with an access token that lasts at least validForMs (the caller's request deadline, so the token
+// outlives the request), refreshed through the sign-in's serialized update when it does not.
+export const refreshGoogleToken = async (signIn, target, client, validForMs, signal) => {
+    const lasts = (grant) => grant.expires - Date.now() >= validForMs;
+    const stored = await signIn.credential(target, signal);
+    if (stored.clientId !== client.clientId) {
+        throw signIn.required('AUTH_INVALID', target, 'The Google sign-in was made with another OAuth client.');
+    }
+    if (lasts(stored)) {
+        return stored;
+    }
+    try {
+        return await signIn.update(target, async (current) => lasts(current) ? current : { ...current, ...(await requestRefresh(current.refresh, client)) }, signal);
+    }
+    catch (error) {
+        if (error instanceof ToolError && error.code === 'AUTH_INVALID' && !(error instanceof SignInRequiredError)) {
+            throw signIn.required('AUTH_INVALID', target, error.message);
+        }
+        throw error;
+    }
+};
+const requestRefresh = async (refresh, client) => {
+    const refreshed = TokenResponseSchema.safeParse(await requestToken(client, { grant_type: 'refresh_token', refresh_token: refresh }));
     if (!refreshed.success) {
         throw new ToolError('Google returned an invalid token response', 'EXTERNAL_API_ERROR');
     }
@@ -164,7 +146,7 @@ const requestToken = (client, grant, signal) => fetchWithDeadline(GOOGLE_TOKEN_U
         const error = TokenErrorSchema.safeParse(await readErrorJson(response));
         const isInvalidGrant = response.status === 400 && error.success && error.data.error === 'invalid_grant';
         throw new ToolError(isInvalidGrant
-            ? 'Google authorization expired or was revoked (invalid_grant). Reconnect Google.'
+            ? 'Google authorization expired or was revoked (invalid_grant).'
             : `Google token request failed (${response.status}${error.success ? ` ${error.data.error}` : ''})`, isInvalidGrant ? 'AUTH_INVALID' : 'EXTERNAL_API_ERROR');
     }
     return response.json();
@@ -176,7 +158,7 @@ const idTokenEmail = (idToken) => {
         return IdTokenClaimsSchema.parse(JSON.parse(Buffer.from(payload, 'base64url').toString('utf-8'))).email.toLowerCase();
     }
     catch {
-        throw new ToolError('Google returned an invalid identity token. Reconnect Google.', 'AUTH_INVALID');
+        throw new ToolError('Google returned an invalid identity token.', 'AUTH_INVALID');
     }
 };
 const expiresAt = (expiresInSeconds) => Date.now() + expiresInSeconds * 1000;

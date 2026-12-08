@@ -1,6 +1,5 @@
 import { join } from 'node:path';
 import { z } from 'zod';
-import { BROWSER_COMMAND } from './browser-login.js';
 import { errorMessage, ToolError } from './errors.js';
 import { sleep } from './format.js';
 import { loadOnce } from './load-once.js';
@@ -12,6 +11,7 @@ import { runSubprocess } from './subprocess.js';
 // target's slot, publishes the attempt and returns once the browser is open, while the attempt goes on until the human
 // finishes in the browser, someone cancels it or logs out, or its process ends. There is no kit deadline on it: nothing
 // measured or documented gives one, and `cancel` is the way out of an abandoned attempt.
+export const BROWSER_COMMAND = process.platform === 'darwin' ? 'open' : 'xdg-open';
 // How long the browser command has to hand a page to the browser. The login call waits for it before it returns, and
 // the shortest tool-call limit measured among the clients is Antigravity's 180 s (develop-mcp-servers, clients.md), so a
 // hung opener fails the attempt no later than the client stops waiting for the login.

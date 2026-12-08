@@ -1,26 +1,18 @@
-export {
-  BROWSER_COMMAND,
-  type IBrowserLogin,
-  LOGIN_TIMEOUT_MS,
-  type LoopbackHandler,
-  runBrowserLogin,
-} from './browser-login.js'
+export { browserConsent, type IConsentCode, type IConsentOptions, type IConsentRequest } from './browser-consent.js'
 export { readJsonConfig } from './config-file.js'
 export { ERROR_CODES, type ErrorCode, errorMessage, hasErrorCode, ToolError } from './errors.js'
 export { fillTemplate, formatBytes, shownPath, sleep } from './format.js'
 export {
-  createGoogleChallenge,
   exchangeGoogleCode,
   GOOGLE_AUTH_URL,
   GOOGLE_CALLBACK_PATH,
   GOOGLE_TOKEN_TIMEOUT_MS,
   GOOGLE_TOKEN_URL,
   googleAuthorizationUrl,
-  googleCallbackCode,
   GoogleClientSchema,
-  type IGoogleChallenge,
+  GoogleGrantSchema,
   type IGoogleClient,
-  type IGoogleTokens,
+  type IGoogleGrant,
   refreshGoogleToken,
   requireGoogleClient,
   signInWithGoogle,
@@ -106,6 +98,7 @@ export { type ISecretPageOptions, secretPage } from './secret-page.js'
 export {
   type AttemptPhase,
   type AuthErrorCode,
+  BROWSER_COMMAND,
   createSignIn,
   type IAttemptContext,
   type IAttemptView,

@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { ToolError } from './errors.js';
 import { type IServerInfo } from './results.js';
 import { type StoredPhase } from './sign-in-store.js';
+export declare const BROWSER_COMMAND: string;
 export declare const NO_TARGET: z.ZodObject<{}, z.core.$strip>;
 export type NoTarget = z.infer<typeof NO_TARGET>;
 export type AttemptPhase = StoredPhase | 'superseded';
