@@ -469,4 +469,46 @@ describe('[sign-in-tools] registerSignInTools', () => {
         'whether this target works.'
     )
   })
+
+  it('should not advise approving an attempt that a newer one replaced while the login read it', async () => {
+    // Arrange - a sign-in whose start reports a joined attempt already superseded, as a race between two reads can
+    const serverInfo = nextServer()
+
+    const real = createSignIn<Record<string, never>, string>({
+      serverInfo,
+      prefix: 'crm',
+      label: 'CRM key',
+      schema: z.string(),
+      slot: () => 'key',
+      acquire: () => Promise.resolve('value'),
+      verify: () => Promise.resolve(null),
+      check: () => Promise.resolve(null),
+    })
+
+    onTestFinished(() => real.close())
+
+    const replaced = {
+      ...real,
+      start: () =>
+        Promise.resolve({
+          outcome: 'joined' as const,
+          attempt: { attemptId: 'old', target: '{}', phase: 'pending' as const, supersededBy: 'newer' },
+        }),
+    }
+
+    const client = await connectInMemory(() => {
+      const server = new McpServer(serverInfo)
+      registerSignInTools(server, replaced, NO_TARGET)
+
+      return server
+    }, onTestFinished)
+
+    // Act
+    const login = (await call(client, 'crm_login')) as { next: string }
+
+    // Assert
+    expect(login.next).toBe(
+      'That attempt was replaced by attempt "newer"; call crm_login again with this call\'s target fields.'
+    )
+  })
 })

@@ -28,6 +28,11 @@ export const registerSignInTools = (server, signIn, target) => {
     // What the caller does next, in calls it can make: status takes this call's own target fields.
     const next = ({ outcome, attempt }, target) => {
         const observe = `call ${status} with this call's target fields and attemptId "${attempt.attemptId}"`;
+        // Replaced while this call read it: nothing of that attempt is left to approve.
+        if (attempt.supersededBy !== undefined) {
+            return (`That attempt was replaced by attempt "${attempt.supersededBy}"; call ${prefix}_login again with this call's ` +
+                'target fields.');
+        }
         if (outcome === 'busy') {
             return (`Another sign-in (${attempt.target}) holds what this one needs. Call ${prefix}_login again with this call's ` +
                 `target fields once it has ended, or end it now with ${cancel} and attemptId "${attempt.attemptId}".`);
@@ -77,10 +82,11 @@ export const registerSignInTools = (server, signIn, target) => {
     server.registerTool(cancel, {
         title: `Cancel sign-in: ${label}`,
         description: `End a ${label} attempt from any client. It returns once the process that owns it has closed its listener ` +
-            'and stopped any CLI it ran, or once that process is dead and the CLI no longer runs; a CLI that could not be ' +
-            'stopped is reported as failed. A credential this server stores stays as it was. What a CLI had already ' +
-            'written to its own cache stays too, and a CLI stopped mid-write can leave that cache partial: this tool does ' +
-            'not check or restore it.',
+            'and stopped any CLI it ran, or once that process is dead and the CLI no longer runs. Once that process let ' +
+            "go of an attempt that failed while its CLI's group still exists, it returns that failure: the CLI was not " +
+            'confirmed stopped, and no new login starts until its group has ended. A credential this server stores stays ' +
+            'as it was. What a CLI had already written to its own cache stays too, and a CLI stopped mid-write can leave ' +
+            'that cache partial: this tool does not check or restore it.',
         inputSchema: z.object({ attemptId: ATTEMPT_ID }),
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     }, fitted(serverInfo, tooLarge, async ({ attemptId }, ctx) => textResult(await signIn.cancel(attemptId, ctx.mcpReq.signal))));
