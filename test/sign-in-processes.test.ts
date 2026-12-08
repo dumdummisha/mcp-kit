@@ -32,10 +32,11 @@ home.path = await mkdtemp(join(tmpdir(), 'mcp-kit-sign-in-processes-'))
 const CHILD_SOURCE = fileURLToPath(new URL('fixtures/sign-in-child.ts', import.meta.url))
 const UNCANCELLED = new AbortController().signal
 
-// A CLI that records its pid, opens the browser through BROWSER and waits on its FIFO, which no test writes.
+// A CLI that records its pid, opens the browser through BROWSER on a PKCE-shaped URL and waits on its FIFO, which no
+// test writes.
 const FAKE_CLI = `#!/bin/sh
 printf '%s' "$$" > "$WORK/pid"
-"$BROWSER" "https://device.example/authorize"
+"$BROWSER" "https://oidc.example/authorize?response_type=code&state=state-1&code_challenge=challenge-1"
 read answer < "$WORK/fifo"
 exit "$answer"
 `
@@ -188,32 +189,61 @@ describe('[sign-in] Attempts - across processes', () => {
     // Act
     const results = await Promise.all([spawnChild('start', server), spawnChild('start', server)].map(started))
 
-    // Assert
+    // Assert - the joiner may see the attempt before or after it is pending; its id is the invariant
     const owner = results.find(({ outcome }) => outcome === 'started')
 
     expect(results.map(({ outcome }) => outcome).sort()).toStrictEqual(['joined', 'started'])
-    expect(results.map(({ attempt }) => attempt)).toStrictEqual([owner?.attempt, owner?.attempt])
+    expect(new Set(results.map(({ attempt }) => attempt.attemptId)).size).toBe(1)
     expect(owner?.attempt).toMatchObject({ phase: 'pending', approve: 'approve in the test' })
   })
 
   it('should attribute a contended claim to the new owner, never to the dead owner’s stale attempt', async () => {
-    // Arrange - the first owner dies with its attempt still pending
+    // Arrange - the first owner dies with its attempt still pending, and this process claims it next and publishes
     const server = nextServer()
-    const parent = parentFor(server)
     const dead = spawnChild('start', server)
     const { attempt: stale } = await started(dead)
     await dead.kill()
 
-    // Act - a second process and this one race for the claim
-    const [childResult, parentResult] = await Promise.all([started(spawnChild('start', server)), parent.store('mine')])
+    const parent = createSignIn<NoTarget, string>({
+      serverInfo: { name: server, version: '0.0.0' },
+      prefix: 'test',
+      label: 'test key',
+      schema: z.string(),
+      slot: () => 'test',
+      acquire: (_target, ctx) =>
+        new Promise((_resolve, reject) => {
+          void ctx.pending('approve in the parent')
+          ctx.signal.addEventListener('abort', () => reject(new Error('the attempt ended')))
+        }),
+      verify: () => Promise.resolve(null),
+      check: () => Promise.resolve(null),
+    })
+
+    onTestFinished(() => parent.close())
+    const mine = await parent.start({}, UNCANCELLED)
+
+    // Act - another process contends while the new generation holds the claim
+    const contender = await started(spawnChild('start', server))
 
     // Assert
-    const results = [childResult, parentResult]
+    expect(mine.outcome).toBe('started')
+    expect(contender).toMatchObject({ outcome: 'joined', attempt: { attemptId: mine.attempt.attemptId } })
+    expect((await parent.status({}, { attemptId: stale.attemptId }, UNCANCELLED)).attempt?.phase).toBe('superseded')
+  })
 
-    expect(results.map(({ attempt }) => attempt.attemptId)).not.toContain(stale.attemptId)
-    expect((await parent.signIn.status({}, { attemptId: stale.attemptId }, UNCANCELLED)).attempt?.phase).toBe(
-      'superseded'
-    )
+  it('should report a cancel of a dead owner’s attempt as interrupted, the owner’s death being its cause', async () => {
+    // Arrange
+    const server = nextServer()
+    const parent = parentFor(server)
+    const dead = spawnChild('start', server)
+    const { attempt } = await started(dead)
+    await dead.kill()
+
+    // Act
+    const cancelled = await parent.signIn.cancel(attempt.attemptId, UNCANCELLED)
+
+    // Assert
+    expect(cancelled).toMatchObject({ phase: 'interrupted', outcome: 'The server process that owned it ended.' })
   })
 
   it('should wait, attributing nothing, while a claimant holds the claim unpublished, and claim it once killed', async () => {

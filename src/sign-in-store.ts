@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import { closeSync, type FSWatcher, openSync, watch } from 'node:fs'
-import { rm } from 'node:fs/promises'
+import { lstat, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
@@ -14,6 +14,7 @@ import {
   type IPrivateFileOptions,
   PRIVATE_FILE_MODE,
   stateDirectory,
+  UnsafePrivateFileError,
 } from './private-files.js'
 import { type ISqliteMigration, migrateSqlite, rollBackOpenTransaction } from './sqlite-migrations.js'
 
@@ -27,6 +28,9 @@ import { type ISqliteMigration, migrateSqlite, rollBackOpenTransaction } from '.
 //   transactions, so a cancel or a logout from another process never waits for an owner that waits for a person.
 // - attempts/<claim>/: the files of the claim's current attempt (launch page, opener), apart from the locks, so clearing
 //   one claim's folder never reaches another claim's files.
+// Every database runs in SQLite's rollback journal mode (DELETE), set on each connection; a database or sidecar in
+// write-ahead log mode is refused. A committed write therefore creates and deletes the journal beside the database, and
+// other processes learn of changes by watching the folder, never by opening a database file outside SQLite.
 // Owner election and publication happen in one state transaction, and an owner releases its lock in the transaction
 // that records its end, so inside a state transaction the owner lock is held exactly while the newest attempt is live.
 // No transaction waits inside SQLite: a busy database is retried on the event loop, never blocking it.
@@ -113,16 +117,18 @@ export interface ILock {
 
 // How an owned attempt ended: signed in with the value to store (null when the credential lives outside the kit), or
 // another phase with its public outcome.
+// A teardown failure (unfenced) is recorded even over a cancel, since the attempt did not end as the cancel says.
 export type AttemptEnd =
   | { readonly phase: 'signed_in'; readonly value: string | null; readonly identity: string | null }
-  | { readonly phase: Exclude<StoredPhase, 'signed_in'>; readonly outcome: string }
+  | { readonly phase: Exclude<StoredPhase, 'signed_in'>; readonly outcome: string; readonly unfenced?: boolean }
 
 export type Election = { readonly attempt: IAttempt; readonly lock: ILock } | { readonly holder: IAttempt }
 
 export interface ISignInStore {
   // The claim's attempt folder, emptied and made private: run by its owner, which alone uses it.
   readonly attemptFolder: (claim: string) => Promise<string>
-  // The owner lock and a published attempt, or the live attempt of the process that holds the lock.
+  // The owner lock and a published attempt, or the live attempt of the process that holds the lock; waits while the
+  // holder has no live attempt (an owner recording its end, or a claimant about to publish) until the signal aborts.
   readonly elect: (claim: string, slot: string, target: string, signal: AbortSignal) => Promise<Election>
   // Interrupts the claim's live attempt when no process holds its owner lock: its owner died.
   readonly classify: (claim: string, signal: AbortSignal) => Promise<void>
@@ -137,6 +143,7 @@ export interface ISignInStore {
   // Records the end, fenced, storing the credential beside the attempt that made it, and releases the owner lock in the
   // same transaction.
   readonly finish: (attempt: IAttempt, end: AttemptEnd, lock: ILock) => Promise<void>
+  // Cancels a live attempt whose owner still holds the claim; one whose owner died reads as interrupted instead.
   readonly cancel: (id: string, outcome: string, signal: AbortSignal) => Promise<IAttempt | null>
   // Forgets the slot's credential and cancels its live attempt in one transaction; true when a credential was stored.
   readonly logout: (slot: string, signal: AbortSignal) => Promise<boolean>
@@ -146,7 +153,9 @@ export interface ISignInStore {
   readonly replace: (slot: string, read: IStoredCredential, value: string) => Promise<boolean>
   // The update lock of a slot, waiting while another holds it until the signal aborts.
   readonly updateLock: (slot: string, signal: AbortSignal) => Promise<ILock>
-  // Calls listener after any change to the state database, by any process.
+  // Writes and removes a probe file in the state folder, so a new watch can show it reports changes.
+  readonly probeWatch: () => Promise<void>
+  // Calls listener after any change in the state folder, a committed state write by any process among them.
   readonly watch: (listener: () => void) => FSWatcher
   readonly close: () => void
 }
@@ -169,8 +178,8 @@ export const openSignInStore = async (scope: string, signal: AbortSignal): Promi
   const options: IPrivateFileOptions = {
     signal,
     recovery: ({ path }) =>
-      `Move ${path} aside (if it is a link, rename the link), revoke at each provider any credential the folder ` +
-      `${directory} held, then sign in again.`,
+      `Stop every MCP server that uses ${directory}, then move ${path} aside (if it is a link, rename the link), ` +
+      `revoke at each provider any credential the folder held, and sign in again.`,
   }
 
   // The parent first: a folder another account can replace makes any check of what is inside it worthless.
@@ -180,14 +189,19 @@ export const openSignInStore = async (scope: string, signal: AbortSignal): Promi
 
   const prepared = new Set<string>()
 
-  // Refuses an unsafe file and its journal before SQLite opens them, and creates a missing one private: SQLite would
-  // create it with the umask's mode. Each file once per store, before its first open.
+  // Refuses an unsafe file, its journal or any write-ahead log sidecar before SQLite opens them, and creates a missing
+  // one private: SQLite would create it with the umask's mode. Each file once per store, before its first open.
   const prepare = async (file: string): Promise<string> => {
     const path = join(directory, file)
 
     if (!prepared.has(file)) {
       await assertPrivateIfPresent(path, options)
       await assertPrivateIfPresent(`${path}-journal`, options)
+
+      for (const sidecar of [`${path}-wal`, `${path}-shm`]) {
+        await assertAbsent(sidecar, options)
+      }
+
       createIfMissing(path)
       prepared.add(file)
     }
@@ -199,7 +213,10 @@ export const openSignInStore = async (scope: string, signal: AbortSignal): Promi
   const db = new DatabaseSync(statePath, { timeout: 0 })
 
   try {
-    await retryBusy(() => migrateSqlite(db, statePath, MIGRATIONS), signal)
+    await retryBusy(() => {
+      assertRollbackJournal(db, statePath, options)
+      migrateSqlite(db, statePath, MIGRATIONS)
+    }, signal)
   } catch (error) {
     db.close()
     throw error
@@ -210,7 +227,9 @@ export const openSignInStore = async (scope: string, signal: AbortSignal): Promi
   // retry's wait would otherwise let another call begin inside the open transaction.
   let queue: Promise<unknown> = Promise.resolve()
 
+  // A caller that stopped waiting while queued starts nothing.
   const runTransaction = async <T>(run: () => T, signal?: AbortSignal): Promise<T> => {
+    assertNotAborted(signal)
     await retryBusy(() => db.exec('BEGIN IMMEDIATE'), signal)
 
     try {
@@ -260,6 +279,7 @@ export const openSignInStore = async (scope: string, signal: AbortSignal): Promi
     const lock = new DatabaseSync(path, { timeout: 0 })
 
     try {
+      assertRollbackJournal(lock, path, options)
       lock.exec('BEGIN IMMEDIATE')
     } catch (error) {
       lock.close()
@@ -296,40 +316,41 @@ export const openSignInStore = async (scope: string, signal: AbortSignal): Promi
       const path = await prepare(`${claim}.owner.lock`)
       const held: { lock: ILock | null } = { lock: null }
 
+      const tryElect = (): Election | null => {
+        const lock = tryLock(path)
+        held.lock = lock
+
+        if (lock === null) {
+          const holder = latestIn(claim)
+
+          return holder !== null && isLivePhase(holder.phase) ? { holder } : null
+        }
+
+        interruptLive(claim)
+
+        const { next } = z
+          .object({ next: z.number() })
+          .parse(db.prepare('SELECT COALESCE(MAX(generation), 0) + 1 AS next FROM attempts WHERE claim = ?').get(claim))
+
+        const id = randomBytes(ATTEMPT_ID_BYTES).toString('base64url')
+
+        db.prepare(
+          `INSERT INTO attempts (id, claim, generation, slot, target, phase) VALUES (?, ?, ?, ?, ?, 'starting')`
+        ).run(id, claim, next, slot, target)
+
+        return { attempt: AttemptRowSchema.parse(findIn(id)), lock }
+      }
+
       try {
-        return await transaction((): Election => {
-          const lock = tryLock(path)
-          held.lock = lock
+        for (;;) {
+          const elected = await transaction(tryElect, signal)
 
-          if (lock === null) {
-            const holder = latestIn(claim)
-
-            if (holder === null || !isLivePhase(holder.phase)) {
-              throw new ToolError(
-                `The owner lock of ${claim} is held with no live attempt published.`,
-                'INTERNAL_ERROR'
-              )
-            }
-
-            return { holder }
+          if (elected !== null) {
+            return elected
           }
 
-          interruptLive(claim)
-
-          const { next } = z
-            .object({ next: z.number() })
-            .parse(
-              db.prepare('SELECT COALESCE(MAX(generation), 0) + 1 AS next FROM attempts WHERE claim = ?').get(claim)
-            )
-
-          const id = randomBytes(ATTEMPT_ID_BYTES).toString('base64url')
-
-          db.prepare(
-            `INSERT INTO attempts (id, claim, generation, slot, target, phase) VALUES (?, ?, ?, ?, ?, 'starting')`
-          ).run(id, claim, next, slot, target)
-
-          return { attempt: AttemptRowSchema.parse(findIn(id)), lock }
-        }, signal)
+          await pause(signal)
+        }
       } catch (error) {
         held.lock?.release()
         throw error
@@ -374,7 +395,13 @@ export const openSignInStore = async (scope: string, signal: AbortSignal): Promi
     finish: async (attempt, end, lock) => {
       try {
         await transaction(() => {
-          if (end.phase !== 'signed_in') {
+          if (end.phase !== 'signed_in' && end.unfenced === true) {
+            db.prepare('UPDATE attempts SET phase = ?, outcome = ? WHERE id = ?').run(
+              end.phase,
+              end.outcome,
+              attempt.id
+            )
+          } else if (end.phase !== 'signed_in') {
             fenced(attempt, 'phase = :phase, outcome = :outcome', { phase: end.phase, outcome: end.outcome })
           } else if (fenced(attempt, "phase = 'signed_in', identity = :identity", { identity: end.identity })) {
             if (end.value !== null) {
@@ -392,14 +419,30 @@ export const openSignInStore = async (scope: string, signal: AbortSignal): Promi
         lock.release()
       }
     },
-    cancel: (id, outcome, signal) =>
-      transaction(() => {
-        db.prepare(
-          `UPDATE attempts SET phase = 'cancelled', outcome = ? WHERE id = ? AND phase IN ('starting', 'pending')`
-        ).run(outcome, id)
+    cancel: async (id, outcome, signal) => {
+      const found = await transaction(() => findIn(id), signal)
+
+      if (found === null) {
+        return null
+      }
+
+      const path = await prepare(`${found.claim}.owner.lock`)
+
+      return transaction(() => {
+        const lock = isLivePhase(findIn(id)?.phase) ? tryLock(path) : null
+
+        if (lock === null) {
+          db.prepare(
+            `UPDATE attempts SET phase = 'cancelled', outcome = ? WHERE id = ? AND phase IN ('starting', 'pending')`
+          ).run(outcome, id)
+        } else {
+          interruptLive(found.claim)
+          lock.release()
+        }
 
         return findIn(id)
-      }, signal),
+      }, signal)
+    },
     logout: (slot, signal) =>
       transaction(() => {
         db.prepare(
@@ -435,7 +478,12 @@ export const openSignInStore = async (scope: string, signal: AbortSignal): Promi
 
       return lock
     },
-    watch: (listener) => watch(statePath, listener),
+    probeWatch: async () => {
+      const probe = join(directory, `watch-${randomBytes(ATTEMPT_ID_BYTES).toString('hex')}.probe`)
+      closeSync(openSync(probe, 'wx', PRIVATE_FILE_MODE))
+      await rm(probe, { force: true })
+    },
+    watch: (listener) => watch(directory, listener),
     close: () => db.close(),
   }
 }
@@ -459,12 +507,55 @@ const retryBusy = async <T>(run: () => T, signal?: AbortSignal): Promise<T> => {
   }
 }
 
-const pause = async (signal?: AbortSignal): Promise<void> => {
+const assertNotAborted = (signal?: AbortSignal): void => {
   if (signal?.aborted === true) {
     throw new ToolError('Waiting for the sign-in state was aborted.', 'ABORTED')
   }
+}
 
+const pause = async (signal?: AbortSignal): Promise<void> => {
+  assertNotAborted(signal)
   await sleep(LOCK_RETRY_MS)
+}
+
+// A write-ahead log sidecar means a database in a mode the state does not use; it is refused, never removed, since a
+// process using it may still run.
+const assertAbsent = async (path: string, options: IPrivateFileOptions): Promise<void> => {
+  const exists = await lstat(path).then(
+    () => true,
+    (error: unknown) => {
+      if (hasErrorCode(error, 'ENOENT')) {
+        return false
+      }
+
+      throw error
+    }
+  )
+
+  if (exists) {
+    throw new UnsafePrivateFileError(
+      { path, kind: 'file' },
+      'is a write-ahead log file; the sign-in state runs only in rollback journal mode',
+      options.recovery
+    )
+  }
+}
+
+// Refuses a database in write-ahead log mode (persistent in its header, read once page 1 is read) and sets rollback
+// journal mode on this connection, so every committed write creates and deletes its journal in the folder.
+const assertRollbackJournal = (db: DatabaseSync, path: string, options: IPrivateFileOptions): void => {
+  db.prepare('PRAGMA user_version').get()
+  const { journal_mode: mode } = z.object({ journal_mode: z.string() }).parse(db.prepare('PRAGMA journal_mode').get())
+
+  if (mode === 'wal') {
+    throw new UnsafePrivateFileError(
+      { path, kind: 'file' },
+      'is in write-ahead log mode; the sign-in state runs only in rollback journal mode',
+      options.recovery
+    )
+  }
+
+  db.exec('PRAGMA journal_mode = DELETE')
 }
 
 // Created private and empty, before any SQLite handle of this process can hold it: the exclusive open fails on a file

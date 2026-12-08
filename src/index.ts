@@ -93,6 +93,7 @@ export {
   type AttemptPhase,
   type AuthErrorCode,
   BROWSER_COMMAND,
+  AttemptTeardownError,
   createSignIn,
   type IAttemptContext,
   type IAttemptView,

@@ -6,7 +6,13 @@ import { join } from 'node:path'
 
 import { afterAll, describe, expect, it, onTestFinished, vi } from 'vitest'
 
-import { BROWSER_OPEN_TIMEOUT_MS, createSignIn, type ISignIn, type NoTarget } from '../src/sign-in.js'
+import {
+  BROWSER_OPEN_TIMEOUT_MS,
+  createSignIn,
+  type IAttemptContext,
+  type ISignIn,
+  type NoTarget,
+} from '../src/sign-in.js'
 import { KILL_GRACE_MS } from '../src/process-group.js'
 import { runSignInCli } from '../src/sign-in-cli.js'
 import { isProcessRunning } from '../src/testing/process-fixture.js'
@@ -25,13 +31,19 @@ afterAll(() => rm(home.path, { recursive: true, force: true }))
 
 const UNCANCELLED = new AbortController().signal
 
-// A CLI that records its pid and argv, prints a device code, opens the browser through BROWSER (unless SKIP_BROWSER
-// is set) and exits with the status the test writes into its FIFO.
+// The authorization URL of a PKCE flow, the only kind whose URL may reach the opener as an argument: a state and a
+// challenge, no bearer secret or device code.
+const PKCE_URL =
+  'https://oidc.example/authorize?response_type=code&client_id=cli&redirect_uri=http%3A%2F%2F127.0.0.1%3A49152%2F' +
+  'oauth%2Fcallback&state=state-1&code_challenge=challenge-1&code_challenge_method=S256'
+
+// A CLI that records its pid and argv, prints output of its own, opens the browser through BROWSER (unless
+// SKIP_BROWSER is set) and exits with the status the test writes into its FIFO.
 const FAKE_CLI = `#!/bin/sh
 printf '%s\\n' "$$" > "$WORK/pid"
 printf '%s\\n' "$@" > "$WORK/argv"
-echo "Your code is SECRET-CODE"
-[ -n "$SKIP_BROWSER" ] || "$BROWSER" "https://device.example/authorize?user_code=SECRET-CODE"
+echo "private CLI output"
+[ -n "$SKIP_BROWSER" ] || "$BROWSER" "${PKCE_URL}"
 read answer < "$WORK/fifo"
 exit "$answer"
 `
@@ -112,9 +124,7 @@ describe('[sign-in-cli] runSignInCli', () => {
     expect(ended).toMatchObject({ phase: 'signed_in', identity: 'dev-profile' })
     expect(await readFile(join(work, 'argv'), 'utf8')).toBe('sso\nlogin\n--sso-session\nportal one\n')
 
-    expect(await readFile(join(work, 'opened'), 'utf8')).toBe(
-      'https://device.example/authorize?user_code=SECRET-CODE\n'
-    )
+    expect(await readFile(join(work, 'opened'), 'utf8')).toBe(`${PKCE_URL}\n`)
   })
 
   it('should end the CLI and remove its opener when the attempt is cancelled', async () => {
@@ -185,5 +195,39 @@ describe('[sign-in-cli] runSignInCli', () => {
     // Assert
     expect(attempt).toMatchObject({ phase: 'failed', outcome: 'fake-cli login did not open the browser within 180 s.' })
     expect(isProcessRunning(pid)).toBe(false)
+  })
+
+  it('should stop the CLI and fail, with no unhandled rejection, when recording that the browser opened fails', async () => {
+    // Arrange - an attempt whose state cannot take the pending phase
+    const { work } = await cliSignIn()
+    const controller = new AbortController()
+    onTestFinished(() => controller.abort())
+
+    const ctx: IAttemptContext = {
+      attemptId: 'attempt-1',
+      signal: controller.signal,
+      launch: () => Promise.reject(new Error('not used')),
+      attemptFile: (kind) => join(work, `${kind}-attempt-1`),
+      pending: () => Promise.reject(new Error('the state database is gone')),
+    }
+
+    // Act
+    const running = runSignInCli(ctx, {
+      command: join(work, 'cli'),
+      args: [],
+      env: { PATH: `${join(work, 'bin')}:/usr/bin:/bin`, WORK: work },
+      label: 'fake-cli login',
+      approve: 'Approve in the browser.',
+      // The kit's own grace for the groups it ends; it also bounds the wait for the group to be gone after SIGKILL.
+      killGraceMs: KILL_GRACE_MS,
+    })
+
+    // Assert
+    await expect(running).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+      message: 'fake-cli login opened the browser, but the attempt could not record it.',
+    })
+
+    expect(isProcessRunning(Number(await readFile(join(work, 'pid'), 'utf8')))).toBe(false)
   })
 })

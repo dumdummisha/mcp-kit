@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
@@ -34,19 +35,36 @@ export class SignInRequiredError extends PublicToolError {
         this.name = 'SignInRequiredError';
     }
 }
+// Thrown by an acquire step that could not stop what it started (a CLI's process group that outlived SIGKILL): the
+// attempt records it as failed, even when a cancel or a shutdown ended it, so a cancel never reports a clean end.
+export class AttemptTeardownError extends PublicToolError {
+    constructor(message) {
+        super(message, 'INTERNAL_ERROR');
+        this.name = 'AttemptTeardownError';
+    }
+}
+const PHASES = { cancelled: 'cancelled', closed: 'interrupted', unwatched: 'failed' };
 const OUTCOMES = {
     cancelled: 'The attempt was cancelled.',
     closed: 'The server process that owned it shut down.',
     unwatched: 'Watching for a cancel from another client failed, so the attempt ended. Start a new login.',
 };
+const AUTH_STATES = { AUTH_MISSING: 'missing', AUTH_EXPIRED: 'expired', AUTH_INVALID: 'refused' };
+const authCode = (code) => Object.hasOwn(AUTH_STATES, code) ? code : null;
 export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: slotOf, claim: claimOf = slotOf, acquire, verify, check, revoke, }) => {
     const folder = assertSignInName(scope ?? serverInfo.name, 'scope');
+    if (schema === null && revoke !== undefined) {
+        throw new Error(`The ${label} keeps no credential (schema null), so it has no logout: leave revoke out`);
+    }
+    // Aborted when close begins: every wait before a lock or an exchange stops, so nothing holds shutdown open.
+    const shutdown = new AbortController();
+    const whileOpen = (signal) => AbortSignal.any([signal, shutdown.signal]);
     // Opened once, whichever caller comes first; a caller's signal only stops its own wait.
-    const store = loadOnce(() => openSignInStore(folder, new AbortController().signal));
+    const store = loadOnce(() => openSignInStore(folder, shutdown.signal));
     const owned = new Map();
     const inFlight = new Set();
     let isClosing = false;
-    let watcher = null;
+    let watching = null;
     const names = (target) => ({
         slot: assertSignInName(slotOf(target), 'slot'),
         claim: assertSignInName(claimOf(target), 'claim'),
@@ -58,11 +76,16 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
     const required = (code, target, problem) => new SignInRequiredError(code, problem, loginCall(target), `${prefix}_auth_status`);
     // Every call that uses the state, tracked from its entry so close waits for it; none is admitted once closing.
     const admit = (target, signal, work) => {
+        const shuttingDown = () => new ToolError(`The ${label} is shutting down.`, 'ABORTED');
         if (isClosing) {
-            return Promise.reject(new ToolError(`The ${label} is shutting down.`, 'ABORTED'));
+            return Promise.reject(shuttingDown());
         }
+        // A load that close stopped is the shutdown, whatever step it was in.
+        const loaded = store.load().catch((error) => {
+            throw shutdown.signal.aborted ? shuttingDown() : error;
+        });
         // A state file found unsafe, at open or at a lock's first use, is the sign-in error with the file's recovery.
-        const running = (async () => work(await untilAborted(store.load(), signal)))().catch((error) => {
+        const running = (async () => work(await untilAborted(loaded, signal)))().catch((error) => {
             throw error instanceof UnsafePrivateFileError ? required('AUTH_INVALID', target, error.message) : error;
         });
         const forget = () => void inFlight.delete(running);
@@ -82,13 +105,15 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
             ...optional('identity', attempt.identity),
         };
     };
-    const endAll = (reason) => {
-        for (const { controller } of owned.values()) {
+    // Ends every attempt this process owns: fenced first, so a verify that succeeds despite the abort commits nothing.
+    const endOwned = async (state, reason) => {
+        for (const { attempt, controller } of owned.values()) {
+            await state?.settle(attempt, PHASES[reason], OUTCOMES[reason]).catch(() => false);
             controller.abort(reason);
         }
     };
     // An attempt this process owns ends once the state says it is no longer live: another process cancelled it or logged
-    // its slot out. Losing this watch loses the only way another client can end an attempt, so it ends them all.
+    // its slot out. Losing the watch or this read loses the only way another client can end an attempt, so it ends them.
     const checkOwned = (state) => {
         void (async () => {
             for (const [id, { controller }] of owned) {
@@ -96,7 +121,89 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
                     controller.abort('cancelled');
                 }
             }
-        })().catch(() => endAll('unwatched'));
+        })().catch(() => endOwned(state, 'unwatched'));
+    };
+    // The folder's watch, shared by every start from before its election until its attempt has ended, and replaced once
+    // it fails. A start waits until the watch has reported a change, probing the folder until it does, so no change after
+    // the election goes unseen.
+    const subscribe = async (state, signal) => {
+        let probe = () => undefined;
+        if (watching === null || watching.isLost) {
+            let isReady = false;
+            let markReady = () => undefined;
+            const ready = new Promise((resolve) => (markReady = resolve));
+            const watcher = state.watch(() => {
+                isReady = true;
+                markReady();
+                checkOwned(state);
+            });
+            const fresh = { watcher, ready, users: 0, isLost: false };
+            watcher.on('error', () => {
+                fresh.isLost = true;
+                watcher.close();
+                markReady();
+                void endOwned(state, 'unwatched');
+            });
+            watching = fresh;
+            // At the kit's retry cadence (LOCK_RETRY_MS); one probe is a create and an unlink, and it stops at the first report.
+            probe = () => void (async () => {
+                while (!isReady && !fresh.isLost && fresh.users > 0) {
+                    await state.probeWatch();
+                    await sleep(LOCK_RETRY_MS);
+                }
+            })().catch(() => watcher.emit('error', new Error('Probing the state folder failed')));
+        }
+        const held = watching;
+        let isReleased = false;
+        held.users += 1;
+        probe();
+        const subscription = {
+            isLost: () => held.isLost,
+            release: () => {
+                if (isReleased) {
+                    return;
+                }
+                isReleased = true;
+                held.users -= 1;
+                if (held.users === 0) {
+                    held.watcher.close();
+                    watching = watching === held ? null : watching;
+                }
+            },
+        };
+        try {
+            await untilAborted(held.ready, signal, 'Waiting for the sign-in state was aborted.');
+        }
+        catch (error) {
+            subscription.release();
+            throw error;
+        }
+        return subscription;
+    };
+    // The JSON a write stores, checked to read back unchanged before it replaces anything; the schema's own words stay
+    // private.
+    const serialize = (value, shape) => {
+        const json = JSON.stringify(value);
+        const stored = json === undefined ? undefined : JSON.parse(json);
+        const read = shape.safeParse(stored);
+        if (json === undefined || !read.success || !isDeepStrictEqual(read.data, stored)) {
+            throw new PublicToolError(`The new ${label} does not have the shape the sign-in stores; it was not saved.`, 'INTERNAL_ERROR');
+        }
+        return json;
+    };
+    // What a refresh error may show: a PublicToolError as written, anything else as its code; an AUTH_ code is the
+    // sign-in error, which names the login tool.
+    const refreshFailure = (target, error) => {
+        if (error instanceof SignInRequiredError) {
+            return error;
+        }
+        const code = error instanceof ToolError ? error.code : 'INTERNAL_ERROR';
+        const refusal = authCode(code);
+        const isPublic = error instanceof PublicToolError;
+        if (refusal !== null) {
+            return required(refusal, target, isPublic ? error.message : `The provider refused the stored ${label} (${code}).`);
+        }
+        return isPublic ? error : new PublicToolError(`Refreshing the ${label} failed (${code}).`, code);
     };
     const parse = (target, value, shape) => {
         try {
@@ -123,20 +230,28 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
     const begin = async (state, target, signal) => {
         const { slot, claim } = names(target);
         // Subscribed before the attempt exists, so no cancel of it goes unseen; a failure here leaves no attempt behind.
-        watcher ??= state.watch(() => checkOwned(state)).on('error', () => endAll('unwatched'));
-        const elected = await state.elect(claim, slot, JSON.stringify(target), signal).catch((error) => {
-            closeIdleWatcher();
+        const subscription = await subscribe(state, whileOpen(signal));
+        const elected = await state
+            .elect(claim, slot, JSON.stringify(target), whileOpen(signal))
+            .catch((error) => {
+            subscription.release();
             throw error;
         });
         if ('holder' in elected) {
-            closeIdleWatcher();
+            subscription.release();
             return { outcome: elected.holder.slot === slot ? 'joined' : 'busy', attempt: await view(state, elected.holder) };
         }
         const { attempt, lock } = elected;
-        // Published after close began, so close never saw it: it ends at once. From here to owned.set nothing awaits.
-        if (isClosing) {
-            await state.finish(attempt, { phase: 'interrupted', outcome: OUTCOMES.closed }, lock);
-            closeIdleWatcher();
+        const lost = isClosing
+            ? 'closed'
+            : subscription.isLost()
+                ? 'unwatched'
+                : null;
+        // Published after close began, or under a watch that failed meanwhile: no one would see its cancel, so it ends at
+        // once. From here to owned.set nothing awaits.
+        if (lost !== null) {
+            await state.finish(attempt, { phase: PHASES[lost], outcome: OUTCOMES[lost] }, lock);
+            subscription.release();
             return { outcome: 'started', attempt: await view(state, (await state.find(attempt.id)) ?? attempt) };
         }
         const controller = new AbortController();
@@ -180,8 +295,10 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
             try {
                 attemptFolder = await state.attemptFolder(claim);
                 const candidate = await acquire(target, ctx);
+                const value = schema === null ? null : serialize(candidate, schema);
                 const identity = await verify(candidate, target, controller.signal);
-                end = { phase: 'signed_in', value: schema === null ? null : JSON.stringify(candidate), identity };
+                // Ended while verify ran (a cancel, a shutdown, a lost watch): nothing is committed, whatever verify returned.
+                end = { phase: 'signed_in', value, identity };
             }
             catch (error) {
                 end = ending(error, controller.signal);
@@ -192,12 +309,12 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
             // A commit after a cancel, a logout, a shutdown or a newer attempt changes nothing: the fence refuses it.
             await state.finish(attempt, end, lock);
             owned.delete(attempt.id);
-            closeIdleWatcher();
+            subscription.release();
             report(await view(state, (await state.find(attempt.id)) ?? attempt));
         })().catch((error) => {
             lock.release();
             owned.delete(attempt.id);
-            closeIdleWatcher();
+            subscription.release();
             logger.error('Recording the end of a sign-in attempt failed', error);
             fail(error);
         });
@@ -205,12 +322,6 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
         // Read again once subscribed: a cancel that landed between publication and here ends the attempt now.
         checkOwned(state);
         return { outcome: 'started', attempt: await reported };
-    };
-    const closeIdleWatcher = () => {
-        if (owned.size === 0) {
-            watcher?.close();
-            watcher = null;
-        }
     };
     return {
         serverInfo,
@@ -220,8 +331,9 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
         start: (target, signal) => untilAborted(admit(target, signal, (state) => begin(state, target, signal)), signal),
         status: (target, { attemptId, checkCredential = false }, signal) => admit(target, signal, async (state) => {
             const { slot, claim } = names(target);
+            const open = whileOpen(signal);
             if (attemptId !== undefined) {
-                const found = await state.find(attemptId, signal);
+                const found = await state.find(attemptId, open);
                 if (found === null) {
                     throw new ToolError(`There is no sign-in attempt ${attemptId}.`, 'NOT_FOUND');
                 }
@@ -229,8 +341,8 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
                     throw new ToolError(`The attempt ${attemptId} is for ${found.target}, not this target.`, 'VALIDATION_ERROR');
                 }
             }
-            await state.classify(claim, signal);
-            const attempt = attemptId === undefined ? await state.latest(claim, slot, signal) : await state.find(attemptId);
+            await state.classify(claim, open);
+            const attempt = attemptId === undefined ? await state.latest(claim, slot, open) : await state.find(attemptId);
             return {
                 attempt: attempt === null ? null : await view(state, attempt),
                 ...(scope === undefined ? {} : { scope }),
@@ -238,7 +350,8 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
             };
         }),
         cancel: (attemptId, signal) => admit(undefined, signal, async (state) => {
-            const cancelled = await state.cancel(attemptId, `Cancelled with ${prefix}_login_cancel.`, signal);
+            const open = whileOpen(signal);
+            const cancelled = await state.cancel(attemptId, `Cancelled with ${prefix}_login_cancel.`, open);
             if (cancelled === null) {
                 throw new ToolError(`There is no sign-in attempt ${attemptId}.`, 'NOT_FOUND');
             }
@@ -248,8 +361,8 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
                 await local.done;
             }
             // Another process owns it: done once that process let go of the claim, by ending the attempt or by dying.
-            while (!(await state.released(cancelled.claim, attemptId, signal))) {
-                if (signal.aborted) {
+            while (!(await state.released(cancelled.claim, attemptId, open))) {
+                if (open.aborted) {
                     throw new PublicToolError(`The attempt ${attemptId} is cancelled, but the process that owns it has not ended it yet; check it ` +
                         `with ${prefix}_auth_status.`, 'ABORTED');
                 }
@@ -260,8 +373,7 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
         logout: revoke === undefined
             ? undefined
             : (target, signal) => admit(target, signal, async (state) => {
-                storedShape();
-                const forgotten = await state.logout(names(target).slot, signal);
+                const forgotten = await state.logout(names(target).slot, whileOpen(signal));
                 checkOwned(state);
                 return { forgotten, revoke: revoke(target) };
             }),
@@ -269,16 +381,20 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
         update: (target, refresh, signal) => admit(target, signal, async (state) => {
             const shape = storedShape();
             const { slot } = names(target);
-            const lock = await state.updateLock(slot, signal);
+            const open = whileOpen(signal);
+            const lock = await state.updateLock(slot, open);
             try {
-                const stored = await state.read(slot, signal);
+                const stored = await state.read(slot, open);
                 if (stored === null) {
                     throw required('AUTH_MISSING', target, `No ${label} is stored.`);
                 }
-                const next = await refresh(parse(target, stored.value, shape));
+                const next = await refresh(parse(target, stored.value, shape)).catch((error) => {
+                    throw refreshFailure(target, error);
+                });
+                const json = serialize(next, shape);
                 // Written even when unchanged: the fence is what tells a refresh from one a logout or a new login overtook.
-                if (await state.replace(slot, stored, JSON.stringify(next))) {
-                    return next;
+                if (await state.replace(slot, stored, json)) {
+                    return parse(target, json, shape);
                 }
                 return await credentialIn(state, target, signal);
             }
@@ -289,15 +405,12 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
         required,
         close: async () => {
             isClosing = true;
-            const state = await store.current?.catch(() => null);
-            // Fenced first, so an attempt whose verify resolves despite the abort cannot commit.
-            for (const { attempt } of owned.values()) {
-                await state?.settle(attempt, 'interrupted', OUTCOMES.closed);
-            }
-            endAll('closed');
+            shutdown.abort();
+            const state = (await store.current?.catch(() => null)) ?? null;
+            await endOwned(state, 'closed');
             await Promise.allSettled([...[...owned.values()].map(({ done }) => done), ...inFlight]);
-            watcher?.close();
-            watcher = null;
+            watching?.watcher.close();
+            watching = null;
             store.reset();
             state?.close();
         },
@@ -319,12 +432,14 @@ export const storedSignIn = ({ serverInfo, prefix, slot, label, acquire, verify,
     return { ...signIn, read: (signal) => signIn.credential({}, signal) };
 };
 const optional = (key, value) => (value === null ? {} : { [key]: value });
-// How an attempt that threw ends, with an outcome safe to record and show.
+// How an attempt that threw (or was ended while it verified) ends, with an outcome safe to record and show.
 const ending = (error, signal) => {
+    if (error instanceof AttemptTeardownError) {
+        return { phase: 'failed', outcome: error.message, unfenced: true };
+    }
     if (signal.aborted) {
         const reason = signal.reason;
-        const phase = { cancelled: 'cancelled', closed: 'interrupted', unwatched: 'failed' };
-        return { phase: phase[reason], outcome: OUTCOMES[reason] };
+        return { phase: PHASES[reason], outcome: OUTCOMES[reason] };
     }
     const code = error instanceof ToolError ? error.code : 'INTERNAL_ERROR';
     const isRefusal = code.startsWith('AUTH_');
@@ -342,8 +457,8 @@ const liveCheck = async (check, target, signal) => {
     }
     catch (error) {
         const code = error instanceof ToolError ? error.code : 'INTERNAL_ERROR';
-        const states = { AUTH_MISSING: 'missing', AUTH_EXPIRED: 'expired', AUTH_INVALID: 'refused' };
-        const state = Object.hasOwn(states, code) ? states[code] : 'unknown';
+        const refusal = authCode(code);
+        const state = refusal === null ? 'unknown' : AUTH_STATES[refusal];
         if (error instanceof SignInRequiredError) {
             return { state, detail: error.problem };
         }
@@ -351,9 +466,11 @@ const liveCheck = async (check, target, signal) => {
     }
 };
 // The caller stops waiting when its signal aborts; the work goes on.
-const untilAborted = (work, signal) => new Promise((resolve, reject) => {
-    const onAbort = () => reject(new ToolError('Stopped waiting; the sign-in goes on.', 'ABORTED'));
+const untilAborted = (work, signal, message = 'Stopped waiting; the sign-in goes on.') => new Promise((resolve, reject) => {
+    const onAbort = () => reject(new ToolError(message, 'ABORTED'));
     if (signal.aborted) {
+        // Still observed, so its failure is never an unhandled rejection.
+        void work.catch(() => undefined);
         onAbort();
         return;
     }

@@ -8,7 +8,6 @@
 //       the database (the production commit cannot be paused from outside)
 //   port <server>: starts a sign-in whose acquire step holds the loopback port CHILD_PORT until the attempt ends
 //   cli <server>: starts a sign-in whose acquire step runs the CLI CHILD_CLI through runSignInCli, with CHILD_PATH
-import { watch } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -16,10 +15,12 @@ import { DatabaseSync } from 'node:sqlite'
 
 import { z } from 'zod'
 
+import { sleep } from '../../src/format.js'
 import { IPV4_LOOPBACK, serveLoopback } from '../../src/loopback.js'
 import { KILL_GRACE_MS } from '../../src/process-group.js'
 import { createSignIn, type IAttemptContext, type NoTarget } from '../../src/sign-in.js'
 import { runSignInCli } from '../../src/sign-in-cli.js'
+import { LOCK_RETRY_MS } from '../../src/sign-in-store.js'
 
 const [mode = '', server = ''] = process.argv.slice(2)
 const folder = join(homedir(), `.${server}`, 'sign-in')
@@ -112,19 +113,25 @@ if (mode === 'hold') {
   const started = await signIn.start({}, new AbortController().signal)
   say({ started })
 
-  // Says when the attempt it owns has ended, from the state changes it sees.
+  // Says when the attempt it owns has ended, reading its state at the kit's own retry cadence.
   if (started.outcome === 'started') {
-    const watcher = watch(join(folder, 'state.sqlite'), () => {
-      void signIn
-        .status({}, { attemptId: started.attempt.attemptId }, new AbortController().signal)
-        .then(({ attempt }) => {
-          if (attempt?.phase !== 'pending') {
-            watcher.close()
-            say({ ended: attempt?.phase })
-          }
-        })
-        .catch(() => undefined)
-    })
+    void (async () => {
+      for (;;) {
+        const { attempt } = await signIn.status(
+          {},
+          { attemptId: started.attempt.attemptId },
+          new AbortController().signal
+        )
+
+        if (attempt?.phase !== 'pending') {
+          say({ ended: attempt?.phase })
+
+          return
+        }
+
+        await sleep(LOCK_RETRY_MS)
+      }
+    })()
   }
 }
 

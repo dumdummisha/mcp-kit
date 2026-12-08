@@ -74,6 +74,9 @@ export declare class SignInRequiredError extends PublicToolError {
     readonly problem: string;
     constructor(code: AuthErrorCode, problem: string, login: string, status: string);
 }
+export declare class AttemptTeardownError extends PublicToolError {
+    constructor(message: string);
+}
 export declare const createSignIn: <TTarget, TCredential>({ serverInfo, prefix, label, scope, schema, slot: slotOf, claim: claimOf, acquire, verify, check, revoke, }: ISignInOptions<TTarget, TCredential>) => ISignIn<TTarget, TCredential>;
 export interface IStoredSignInOptions {
     readonly serverInfo: IServerInfo;

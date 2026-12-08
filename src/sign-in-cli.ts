@@ -4,17 +4,20 @@ import { delimiter } from 'node:path'
 
 import { PublicToolError } from './errors.js'
 import { spawnGroup } from './process-group.js'
-import { BROWSER_COMMAND, BROWSER_OPEN_TIMEOUT_MS, type IAttemptContext } from './sign-in.js'
+import { ToolError } from './errors.js'
+import { AttemptTeardownError, BROWSER_COMMAND, BROWSER_OPEN_TIMEOUT_MS, type IAttemptContext } from './sign-in.js'
 
 // A sign-in an external CLI performs (aws sso login), as an attempt's acquire step. The CLI runs with a fixed argv and
 // opens the browser through a private opener script of the attempt, named by BROWSER, which tells the attempt on the
 // CLI's stdout whether the browser opened. The CLI's URL reaches the opener and the platform opener as an argument:
 // accepted for a flow whose URL carries a state and a PKCE challenge (the AWS CLI's), not a bearer secret or device code.
 //
-// The CLI runs under a guard script that leads its process group and holds a pipe from the owner process. The pipe
-// closes when the owner dies, however it dies (SIGKILL included), and the guard then kills the whole group, so no CLI
-// outlives its attempt to change a cache behind a newer one. A cancel or shutdown stops the group the same way. What the
-// CLI prints is never kept or shown, since it can carry its device code or URL.
+// The CLI runs under a guard script that leads its process group and holds a pipe from the owner process. A cancel or a
+// shutdown stops the group, and the attempt ends only once the group is gone or its teardown failure is recorded. When
+// the owner process dies, however it dies (SIGKILL included), the pipe closes and the guard kills the whole group: that
+// happens right after the operating system releases the owner's claim, so a new attempt can begin a moment before the
+// old CLI is gone. The kit does not fence the CLI's own cache (it takes no lock of ours), and a write the CLI made before
+// it was stopped stays. What the CLI prints is never kept or shown, since it can carry its device code or URL.
 
 const OPENED = 'mcp-kit-browser-opened'
 const FAILED = 'mcp-kit-browser-failed'
@@ -75,13 +78,15 @@ export const runSignInCli = async (
 
   let partial = ''
   let failure: PublicToolError | null = null
+  // Publishing what to approve, once the browser opened; awaited before the result, and its failure ends the CLI.
+  let publishing: Promise<void> | null = null
 
   const fail = (error: PublicToolError): void => {
     failure ??= error
     group.stop('release')
   }
 
-  // Only opening the browser is bounded; how long the human takes to approve is not.
+  // Only opening the browser, and recording that it opened, is bounded; how long the human takes to approve is not.
   const opening = setTimeout(
     () =>
       fail(
@@ -94,9 +99,16 @@ export const runSignInCli = async (
     const lines = (partial + chunk).split('\n')
     partial = (lines.pop() ?? '').slice(0, MAX_MARKER_LENGTH + 1)
 
-    if (lines.includes(OPENED)) {
-      clearTimeout(opening)
-      void ctx.pending(approve)
+    if (lines.includes(OPENED) && publishing === null) {
+      publishing = ctx.pending(approve).then(
+        () => clearTimeout(opening),
+        () => {
+          clearTimeout(opening)
+          fail(
+            new PublicToolError(`${label} opened the browser, but the attempt could not record it.`, 'INTERNAL_ERROR')
+          )
+        }
+      )
     }
 
     if (lines.includes(FAILED)) {
@@ -107,7 +119,14 @@ export const runSignInCli = async (
     }
   })
 
-  const exit = await group.closed.finally(() => clearTimeout(opening))
+  // A group that could not be ended is a teardown failure, which the attempt records even over a cancel.
+  const exit = await group.closed
+    .catch((error: unknown) => {
+      throw error instanceof ToolError ? new AttemptTeardownError(`${label} did not stop: ${error.message}`) : error
+    })
+    .finally(() => clearTimeout(opening))
+
+  await publishing
 
   if (exit.stopReason === 'abort') {
     throw new PublicToolError(`${label} was cancelled.`, 'ABORTED')

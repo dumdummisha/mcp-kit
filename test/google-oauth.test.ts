@@ -248,6 +248,22 @@ describe('[google-oauth] refreshGoogleToken', () => {
     expect(new URLSearchParams(String(fetched.mock.calls[0]?.[1]?.body)).get('grant_type')).toBe('refresh_token')
   })
 
+  it('should keep a replacement refresh token when Google sends one with the refreshed access token', async () => {
+    // Arrange
+    const signIn = await signedIn()
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      Response.json({ access_token: 'new-access', expires_in: 10_800, refresh_token: 'new-refresh' })
+    )
+
+    // Act
+    const grant = await refreshGoogleToken(signIn, {}, refreshing(LONGER_THAN_ISSUED_MS), UNCANCELLED)
+
+    // Assert
+    expect(grant).toMatchObject({ access: 'new-access', refresh: 'new-refresh' })
+    expect((await signIn.credential({}, UNCANCELLED)).refresh).toBe('new-refresh')
+  })
+
   it('should read invalid_grant as a revoked sign-in naming the login tool, and only on HTTP 400', async () => {
     // Arrange
     const signIn = await signedIn()

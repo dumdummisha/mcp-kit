@@ -40,6 +40,7 @@ export type AttemptEnd = {
 } | {
     readonly phase: Exclude<StoredPhase, 'signed_in'>;
     readonly outcome: string;
+    readonly unfenced?: boolean;
 };
 export type Election = {
     readonly attempt: IAttempt;
@@ -62,6 +63,7 @@ export interface ISignInStore {
     readonly read: (slot: string, signal: AbortSignal) => Promise<IStoredCredential | null>;
     readonly replace: (slot: string, read: IStoredCredential, value: string) => Promise<boolean>;
     readonly updateLock: (slot: string, signal: AbortSignal) => Promise<ILock>;
+    readonly probeWatch: () => Promise<void>;
     readonly watch: (listener: () => void) => FSWatcher;
     readonly close: () => void;
 }

@@ -18,19 +18,30 @@ export const registerSignInTools = (server, signIn, target) => {
     const { prefix, label, serverInfo, logout } = signIn;
     const status = `${prefix}_auth_status`;
     const cancel = `${prefix}_login_cancel`;
+    for (const field of Object.keys(STATUS_QUERY.shape)) {
+        if (Object.hasOwn(target.shape, field)) {
+            throw new Error(`The ${label} target cannot have a field named ${field}: ${status} takes it as its own input`);
+        }
+    }
     // Every result is a few hundred bytes, far below what one response carries.
     const tooLarge = () => 'The sign-in result is too large to send.';
-    const next = ({ outcome, attempt }) => {
-        const observe = `call ${status} with attemptId "${attempt.attemptId}"`;
+    // What the caller does next, in calls it can make: status takes this call's own target fields.
+    const next = ({ outcome, attempt }, target) => {
+        const observe = `call ${status} with this call's target fields and attemptId "${attempt.attemptId}"`;
         if (outcome === 'busy') {
-            return (`Another sign-in (${attempt.target}) holds what this one needs. Wait for it (${observe}), or end it with ` +
-                `${cancel} and that attemptId, then call ${prefix}_login again.`);
+            return (`Another sign-in (${attempt.target}) holds what this one needs. Call ${prefix}_login again with this call's ` +
+                `target fields once it has ended, or end it now with ${cancel} and attemptId "${attempt.attemptId}".`);
         }
+        // A shared approval signs in what it was started for; whether this target then works is the credential check's.
+        const shared = outcome === 'joined' && attempt.target !== JSON.stringify(target)
+            ? ` It was started for ${attempt.target}; once it has signed in, ${status} with checkCredential true tells ` +
+                'whether this target works.'
+            : '';
         if (attempt.phase === 'pending') {
-            return `Tell the human what to approve. Then ${observe} for the result; ${cancel} with it ends the attempt.`;
+            return `Tell the human what to approve. Then ${observe} for the result; ${cancel} with it ends the attempt.${shared}`;
         }
         if (attempt.phase === 'starting') {
-            return `It is opening the browser now; ${observe} for what the human approves.`;
+            return `It is opening the browser now; ${observe} for what the human approves.${shared}`;
         }
         return attempt.phase === 'signed_in'
             ? 'It is already signed in; nothing is left to approve.'
@@ -46,7 +57,7 @@ export const registerSignInTools = (server, signIn, target) => {
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     }, fitted(serverInfo, tooLarge, async (args, ctx) => {
         const started = await signIn.start(args, ctx.mcpReq.signal);
-        return textResult({ ...started, next: next(started) });
+        return textResult({ ...started, next: next(started, args) });
     }));
     server.registerTool(status, {
         title: `Sign-in status: ${label}`,

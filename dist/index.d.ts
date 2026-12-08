@@ -19,7 +19,7 @@ export { LineRedactor, PRIVATE_KEY_WITHHELD, REDACTED, redactError, redactText, 
 export { errorResult, fitted, type IServerInfo, MAX_LINE_BYTES, stamp, textResult } from './results.js';
 export { type ICliCommandWithArguments, type ICliOptions, type IServeOptions, runCli, SERVE_OPTIONS, serveOverStdio, } from './serve.js';
 export { type ISecretPageOptions, secretPage } from './secret-page.js';
-export { type AttemptPhase, type AuthErrorCode, BROWSER_COMMAND, createSignIn, type IAttemptContext, type IAttemptView, type ICredentialCheck, type ISignIn, type ISignInOptions, type ISignInStatus, type IStartResult, type IStatusQuery, type IStoredSignIn, type IStoredSignInOptions, NO_TARGET, type NoTarget, SignInRequiredError, storedSignIn, } from './sign-in.js';
+export { type AttemptPhase, type AuthErrorCode, BROWSER_COMMAND, AttemptTeardownError, createSignIn, type IAttemptContext, type IAttemptView, type ICredentialCheck, type ISignIn, type ISignInOptions, type ISignInStatus, type IStartResult, type IStatusQuery, type IStoredSignIn, type IStoredSignInOptions, NO_TARGET, type NoTarget, SignInRequiredError, storedSignIn, } from './sign-in.js';
 export { type ISignInCliOptions, runSignInCli } from './sign-in-cli.js';
 export { registerSignInTools } from './sign-in-tools.js';
 export { loadServedSkills, skillsDirectory } from './skills.js';

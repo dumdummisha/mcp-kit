@@ -7,7 +7,7 @@ import { readJsonConfig } from './config-file.js'
 import { PublicToolError, ToolError } from './errors.js'
 import { shownPath } from './format.js'
 import { fetchWithDeadline, readErrorJson } from './http.js'
-import { type IAttemptContext, type ISignIn, SignInRequiredError } from './sign-in.js'
+import { type IAttemptContext, type ISignIn } from './sign-in.js'
 
 // Google's OAuth for a Desktop client. Each server names its own scopes and its own client file: the OAuth client is
 // the user's, made in their own Google Cloud project, and never ships with the kit or a server. A token request's
@@ -21,10 +21,12 @@ export const GoogleClientSchema = z.object({ clientId: z.string().min(1), client
 
 export type IGoogleClient = z.infer<typeof GoogleClientSchema>
 
+// A refresh response may carry a replacement refresh token (RFC 6749 section 6); it replaces the stored one when it does.
 const TokenResponseSchema = z.object({
   access_token: z.string().min(1),
   expires_in: z.number().positive(),
   scope: z.string().min(1).optional(),
+  refresh_token: z.string().min(1).optional(),
 })
 
 const CodeTokenResponseSchema = TokenResponseSchema.extend({
@@ -186,8 +188,9 @@ export interface IGoogleRefreshOptions extends Omit<ITokenRequest, 'signal'> {
 
 // The stored grant with an access token that lasts at least validForMs, refreshed through the sign-in's serialized
 // update when it does not. The client binding is checked on the grant actually used, the one read under the update lock
-// and the one returned, since a new sign-in can replace the grant between them. A refreshed grant is saved before the
-// lifetime is checked, so a rotation Google made is kept even when the token is too short for this request.
+// and the one returned, since a new sign-in can replace the grant between them. A refreshed grant (its access token,
+// expiry, scopes, and a replacement refresh token when Google sends one) is saved before the lifetime is checked, so a
+// rotation is kept even when the token is too short for this request.
 export const refreshGoogleToken = async <TTarget>(
   signIn: ISignIn<TTarget, IGoogleGrant>,
   target: TTarget,
@@ -210,23 +213,16 @@ export const refreshGoogleToken = async <TTarget>(
     return stored
   }
 
+  // The update turns a refusal into the sign-in error and keeps any other text private unless it is public.
   const refreshed = bound(
-    await signIn
-      .update(
-        target,
-        async (current) =>
-          lasts(bound(current))
-            ? current
-            : { ...current, ...(await requestRefresh(current.refresh, client, { timeoutMs })) },
-        signal
-      )
-      .catch((error: unknown) => {
-        if (error instanceof ToolError && error.code === 'AUTH_INVALID' && !(error instanceof SignInRequiredError)) {
-          throw signIn.required('AUTH_INVALID', target, error.message)
-        }
-
-        throw error
-      })
+    await signIn.update(
+      target,
+      async (current) =>
+        lasts(bound(current))
+          ? current
+          : { ...current, ...(await requestRefresh(current.refresh, client, { timeoutMs })) },
+      signal
+    )
   )
 
   if (!lasts(refreshed)) {
@@ -243,7 +239,7 @@ const requestRefresh = async (
   refresh: string,
   client: IGoogleClient,
   request: ITokenRequest
-): Promise<Pick<IGoogleGrant, 'access' | 'expires'> & { readonly scopes?: string[] }> => {
+): Promise<Pick<IGoogleGrant, 'access' | 'expires'> & { readonly scopes?: string[]; readonly refresh?: string }> => {
   const refreshed = TokenResponseSchema.safeParse(
     await requestToken(client, { grant_type: 'refresh_token', refresh_token: refresh }, request)
   )
@@ -256,6 +252,7 @@ const requestRefresh = async (
     access: refreshed.data.access_token,
     expires: expiresAt(refreshed.data.expires_in),
     ...(refreshed.data.scope === undefined ? {} : { scopes: refreshed.data.scope.split(/\s+/u).filter(Boolean) }),
+    ...(refreshed.data.refresh_token === undefined ? {} : { refresh: refreshed.data.refresh_token }),
   }
 }
 

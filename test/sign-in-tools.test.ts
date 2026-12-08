@@ -8,6 +8,7 @@ import { z } from 'zod'
 import { afterAll, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { ToolError } from '../src/errors.js'
+import { fitted, textResult } from '../src/results.js'
 import { secretPage } from '../src/secret-page.js'
 import { createSignIn, NO_TARGET, storedSignIn } from '../src/sign-in.js'
 import { registerSignInTools } from '../src/sign-in-tools.js'
@@ -136,8 +137,8 @@ describe('[sign-in-tools] registerSignInTools', () => {
           'press Send.',
       },
       next:
-        `Tell the human what to approve. Then call notes_auth_status with attemptId "${attemptId}" for the result; ` +
-        'notes_login_cancel with it ends the attempt.',
+        "Tell the human what to approve. Then call notes_auth_status with this call's target fields and attemptId " +
+        `"${attemptId}" for the result; notes_login_cancel with it ends the attempt.`,
     })
 
     expect(pending).toStrictEqual({ attempt: expect.objectContaining({ phase: 'pending' }) })
@@ -214,16 +215,16 @@ describe('[sign-in-tools] registerSignInTools', () => {
       outcome: 'joined',
       attempt: { attemptId: id },
       next:
-        `Tell the human what to approve. Then call jira_auth_status with attemptId "${id}" for the result; ` +
-        'jira_login_cancel with it ends the attempt.',
+        "Tell the human what to approve. Then call jira_auth_status with this call's target fields and attemptId " +
+        `"${id}" for the result; jira_login_cancel with it ends the attempt.`,
     })
 
     expect(busy).toMatchObject({
       outcome: 'busy',
       attempt: { attemptId: id, target: '{"site":"acme"}' },
       next:
-        `Another sign-in ({"site":"acme"}) holds what this one needs. Wait for it (call jira_auth_status with ` +
-        `attemptId "${id}"), or end it with jira_login_cancel and that attemptId, then call jira_login again.`,
+        'Another sign-in ({"site":"acme"}) holds what this one needs. Call jira_login again with this call\'s target ' +
+        `fields once it has ended, or end it now with jira_login_cancel and attemptId "${id}".`,
     })
 
     expect(tools.map(({ name }) => name)).toStrictEqual(['jira_login', 'jira_auth_status', 'jira_login_cancel'])
@@ -314,5 +315,146 @@ describe('[sign-in-tools] registerSignInTools', () => {
     expect(JSON.parse((login.content as { text: string }[])[0]?.text ?? '')).toMatchObject({
       next: 'It already ended as refused; call crm_login again for a new attempt.',
     })
+  })
+
+  it('should keep a refresh error’s text out of a protected tool’s result, keeping the stored credential', async () => {
+    // Arrange - a tool that refreshes the stored token before its API call, against a provider that quotes it back
+    const serverInfo = nextServer()
+
+    const signIn = createSignIn<Record<string, never>, string>({
+      serverInfo,
+      prefix: 'crm',
+      label: 'CRM token',
+      schema: z.string(),
+      slot: () => 'token',
+      acquire: () => Promise.resolve('stored-token'),
+      verify: () => Promise.resolve(null),
+      check: () => Promise.resolve(null),
+    })
+
+    onTestFinished(() => signIn.close())
+    await signIn.start({}, new AbortController().signal)
+
+    const client = await connectInMemory(() => {
+      const server = new McpServer(serverInfo)
+
+      server.registerTool(
+        'crm_read',
+        { description: 'Read a record.', inputSchema: z.object({}) },
+        fitted(
+          serverInfo,
+          () => 'too large',
+          async (_args, ctx) => {
+            const token = await signIn.update(
+              {},
+              (current) => Promise.reject(new ToolError(`token ${current} rejected: ${MARKER}`, 'EXTERNAL_API_ERROR')),
+              ctx.mcpReq.signal
+            )
+
+            return textResult({ token })
+          }
+        )
+      )
+
+      return server
+    }, onTestFinished)
+
+    // Act
+    const result = await client.callTool({ name: 'crm_read', arguments: {} })
+
+    // Assert
+    expect(result.isError).toBe(true)
+    expect(JSON.stringify(result)).not.toContain(MARKER)
+    expect(JSON.stringify(result)).not.toContain('stored-token')
+
+    expect(JSON.parse((result.content as { text: string }[])[0]?.text ?? '')).toStrictEqual({
+      error: { message: 'Refreshing the CRM token failed (EXTERNAL_API_ERROR).', code: 'EXTERNAL_API_ERROR' },
+    })
+
+    expect(await signIn.credential({}, new AbortController().signal)).toBe('stored-token')
+  })
+
+  it.for(['attemptId', 'checkCredential'])(
+    'should refuse a target with a field named %s, which status takes',
+    (field) => {
+      // Arrange
+      const signIn = createSignIn<Record<string, string>, string>({
+        serverInfo: nextServer(),
+        prefix: 'wiki',
+        label: 'wiki sign-in',
+        schema: z.string(),
+        slot: () => 'wiki',
+        acquire: () => Promise.resolve('token'),
+        verify: () => Promise.resolve(null),
+        check: () => Promise.resolve(null),
+      })
+
+      onTestFinished(() => signIn.close())
+
+      // Act
+      const registering = (): void =>
+        registerSignInTools(new McpServer(nextServer()), signIn, z.object({ [field]: z.string() }))
+
+      // Assert
+      expect(registering).toThrow(`The wiki sign-in target cannot have a field named ${field}`)
+    }
+  )
+
+  it('should tell a caller that joined a shared approval for another target to check its own target after', async () => {
+    // Arrange - two servers share one approval scope; the first started it for its own profile
+    const scope = `kit-tools-shared-${serverCount}`
+    const pendingUntilEnded = (
+      _target: unknown,
+      ctx: { pending: (approve: string) => Promise<void>; signal: AbortSignal }
+    ) =>
+      new Promise<string>((_resolve, reject) => {
+        void ctx.pending('Approve the AWS access request.')
+        ctx.signal.addEventListener('abort', () => reject(new Error('the attempt ended')))
+      })
+
+    const make = (profile: string) => {
+      const serverInfo = nextServer()
+
+      const signIn = createSignIn<{ profile: string }, string>({
+        serverInfo,
+        prefix: 'aws',
+        label: 'AWS sign-in',
+        scope,
+        schema: z.string(),
+        slot: () => 'sso-portal',
+        acquire: pendingUntilEnded,
+        verify: () => Promise.resolve(null),
+        check: () => Promise.resolve(null),
+      })
+
+      onTestFinished(() => signIn.close())
+
+      return { signIn, serverInfo, profile }
+    }
+
+    const first = make('dev')
+    const second = make('prod')
+    await first.signIn.start({ profile: 'dev' }, new AbortController().signal)
+
+    const client = await connectInMemory(() => {
+      const server = new McpServer(second.serverInfo)
+      registerSignInTools(
+        server,
+        second.signIn,
+        z.object({ profile: z.string().describe('The profile, for example "dev"') })
+      )
+
+      return server
+    }, onTestFinished)
+
+    // Act
+    const joined = (await call(client, 'aws_login', { profile: 'prod' })) as { outcome: string; next: string }
+
+    // Assert
+    expect(joined.outcome).toBe('joined')
+    expect(joined.next).toContain(
+      'It was started for {"profile":"dev"}; once it has signed in, aws_auth_status with checkCredential true tells ' +
+        'whether this target works.'
+    )
   })
 })

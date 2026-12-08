@@ -1,12 +1,12 @@
 import { randomBytes } from 'node:crypto';
 import { closeSync, openSync, watch } from 'node:fs';
-import { rm } from 'node:fs/promises';
+import { lstat, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { hasErrorCode, ToolError } from './errors.js';
 import { sleep } from './format.js';
-import { assertPrivateIfPresent, ensurePrivateDirectory, PRIVATE_FILE_MODE, stateDirectory, } from './private-files.js';
+import { assertPrivateIfPresent, ensurePrivateDirectory, PRIVATE_FILE_MODE, stateDirectory, UnsafePrivateFileError, } from './private-files.js';
 import { migrateSqlite, rollBackOpenTransaction } from './sqlite-migrations.js';
 // The sign-in state of one scope (a server, or a namespace servers share), kept in ~/.<scope>/sign-in/:
 // - one owner lock per claimable slot (<claim>.owner.lock) and one update lock per credential (<slot>.update.lock): a
@@ -18,6 +18,9 @@ import { migrateSqlite, rollBackOpenTransaction } from './sqlite-migrations.js';
 //   transactions, so a cancel or a logout from another process never waits for an owner that waits for a person.
 // - attempts/<claim>/: the files of the claim's current attempt (launch page, opener), apart from the locks, so clearing
 //   one claim's folder never reaches another claim's files.
+// Every database runs in SQLite's rollback journal mode (DELETE), set on each connection; a database or sidecar in
+// write-ahead log mode is refused. A committed write therefore creates and deletes the journal beside the database, and
+// other processes learn of changes by watching the folder, never by opening a database file outside SQLite.
 // Owner election and publication happen in one state transaction, and an owner releases its lock in the transaction
 // that records its end, so inside a state transaction the owner lock is held exactly while the newest attempt is live.
 // No transaction waits inside SQLite: a busy database is retried on the event loop, never blocking it.
@@ -90,21 +93,24 @@ export const openSignInStore = async (scope, signal) => {
     const directory = join(stateDirectory(scope), 'sign-in');
     const options = {
         signal,
-        recovery: ({ path }) => `Move ${path} aside (if it is a link, rename the link), revoke at each provider any credential the folder ` +
-            `${directory} held, then sign in again.`,
+        recovery: ({ path }) => `Stop every MCP server that uses ${directory}, then move ${path} aside (if it is a link, rename the link), ` +
+            `revoke at each provider any credential the folder held, and sign in again.`,
     };
     // The parent first: a folder another account can replace makes any check of what is inside it worthless.
     await ensurePrivateDirectory(stateDirectory(scope), options);
     await ensurePrivateDirectory(directory, options);
     await ensurePrivateDirectory(join(directory, 'attempts'), options);
     const prepared = new Set();
-    // Refuses an unsafe file and its journal before SQLite opens them, and creates a missing one private: SQLite would
-    // create it with the umask's mode. Each file once per store, before its first open.
+    // Refuses an unsafe file, its journal or any write-ahead log sidecar before SQLite opens them, and creates a missing
+    // one private: SQLite would create it with the umask's mode. Each file once per store, before its first open.
     const prepare = async (file) => {
         const path = join(directory, file);
         if (!prepared.has(file)) {
             await assertPrivateIfPresent(path, options);
             await assertPrivateIfPresent(`${path}-journal`, options);
+            for (const sidecar of [`${path}-wal`, `${path}-shm`]) {
+                await assertAbsent(sidecar, options);
+            }
             createIfMissing(path);
             prepared.add(file);
         }
@@ -113,7 +119,10 @@ export const openSignInStore = async (scope, signal) => {
     const statePath = await prepare('state.sqlite');
     const db = new DatabaseSync(statePath, { timeout: 0 });
     try {
-        await retryBusy(() => migrateSqlite(db, statePath, MIGRATIONS), signal);
+        await retryBusy(() => {
+            assertRollbackJournal(db, statePath, options);
+            migrateSqlite(db, statePath, MIGRATIONS);
+        }, signal);
     }
     catch (error) {
         db.close();
@@ -123,7 +132,9 @@ export const openSignInStore = async (scope, signal) => {
     // ran: SQLite keeps the transaction open when its COMMIT is busy. The connection runs one at a time, queued, since a
     // retry's wait would otherwise let another call begin inside the open transaction.
     let queue = Promise.resolve();
+    // A caller that stopped waiting while queued starts nothing.
     const runTransaction = async (run, signal) => {
+        assertNotAborted(signal);
         await retryBusy(() => db.exec('BEGIN IMMEDIATE'), signal);
         try {
             const result = run();
@@ -158,6 +169,7 @@ export const openSignInStore = async (scope, signal) => {
     const tryLock = (path) => {
         const lock = new DatabaseSync(path, { timeout: 0 });
         try {
+            assertRollbackJournal(lock, path, options);
             lock.exec('BEGIN IMMEDIATE');
         }
         catch (error) {
@@ -188,25 +200,29 @@ export const openSignInStore = async (scope, signal) => {
         elect: async (claim, slot, target, signal) => {
             const path = await prepare(`${claim}.owner.lock`);
             const held = { lock: null };
+            const tryElect = () => {
+                const lock = tryLock(path);
+                held.lock = lock;
+                if (lock === null) {
+                    const holder = latestIn(claim);
+                    return holder !== null && isLivePhase(holder.phase) ? { holder } : null;
+                }
+                interruptLive(claim);
+                const { next } = z
+                    .object({ next: z.number() })
+                    .parse(db.prepare('SELECT COALESCE(MAX(generation), 0) + 1 AS next FROM attempts WHERE claim = ?').get(claim));
+                const id = randomBytes(ATTEMPT_ID_BYTES).toString('base64url');
+                db.prepare(`INSERT INTO attempts (id, claim, generation, slot, target, phase) VALUES (?, ?, ?, ?, ?, 'starting')`).run(id, claim, next, slot, target);
+                return { attempt: AttemptRowSchema.parse(findIn(id)), lock };
+            };
             try {
-                return await transaction(() => {
-                    const lock = tryLock(path);
-                    held.lock = lock;
-                    if (lock === null) {
-                        const holder = latestIn(claim);
-                        if (holder === null || !isLivePhase(holder.phase)) {
-                            throw new ToolError(`The owner lock of ${claim} is held with no live attempt published.`, 'INTERNAL_ERROR');
-                        }
-                        return { holder };
+                for (;;) {
+                    const elected = await transaction(tryElect, signal);
+                    if (elected !== null) {
+                        return elected;
                     }
-                    interruptLive(claim);
-                    const { next } = z
-                        .object({ next: z.number() })
-                        .parse(db.prepare('SELECT COALESCE(MAX(generation), 0) + 1 AS next FROM attempts WHERE claim = ?').get(claim));
-                    const id = randomBytes(ATTEMPT_ID_BYTES).toString('base64url');
-                    db.prepare(`INSERT INTO attempts (id, claim, generation, slot, target, phase) VALUES (?, ?, ?, ?, ?, 'starting')`).run(id, claim, next, slot, target);
-                    return { attempt: AttemptRowSchema.parse(findIn(id)), lock };
-                }, signal);
+                    await pause(signal);
+                }
             }
             catch (error) {
                 held.lock?.release();
@@ -244,7 +260,10 @@ export const openSignInStore = async (scope, signal) => {
         finish: async (attempt, end, lock) => {
             try {
                 await transaction(() => {
-                    if (end.phase !== 'signed_in') {
+                    if (end.phase !== 'signed_in' && end.unfenced === true) {
+                        db.prepare('UPDATE attempts SET phase = ?, outcome = ? WHERE id = ?').run(end.phase, end.outcome, attempt.id);
+                    }
+                    else if (end.phase !== 'signed_in') {
                         fenced(attempt, 'phase = :phase, outcome = :outcome', { phase: end.phase, outcome: end.outcome });
                     }
                     else if (fenced(attempt, "phase = 'signed_in', identity = :identity", { identity: end.identity })) {
@@ -261,10 +280,24 @@ export const openSignInStore = async (scope, signal) => {
                 lock.release();
             }
         },
-        cancel: (id, outcome, signal) => transaction(() => {
-            db.prepare(`UPDATE attempts SET phase = 'cancelled', outcome = ? WHERE id = ? AND phase IN ('starting', 'pending')`).run(outcome, id);
-            return findIn(id);
-        }, signal),
+        cancel: async (id, outcome, signal) => {
+            const found = await transaction(() => findIn(id), signal);
+            if (found === null) {
+                return null;
+            }
+            const path = await prepare(`${found.claim}.owner.lock`);
+            return transaction(() => {
+                const lock = isLivePhase(findIn(id)?.phase) ? tryLock(path) : null;
+                if (lock === null) {
+                    db.prepare(`UPDATE attempts SET phase = 'cancelled', outcome = ? WHERE id = ? AND phase IN ('starting', 'pending')`).run(outcome, id);
+                }
+                else {
+                    interruptLive(found.claim);
+                    lock.release();
+                }
+                return findIn(id);
+            }, signal);
+        },
         logout: (slot, signal) => transaction(() => {
             db.prepare(`UPDATE attempts SET phase = 'cancelled', outcome = 'Logged out.'
             WHERE slot = ? AND phase IN ('starting', 'pending')`).run(slot);
@@ -286,7 +319,12 @@ export const openSignInStore = async (scope, signal) => {
             }
             return lock;
         },
-        watch: (listener) => watch(statePath, listener),
+        probeWatch: async () => {
+            const probe = join(directory, `watch-${randomBytes(ATTEMPT_ID_BYTES).toString('hex')}.probe`);
+            closeSync(openSync(probe, 'wx', PRIVATE_FILE_MODE));
+            await rm(probe, { force: true });
+        },
+        watch: (listener) => watch(directory, listener),
         close: () => db.close(),
     };
 };
@@ -306,11 +344,37 @@ const retryBusy = async (run, signal) => {
         await pause(signal);
     }
 };
-const pause = async (signal) => {
+const assertNotAborted = (signal) => {
     if (signal?.aborted === true) {
         throw new ToolError('Waiting for the sign-in state was aborted.', 'ABORTED');
     }
+};
+const pause = async (signal) => {
+    assertNotAborted(signal);
     await sleep(LOCK_RETRY_MS);
+};
+// A write-ahead log sidecar means a database in a mode the state does not use; it is refused, never removed, since a
+// process using it may still run.
+const assertAbsent = async (path, options) => {
+    const exists = await lstat(path).then(() => true, (error) => {
+        if (hasErrorCode(error, 'ENOENT')) {
+            return false;
+        }
+        throw error;
+    });
+    if (exists) {
+        throw new UnsafePrivateFileError({ path, kind: 'file' }, 'is a write-ahead log file; the sign-in state runs only in rollback journal mode', options.recovery);
+    }
+};
+// Refuses a database in write-ahead log mode (persistent in its header, read once page 1 is read) and sets rollback
+// journal mode on this connection, so every committed write creates and deletes its journal in the folder.
+const assertRollbackJournal = (db, path, options) => {
+    db.prepare('PRAGMA user_version').get();
+    const { journal_mode: mode } = z.object({ journal_mode: z.string() }).parse(db.prepare('PRAGMA journal_mode').get());
+    if (mode === 'wal') {
+        throw new UnsafePrivateFileError({ path, kind: 'file' }, 'is in write-ahead log mode; the sign-in state runs only in rollback journal mode', options.recovery);
+    }
+    db.exec('PRAGMA journal_mode = DELETE');
 };
 // Created private and empty, before any SQLite handle of this process can hold it: the exclusive open fails on a file
 // that exists, which then keeps the mode its own check accepted.

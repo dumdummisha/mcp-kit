@@ -5,7 +5,6 @@ import { readJsonConfig } from './config-file.js';
 import { PublicToolError, ToolError } from './errors.js';
 import { shownPath } from './format.js';
 import { fetchWithDeadline, readErrorJson } from './http.js';
-import { SignInRequiredError } from './sign-in.js';
 // Google's OAuth for a Desktop client. Each server names its own scopes and its own client file: the OAuth client is
 // the user's, made in their own Google Cloud project, and never ships with the kit or a server. A token request's
 // deadline is the caller's (its own request budget); every error here is public, never a text Google returned.
@@ -13,10 +12,12 @@ export const GOOGLE_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
 export const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 export const GOOGLE_CALLBACK_PATH = '/callback';
 export const GoogleClientSchema = z.object({ clientId: z.string().min(1), clientSecret: z.string().min(1) });
+// A refresh response may carry a replacement refresh token (RFC 6749 section 6); it replaces the stored one when it does.
 const TokenResponseSchema = z.object({
     access_token: z.string().min(1),
     expires_in: z.number().positive(),
     scope: z.string().min(1).optional(),
+    refresh_token: z.string().min(1).optional(),
 });
 const CodeTokenResponseSchema = TokenResponseSchema.extend({
     refresh_token: z.string().min(1),
@@ -103,8 +104,9 @@ export const signInWithGoogle = async (ctx, { client, scopes, address, timeoutMs
 };
 // The stored grant with an access token that lasts at least validForMs, refreshed through the sign-in's serialized
 // update when it does not. The client binding is checked on the grant actually used, the one read under the update lock
-// and the one returned, since a new sign-in can replace the grant between them. A refreshed grant is saved before the
-// lifetime is checked, so a rotation Google made is kept even when the token is too short for this request.
+// and the one returned, since a new sign-in can replace the grant between them. A refreshed grant (its access token,
+// expiry, scopes, and a replacement refresh token when Google sends one) is saved before the lifetime is checked, so a
+// rotation is kept even when the token is too short for this request.
 export const refreshGoogleToken = async (signIn, target, { client, validForMs, timeoutMs }, signal) => {
     const lasts = (grant) => grant.expires - Date.now() >= validForMs;
     const bound = (grant) => {
@@ -117,16 +119,10 @@ export const refreshGoogleToken = async (signIn, target, { client, validForMs, t
     if (lasts(stored)) {
         return stored;
     }
-    const refreshed = bound(await signIn
-        .update(target, async (current) => lasts(bound(current))
+    // The update turns a refusal into the sign-in error and keeps any other text private unless it is public.
+    const refreshed = bound(await signIn.update(target, async (current) => lasts(bound(current))
         ? current
-        : { ...current, ...(await requestRefresh(current.refresh, client, { timeoutMs })) }, signal)
-        .catch((error) => {
-        if (error instanceof ToolError && error.code === 'AUTH_INVALID' && !(error instanceof SignInRequiredError)) {
-            throw signIn.required('AUTH_INVALID', target, error.message);
-        }
-        throw error;
-    }));
+        : { ...current, ...(await requestRefresh(current.refresh, client, { timeoutMs })) }, signal));
     if (!lasts(refreshed)) {
         throw new PublicToolError(`Google issued an access token that lasts less than the ${validForMs / 1000} s this request needs.`, 'EXTERNAL_API_ERROR');
     }
@@ -141,6 +137,7 @@ const requestRefresh = async (refresh, client, request) => {
         access: refreshed.data.access_token,
         expires: expiresAt(refreshed.data.expires_in),
         ...(refreshed.data.scope === undefined ? {} : { scopes: refreshed.data.scope.split(/\s+/u).filter(Boolean) }),
+        ...(refreshed.data.refresh_token === undefined ? {} : { refresh: refreshed.data.refresh_token }),
     };
 };
 const requestToken = (client, grant, { timeoutMs, signal }) => fetchWithDeadline(GOOGLE_TOKEN_URL, {

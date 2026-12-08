@@ -1,13 +1,17 @@
+import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { chmod, link, mkdir, mkdtemp, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 
 import { z } from 'zod'
 import { afterAll, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { PublicToolError, ToolError } from '../src/errors.js'
+import { sleep } from '../src/format.js'
 import {
+  AttemptTeardownError,
   createSignIn,
   type IAttemptContext,
   type ISignIn,
@@ -15,7 +19,7 @@ import {
   type NoTarget,
   storedSignIn,
 } from '../src/sign-in.js'
-import { openSignInStore } from '../src/sign-in-store.js'
+import { LOCK_RETRY_MS, openSignInStore } from '../src/sign-in-store.js'
 
 // The module reads the home folder through node:os; this file's home is a private temporary folder, so no test touches
 // the user's own state.
@@ -371,19 +375,21 @@ describe('[sign-in] createSignIn - close', () => {
     await expect(observer.credential({}, UNCANCELLED)).rejects.toMatchObject({ code: 'AUTH_MISSING' })
   })
 
-  it('should wait for a start still setting up its attempt, and leave the claim free', async () => {
+  it('should stop a start not yet elected, publishing nothing, and leave the claim free', async () => {
     // Arrange - the start is admitted, its state not open yet
     const server = nextServer()
     const signIn = testSignIn({ acquire: untilEnded }, server)
     const starting = signIn.start({}, UNCANCELLED)
 
     // Act
-    const closing = signIn.close()
-    const [started] = await Promise.all([starting, closing])
-    const next = await testSignIn({}, server).start({}, UNCANCELLED)
+    const [started] = await Promise.allSettled([starting, signIn.close()])
+    const observer = testSignIn({}, server)
+    const before = await observer.status({}, {}, UNCANCELLED)
+    const next = await observer.start({}, UNCANCELLED)
 
     // Assert
-    expect(started.attempt).toMatchObject({ phase: 'interrupted' })
+    expect(started).toMatchObject({ status: 'rejected', reason: { code: 'ABORTED' } })
+    expect(before.attempt).toBeNull()
     expect(next).toMatchObject({ outcome: 'started', attempt: { phase: 'signed_in' } })
   })
 
@@ -702,5 +708,303 @@ describe('[sign-in] storedSignIn and the sign-in error', () => {
 
     // Assert
     await expect(attempt).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+  })
+})
+
+describe('[sign-in] createSignIn - review round 2', () => {
+  it.for([
+    [
+      'an ordinary error quoting a value',
+      new ToolError(`bad token ${MARKER}`, 'EXTERNAL_API_ERROR'),
+      { code: 'EXTERNAL_API_ERROR', message: 'Refreshing the test key failed (EXTERNAL_API_ERROR).' },
+    ],
+    [
+      'an ordinary refusal quoting a value',
+      new ToolError(`revoked ${MARKER}`, 'AUTH_INVALID'),
+      {
+        code: 'AUTH_INVALID',
+        message: expect.stringMatching(/^The provider refused the stored test key \(AUTH_INVALID\)\. STOP/u),
+      },
+    ],
+    [
+      'a public error',
+      new PublicToolError('The provider is down.', 'EXTERNAL_API_ERROR'),
+      { code: 'EXTERNAL_API_ERROR', message: 'The provider is down.' },
+    ],
+  ] as const)(
+    'should show a refresh that meets %s only as public text, keeping the credential',
+    async ([, error, shown]) => {
+      // Arrange
+      const { signIn, signInWith } = lateSignIn()
+      await signInWith('old')
+
+      // Act
+      const updating = signIn.update({}, () => Promise.reject(error), UNCANCELLED)
+
+      // Assert
+      await expect(updating).rejects.toMatchObject(shown)
+      await expect(updating).rejects.not.toThrow(MARKER)
+      expect(await signIn.credential({}, UNCANCELLED)).toBe('old')
+    }
+  )
+
+  it('should refuse to save a refreshed credential that does not read back through its schema, keeping the old one', async () => {
+    // Arrange
+    const signIn = testSignIn({ schema: z.string().min(1) })
+    await signIn.start({}, UNCANCELLED)
+
+    // Act
+    const updating = signIn.update({}, () => Promise.resolve(''), UNCANCELLED)
+
+    // Assert
+    await expect(updating).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+      message: 'The new test key does not have the shape the sign-in stores; it was not saved.',
+    })
+
+    expect(await signIn.credential({}, UNCANCELLED)).toBe('value')
+  })
+
+  it.for([
+    ['a value its schema refuses', z.string().min(1), ''],
+    ['a schema that transforms what it reads', z.string().transform((value) => `${value}!`), 'value'],
+  ] as const)('should end an attempt with %s as failed, storing nothing', async ([, schema, candidate]) => {
+    // Arrange
+    const signIn = testSignIn({ schema, acquire: () => Promise.resolve(candidate) })
+
+    // Act
+    const { attempt } = await signIn.start({}, UNCANCELLED)
+
+    // Assert
+    expect(attempt).toMatchObject({
+      phase: 'failed',
+      outcome: 'The new test key does not have the shape the sign-in stores; it was not saved.',
+    })
+
+    await expect(signIn.credential({}, UNCANCELLED)).rejects.toMatchObject({ code: 'AUTH_MISSING' })
+  })
+
+  it('should wait for an owner still recording its end, then start, instead of failing', async () => {
+    // Arrange - the owner's teardown waits at a gate after the remote cancel marked its attempt cancelled
+    const server = nextServer()
+    const gate = deferred<void>()
+
+    const owner = testSignIn(
+      {
+        acquire: (_target, ctx) =>
+          new Promise((_resolve, reject) => {
+            void ctx.pending('approve in the test')
+            ctx.signal.addEventListener('abort', () => void gate.promise.then(() => reject(new Error('ended'))))
+          }),
+      },
+      server
+    )
+
+    const { attempt } = await owner.start({}, UNCANCELLED)
+    const other = testSignIn({}, server)
+    const cancelling = other.cancel(attempt.attemptId, UNCANCELLED)
+
+    while ((await other.status({}, { attemptId: attempt.attemptId }, UNCANCELLED)).attempt?.phase !== 'cancelled') {
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+
+    // Act - a login while the owner still holds the claim; a few retry periods let it reach the wait
+    const starting = other.start({}, UNCANCELLED)
+    await sleep(LOCK_RETRY_MS * 5)
+    gate.resolve()
+    const [started] = await Promise.all([starting, cancelling])
+
+    // Assert
+    expect(started.outcome).toBe('started')
+    expect(started.attempt.attemptId).not.toBe(attempt.attemptId)
+  })
+
+  it('should record a teardown failure over the cancel that caused it', async () => {
+    // Arrange
+    const signIn = testSignIn({
+      acquire: (_target, ctx) =>
+        new Promise((_resolve, reject) => {
+          void ctx.pending('approve in the test')
+
+          ctx.signal.addEventListener('abort', () =>
+            reject(new AttemptTeardownError('fake-cli login did not stop: its process group outlived SIGKILL.'))
+          )
+        }),
+    })
+
+    const { attempt } = await signIn.start({}, UNCANCELLED)
+
+    // Act
+    const cancelled = await signIn.cancel(attempt.attemptId, UNCANCELLED)
+
+    // Assert
+    expect(cancelled).toMatchObject({
+      phase: 'failed',
+      outcome: 'fake-cli login did not stop: its process group outlived SIGKILL.',
+    })
+  })
+
+  it('should keep the watch of a start being elected when another start of the same process joins first', async () => {
+    // Arrange - another sign-in object holds claim c1; this one's c1 path is warm, so its join resolves first
+    const server = nextServer()
+    const sites = { slot: ({ slot }: { slot: string }) => slot, acquire: untilEnded }
+    const remote = testSignIn<{ slot: string }>(sites, server)
+    const local = testSignIn<{ slot: string }>(sites, server)
+    await remote.start({ slot: 'c1' }, UNCANCELLED)
+    await local.start({ slot: 'c1' }, UNCANCELLED)
+
+    // Act
+    const [elected, joined] = await Promise.all([
+      local.start({ slot: 'c2' }, UNCANCELLED),
+      local.start({ slot: 'c1' }, UNCANCELLED),
+    ])
+
+    const cancelled = await remote.cancel(elected.attempt.attemptId, UNCANCELLED)
+
+    // Assert
+    expect([elected.outcome, joined.outcome]).toStrictEqual(['started', 'joined'])
+    expect(cancelled.phase).toBe('cancelled')
+  })
+
+  it('should stop waiting for another holder’s update lock when it closes', async () => {
+    // Arrange - another sign-in object holds the slot's update lock mid-refresh
+    const server = nextServer()
+    const holder = lateSignIn(server)
+    await holder.signInWith('old')
+    const gate = deferred<void>()
+    const exchanged = deferred<void>()
+
+    const holding = holder.signIn.update(
+      {},
+      async (current) => {
+        exchanged.resolve()
+        await gate.promise
+
+        return current
+      },
+      UNCANCELLED
+    )
+
+    await exchanged.promise
+    const waiting = testSignIn({}, server)
+    // Its state is open, so the update below waits on the lock, not on opening it.
+    await waiting.status({}, {}, UNCANCELLED)
+    const updating = waiting.update({}, (current) => Promise.resolve(current), UNCANCELLED)
+    await sleep(LOCK_RETRY_MS * 2)
+
+    // Act - returns while the holder still holds
+    await waiting.close()
+    gate.resolve()
+    await holding
+
+    // Assert
+    await expect(updating).rejects.toMatchObject({ code: 'ABORTED' })
+  })
+
+  it('should start nothing for a start whose caller stopped waiting while it was queued', async () => {
+    // Arrange - the claim's files are known, and a status call waits ahead of the start for a busy state database
+    const server = nextServer()
+    const signIn = testSignIn({ acquire: untilEnded }, server)
+    const first = await signIn.start({}, UNCANCELLED)
+    await signIn.cancel(first.attempt.attemptId, UNCANCELLED)
+    const holder = new DatabaseSync(join(home.path, `.${server}`, 'sign-in', 'state.sqlite'), { timeout: 0 })
+    holder.exec('BEGIN IMMEDIATE')
+    const reading = signIn.status({}, {}, UNCANCELLED)
+    const caller = new AbortController()
+    const starting = signIn.start({}, caller.signal).catch((error: unknown) => error)
+    // One retry period: the start's election is queued behind the waiting status call by then.
+    await sleep(LOCK_RETRY_MS)
+
+    // Act
+    caller.abort()
+    holder.exec('ROLLBACK')
+    holder.close()
+    await reading
+
+    // Assert - the status call queues behind the start's election
+    expect(await starting).toMatchObject({ code: 'ABORTED' })
+    expect((await signIn.status({}, {}, UNCANCELLED)).attempt?.attemptId).toBe(first.attempt.attemptId)
+  })
+
+  it('should keep this process’s lock on the state database while it closes a watch of the state folder', async () => {
+    // Arrange - this process holds the state database's write lock through its own connection
+    const server = nextServer()
+    const store = await openSignInStore(server, UNCANCELLED)
+    onTestFinished(() => store.close())
+    const path = join(home.path, `.${server}`, 'sign-in', 'state.sqlite')
+    const holder = new DatabaseSync(path, { timeout: 0 })
+    holder.exec('BEGIN IMMEDIATE')
+
+    onTestFinished(() => {
+      holder.exec('ROLLBACK')
+      holder.close()
+    })
+
+    // Act
+    store.watch(() => undefined).close()
+
+    // Assert - another process still finds the database locked
+    const tried = execFileSync(
+      process.execPath,
+      [
+        '-e',
+        "const { DatabaseSync } = require('node:sqlite'); const db = new DatabaseSync(process.argv[1], { timeout: 0 }); " +
+          "try { db.exec('BEGIN IMMEDIATE'); console.log('acquired') } catch { console.log('busy') }",
+        path,
+      ],
+      { encoding: 'utf8' }
+    )
+
+    expect(tried.trim()).toBe('busy')
+  })
+
+  it.for(['a write-ahead log beside it', 'write-ahead log mode in its header'] as const)(
+    'should refuse a state database with %s, repairing nothing',
+    async (unsafe) => {
+      // Arrange
+      const server = nextServer()
+      const folder = join(home.path, `.${server}`, 'sign-in')
+      await mkdir(folder, { recursive: true, mode: 0o700 })
+      await chmod(join(home.path, `.${server}`), 0o700)
+      const path = join(folder, 'state.sqlite')
+
+      if (unsafe === 'a write-ahead log beside it') {
+        await writeFile(`${path}-wal`, '', { mode: 0o600 })
+      } else {
+        const db = new DatabaseSync(path)
+        db.exec('PRAGMA journal_mode = WAL')
+        db.exec('CREATE TABLE planted (x)')
+        db.close()
+        await chmod(path, 0o600)
+      }
+
+      // Act
+      const attempt = testSignIn({}, server).start({}, UNCANCELLED)
+
+      // Assert
+      await expect(attempt).rejects.toMatchObject({
+        code: 'AUTH_INVALID',
+        message: expect.stringContaining('the sign-in state runs only in rollback journal mode'),
+      })
+    }
+  )
+
+  it('should refuse a logout for a sign-in that keeps no credential', () => {
+    // Act
+    const making = (): unknown =>
+      createSignIn<NoTarget, undefined>({
+        serverInfo: { name: nextServer(), version: '0.0.0' },
+        prefix: 'db_sso',
+        label: 'AWS SSO sign-in',
+        schema: null,
+        slot: () => 'sso',
+        acquire: () => Promise.resolve(undefined),
+        verify: () => Promise.resolve(null),
+        check: () => Promise.resolve(null),
+        revoke: () => 'Sign out with aws sso logout.',
+      })
+
+    // Assert
+    expect(making).toThrow('The AWS SSO sign-in keeps no credential (schema null), so it has no logout')
   })
 })
