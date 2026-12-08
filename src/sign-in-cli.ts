@@ -18,10 +18,10 @@ import { AttemptTeardownError, BROWSER_COMMAND, BROWSER_OPEN_TIMEOUT_MS, type IA
 // stops the group, and the attempt ends once the group is gone or its teardown failure is recorded. When the owner
 // process dies, however it dies (SIGKILL included), the pipe closes and the guard kills the whole group on its own
 // schedule; a cancel returns, and a new attempt of the claim starts, only once the operating system says that recorded
-// group is gone, or, for a cancel, once its teardown failure is recorded. That establishes that the CLI no longer runs
-// (a group that outlived SIGKILL is reported, and blocks new attempts). It does not establish what the CLI left in its
-// own cache: a CLI stopped mid-write can leave it partial or unreadable, and the kit neither checks nor restores it. What
-// the CLI prints is never kept or shown, since it can carry its device code or URL.
+// group is gone, or, for a cancel, with the failure of an attempt that had already failed. A success establishes that
+// the CLI no longer runs (a group that outlived SIGKILL is reported, and blocks new attempts). It does not establish
+// what the CLI left in its own cache: a CLI stopped mid-write can leave it partial or unreadable, and the kit neither
+// checks nor restores it. What the CLI prints is never kept or shown, since it can carry its device code or URL.
 
 const OPENED = 'mcp-kit-browser-opened'
 const FAILED = 'mcp-kit-browser-failed'
