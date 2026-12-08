@@ -160,6 +160,18 @@ const nextServer = (): string => {
 const started = async (child: IChild): Promise<IStartResult> =>
   (await child.next((event) => 'started' in event)).started as IStartResult
 
+// Whether pgrep or pkill matched a process whose command line holds `pattern`: their exit status is 0 for a match and
+// 1 for none (pgrep(1)); any other status, or no status, is a failed lookup and throws.
+const matchProcesses = (program: 'pgrep' | 'pkill', args: readonly string[], pattern: string): boolean => {
+  const { status, error } = spawnSync(program, [...args, '-f', pattern])
+
+  if (status !== 0 && status !== 1) {
+    throw new Error(`${program} failed (status ${String(status)}): ${String(error)}`)
+  }
+
+  return status === 0
+}
+
 // A fake CLI and platform opener in a work folder, for a child's CLI sign-in.
 const cliWork = async (
   script = FAKE_CLI
@@ -173,9 +185,8 @@ const cliWork = async (
   }
 
   execFileSync('mkfifo', [join(work, 'fifo')])
-  // Stops whatever of this work folder's CLI and guard still runs, even when a regression left them behind; pkill
-  // exits 1 when nothing matched.
-  onTestFinished(() => void spawnSync('pkill', ['-KILL', '-f', join(work, 'cli')]))
+  // Stops whatever of this work folder's CLI and guard still runs, even when a regression left them behind.
+  onTestFinished(() => void matchProcesses('pkill', ['-KILL'], join(work, 'cli')))
 
   return {
     env: { CHILD_CLI: join(work, 'cli'), CHILD_PATH: `${join(work, 'bin')}:/usr/bin:/bin`, CHILD_WORK: work },
@@ -404,7 +415,7 @@ describe('[sign-in] Attempts - across processes', () => {
     const cli = await cliWork()
     const owner = spawnChild('cli', server, { ...cli.env, CHILD_HOLD_STATE: '1' })
     await owner.next((event) => event.holding === true)
-    const isGuardRunning = (): boolean => spawnSync('pgrep', ['-f', join(cli.work, 'cli')]).status === 0
+    const isGuardRunning = (): boolean => matchProcesses('pgrep', [], join(cli.work, 'cli'))
 
     while (!isGuardRunning()) {
       await sleep(GROUP_POLL_MS)

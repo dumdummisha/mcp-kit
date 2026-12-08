@@ -56,22 +56,29 @@ const holdPort = async (ctx: IAttemptContext): Promise<string> => {
 }
 
 const runCli = async (ctx: IAttemptContext): Promise<string> => {
-  // With CHILD_HOLD_STATE, this process holds the state database through a connection of its own, so the attempt's
-  // record of the CLI's group waits behind it and is never made.
-  if (process.env.CHILD_HOLD_STATE !== undefined) {
-    new DatabaseSync(join(folder, 'state.sqlite'), { timeout: 0 }).exec('BEGIN IMMEDIATE')
-    say({ holding: true })
-  }
+  // With CHILD_HOLD_STATE, this process holds the state database through a connection of its own, kept referenced
+  // until the CLI's run ends, so the attempt's record of the CLI's group waits behind it and is never made.
+  const holder =
+    process.env.CHILD_HOLD_STATE === undefined ? null : new DatabaseSync(join(folder, 'state.sqlite'), { timeout: 0 })
 
-  await runSignInCli(ctx, {
-    command: process.env.CHILD_CLI ?? '',
-    args: ['sso', 'login'],
-    env: { PATH: process.env.CHILD_PATH ?? '', WORK: process.env.CHILD_WORK ?? '' },
-    label: 'fake-cli login',
-    approve: 'approve in the test',
-    // The kit's own grace for the groups it ends; it also bounds the wait for the group to be gone after SIGKILL.
-    killGraceMs: KILL_GRACE_MS,
-  })
+  try {
+    if (holder !== null) {
+      holder.exec('BEGIN IMMEDIATE')
+      say({ holding: true })
+    }
+
+    await runSignInCli(ctx, {
+      command: process.env.CHILD_CLI ?? '',
+      args: ['sso', 'login'],
+      env: { PATH: process.env.CHILD_PATH ?? '', WORK: process.env.CHILD_WORK ?? '' },
+      label: 'fake-cli login',
+      approve: 'approve in the test',
+      // The kit's own grace for the groups it ends; it also bounds the wait for the group to be gone after SIGKILL.
+      killGraceMs: KILL_GRACE_MS,
+    })
+  } finally {
+    holder?.close()
+  }
 
   return 'approved'
 }
