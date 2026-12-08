@@ -1,4 +1,6 @@
+import { runInThisContext } from 'node:vm';
 import { BROWSER_COMMAND } from '../browser-login.js';
+import { SEAL_SOURCE } from '../secret-page.js';
 import { installExecFileFake } from './exec-file-fakes.js';
 // Whether a fake browser is installed and not yet restored. One at a time: two would both answer the browser command,
 // and only the first would ever be asked.
@@ -73,4 +75,22 @@ export const mockGoogleBrowser = (onCleanup, mode = 'success') => {
         callback(error, stdout, stderr);
     }));
     return { opened, finished };
+};
+// The secret page as a browser holds it once loaded: its sealing and where it posts.
+export const readSecretPage = (html) => {
+    const config = /const config = (\{.*\})\n/u.exec(html)?.[1];
+    if (config === undefined) {
+        throw new Error('Not a secret page: it holds no config');
+    }
+    const parsed = JSON.parse(config);
+    const seal = runInThisContext(`(${SEAL_SOURCE.replace('const seal = ', '')})`);
+    return { url: parsed.url, seal: (secret) => seal(parsed, secret) };
+};
+// Does what the person and the page do: seals the secret and posts the envelope, to the page's listener or to `url`, as
+// the page's fetch sends it (a text/plain body). Returns the HTTP status and the envelope sent.
+export const submitSecretPage = async (html, secret, url) => {
+    const page = readSecretPage(html);
+    const envelope = await page.seal(secret);
+    const response = await fetch(url ?? page.url, { method: 'POST', body: JSON.stringify(envelope) });
+    return { status: response.status, envelope };
 };

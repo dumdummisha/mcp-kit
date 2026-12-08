@@ -1,4 +1,4 @@
-export { mockGoogleBrowser, mockOpeningBrowser } from './browsers.js';
+export { mockGoogleBrowser, mockOpeningBrowser, readSecretPage, submitSecretPage, } from './browsers.js';
 export { admitExecutable } from './executable.js';
 export { connectInMemory } from './in-memory.js';
 export { boundPort, listenSilently } from './listeners.js';

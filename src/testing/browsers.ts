@@ -1,6 +1,8 @@
 import childProcess, { type ExecFileException, type ExecFileOptionsWithStringEncoding } from 'node:child_process'
+import { runInThisContext } from 'node:vm'
 
 import { BROWSER_COMMAND } from '../browser-login.js'
+import { SEAL_SOURCE } from '../secret-page.js'
 import { installExecFileFake } from './exec-file-fakes.js'
 import { type CleanupRegistrar } from './in-memory.js'
 
@@ -122,4 +124,48 @@ export const mockGoogleBrowser = (
   )
 
   return { opened, finished }
+}
+
+export interface ISecretEnvelope {
+  readonly attempt: string
+  readonly iv: string
+  readonly ciphertext: string
+}
+
+export interface ISecretPage {
+  // Where the page posts its envelope.
+  readonly url: string
+  // Encrypts a secret as the page's own script does in the browser, with Node's Web Crypto.
+  readonly seal: (secret: string) => Promise<ISecretEnvelope>
+}
+
+// The secret page as a browser holds it once loaded: its sealing and where it posts.
+export const readSecretPage = (html: string): ISecretPage => {
+  const config = /const config = (\{.*\})\n/u.exec(html)?.[1]
+
+  if (config === undefined) {
+    throw new Error('Not a secret page: it holds no config')
+  }
+
+  const parsed = JSON.parse(config) as { url: string }
+  const seal = runInThisContext(`(${SEAL_SOURCE.replace('const seal = ', '')})`) as (
+    page: unknown,
+    secret: string
+  ) => Promise<ISecretEnvelope>
+
+  return { url: parsed.url, seal: (secret) => seal(parsed, secret) }
+}
+
+// Does what the person and the page do: seals the secret and posts the envelope, to the page's listener or to `url`, as
+// the page's fetch sends it (a text/plain body). Returns the HTTP status and the envelope sent.
+export const submitSecretPage = async (
+  html: string,
+  secret: string,
+  url?: string
+): Promise<{ readonly status: number; readonly envelope: ISecretEnvelope }> => {
+  const page = readSecretPage(html)
+  const envelope = await page.seal(secret)
+  const response = await fetch(url ?? page.url, { method: 'POST', body: JSON.stringify(envelope) })
+
+  return { status: response.status, envelope }
 }

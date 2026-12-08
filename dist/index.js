@@ -20,6 +20,7 @@ export { LineRedactor, PRIVATE_KEY_WITHHELD, REDACTED, redactError, redactText, 
 export { errorResult, fitted, MAX_LINE_BYTES, stamp, textResult } from './results.js';
 export { runCli, SERVE_OPTIONS, serveOverStdio, } from './serve.js';
 export { createKeySignIn, loginCommand, } from './key-sign-in.js';
+export { secretPage } from './secret-page.js';
 export { createSignIn, NO_TARGET, SignInRequiredError, storedSignIn, } from './sign-in.js';
 export { loadServedSkills, skillsDirectory } from './skills.js';
 export { assertMigrationsNumbered, assertSupportedSchema, migrateSqlite, rollBackOpenTransaction, } from './sqlite-migrations.js';

@@ -1,4 +1,4 @@
-export { type IGoogleBrowser, mockGoogleBrowser, mockOpeningBrowser } from './browsers.js';
+export { type IGoogleBrowser, type ISecretEnvelope, type ISecretPage, mockGoogleBrowser, mockOpeningBrowser, readSecretPage, submitSecretPage, } from './browsers.js';
 export { admitExecutable } from './executable.js';
 export { type CleanupRegistrar, connectInMemory, type IInMemoryOptions } from './in-memory.js';
 export { boundPort, type ISilentListener, listenSilently } from './listeners.js';

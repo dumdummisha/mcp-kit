@@ -102,6 +102,7 @@ export {
   type IKeySignInOptions,
   loginCommand,
 } from './key-sign-in.js'
+export { type ISecretPageOptions, secretPage } from './secret-page.js'
 export {
   type AttemptPhase,
   type AuthErrorCode,
