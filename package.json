@@ -1,6 +1,6 @@
 {
   "name": "@dumdummisha/mcp-kit",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Shared library and repository template for standalone stdio MCP servers on protocol 2026-07-28",
   "license": "MIT",
   "type": "module",
