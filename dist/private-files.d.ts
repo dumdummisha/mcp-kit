@@ -18,3 +18,4 @@ export declare const readPrivateFile: (path: string, options: IPrivateFileOption
 export declare const writePrivateFile: (path: string, content: string, options: IPrivateFileOptions) => Promise<UnsafePrivateFileError | null>;
 export declare const createPrivateFile: (path: string, content: string, options: IPrivateFileOptions) => Promise<string>;
 export declare const ensurePrivateDirectory: (directory: string, options: IPrivateFileOptions) => Promise<void>;
+export declare const assertPrivateIfPresent: (path: string, options: IPrivateFileOptions) => Promise<void>;

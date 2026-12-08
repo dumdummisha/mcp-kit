@@ -1,6 +1,6 @@
 export { browserConsent, type IConsentCode, type IConsentOptions, type IConsentRequest } from './browser-consent.js'
 export { readJsonConfig } from './config-file.js'
-export { ERROR_CODES, type ErrorCode, errorMessage, hasErrorCode, ToolError } from './errors.js'
+export { ERROR_CODES, type ErrorCode, errorMessage, hasErrorCode, PublicToolError, ToolError } from './errors.js'
 export { fillTemplate, formatBytes, shownPath, sleep } from './format.js'
 export {
   exchangeGoogleCode,
@@ -42,6 +42,7 @@ export {
   runModelPrompt,
 } from './model-prompt.js'
 export {
+  assertPrivateIfPresent,
   createPrivateFile,
   ensurePrivateDirectory,
   type IPrivateFileOptions,

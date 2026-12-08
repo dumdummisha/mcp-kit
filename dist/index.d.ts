@@ -1,6 +1,6 @@
 export { browserConsent, type IConsentCode, type IConsentOptions, type IConsentRequest } from './browser-consent.js';
 export { readJsonConfig } from './config-file.js';
-export { ERROR_CODES, type ErrorCode, errorMessage, hasErrorCode, ToolError } from './errors.js';
+export { ERROR_CODES, type ErrorCode, errorMessage, hasErrorCode, PublicToolError, ToolError } from './errors.js';
 export { fillTemplate, formatBytes, shownPath, sleep } from './format.js';
 export { exchangeGoogleCode, GOOGLE_AUTH_URL, GOOGLE_CALLBACK_PATH, GOOGLE_TOKEN_TIMEOUT_MS, GOOGLE_TOKEN_URL, googleAuthorizationUrl, GoogleClientSchema, GoogleGrantSchema, type IGoogleClient, type IGoogleGrant, refreshGoogleToken, requireGoogleClient, signInWithGoogle, } from './google-oauth.js';
 export { fetchWithDeadline, type IDeadline, readErrorJson, statusErrorCode } from './http.js';
@@ -12,7 +12,7 @@ export { Logger } from './logger.js';
 export { MarkdownBuilder } from './markdown.js';
 export { firstVideoStream, type IMediaProbe, probeMedia } from './media-probe.js';
 export { CLAUDE_HOOKS_OFF_SETTINGS, CLAUDE_MEMORY_OFF_ENV, type IModelPromptRequest, isClaudeModel, runModelPrompt, } from './model-prompt.js';
-export { createPrivateFile, ensurePrivateDirectory, type IPrivateFileOptions, type IRefusedObject, PRIVATE_DIRECTORY_MODE, PRIVATE_FILE_MODE, readPrivateFile, stateDirectory, UnsafePrivateFileError, writePrivateFile, } from './private-files.js';
+export { assertPrivateIfPresent, createPrivateFile, ensurePrivateDirectory, type IPrivateFileOptions, type IRefusedObject, PRIVATE_DIRECTORY_MODE, PRIVATE_FILE_MODE, readPrivateFile, stateDirectory, UnsafePrivateFileError, writePrivateFile, } from './private-files.js';
 export { confirmGroupEnded, GROUP_POLL_MS, type IGroupExit, type IGroupLeader, type IGroupProcess, type IGroupSpawn, KILL_GRACE_MS, skipKillGrace, spawnGroup, type StopReason, terminateGroup, } from './process-group.js';
 export { progressOf } from './progress.js';
 export { LineRedactor, PRIVATE_KEY_WITHHELD, REDACTED, redactError, redactText, SECRET_PATTERNS, type StreamEnd, } from './redaction.js';

@@ -1,6 +1,6 @@
 export { browserConsent } from './browser-consent.js';
 export { readJsonConfig } from './config-file.js';
-export { ERROR_CODES, errorMessage, hasErrorCode, ToolError } from './errors.js';
+export { ERROR_CODES, errorMessage, hasErrorCode, PublicToolError, ToolError } from './errors.js';
 export { fillTemplate, formatBytes, shownPath, sleep } from './format.js';
 export { exchangeGoogleCode, GOOGLE_AUTH_URL, GOOGLE_CALLBACK_PATH, GOOGLE_TOKEN_TIMEOUT_MS, GOOGLE_TOKEN_URL, googleAuthorizationUrl, GoogleClientSchema, GoogleGrantSchema, refreshGoogleToken, requireGoogleClient, signInWithGoogle, } from './google-oauth.js';
 export { fetchWithDeadline, readErrorJson, statusErrorCode } from './http.js';
@@ -12,7 +12,7 @@ export { Logger } from './logger.js';
 export { MarkdownBuilder } from './markdown.js';
 export { firstVideoStream, probeMedia } from './media-probe.js';
 export { CLAUDE_HOOKS_OFF_SETTINGS, CLAUDE_MEMORY_OFF_ENV, isClaudeModel, runModelPrompt, } from './model-prompt.js';
-export { createPrivateFile, ensurePrivateDirectory, PRIVATE_DIRECTORY_MODE, PRIVATE_FILE_MODE, readPrivateFile, stateDirectory, UnsafePrivateFileError, writePrivateFile, } from './private-files.js';
+export { assertPrivateIfPresent, createPrivateFile, ensurePrivateDirectory, PRIVATE_DIRECTORY_MODE, PRIVATE_FILE_MODE, readPrivateFile, stateDirectory, UnsafePrivateFileError, writePrivateFile, } from './private-files.js';
 export { confirmGroupEnded, GROUP_POLL_MS, KILL_GRACE_MS, skipKillGrace, spawnGroup, terminateGroup, } from './process-group.js';
 export { progressOf } from './progress.js';
 export { LineRedactor, PRIVATE_KEY_WITHHELD, REDACTED, redactError, redactText, SECRET_PATTERNS, } from './redaction.js';
