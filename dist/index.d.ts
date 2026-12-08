@@ -22,6 +22,7 @@ export { type ICliCommandWithArguments, type ICliOptions, type IServeOptions, ru
 export { createKeySignIn, type IKeyInput, type IKeyOutput, type IKeySignIn, type IKeySignInOptions, loginCommand, } from './key-sign-in.js';
 export { type ISecretPageOptions, secretPage } from './secret-page.js';
 export { type AttemptPhase, type AuthErrorCode, BROWSER_COMMAND, createSignIn, type IAttemptContext, type IAttemptView, type ICredentialCheck, type ISignIn, type ISignInOptions, type ISignInStatus, type IStartResult, type IStoredSignIn, type IStoredSignInOptions, NO_TARGET, type NoTarget, SignInRequiredError, storedSignIn, } from './sign-in.js';
+export { type ISignInCliOptions, runSignInCli } from './sign-in-cli.js';
 export { loadServedSkills, skillsDirectory } from './skills.js';
 export { assertMigrationsNumbered, assertSupportedSchema, type ISqliteMigration, migrateSqlite, rollBackOpenTransaction, } from './sqlite-migrations.js';
 export { type IRunSubprocessOptions, type ISubprocessResult, runSubprocess, stderrDetail } from './subprocess.js';

@@ -22,6 +22,7 @@ export { runCli, SERVE_OPTIONS, serveOverStdio, } from './serve.js';
 export { createKeySignIn, loginCommand, } from './key-sign-in.js';
 export { secretPage } from './secret-page.js';
 export { BROWSER_COMMAND, createSignIn, NO_TARGET, SignInRequiredError, storedSignIn, } from './sign-in.js';
+export { runSignInCli } from './sign-in-cli.js';
 export { loadServedSkills, skillsDirectory } from './skills.js';
 export { assertMigrationsNumbered, assertSupportedSchema, migrateSqlite, rollBackOpenTransaction, } from './sqlite-migrations.js';
 export { runSubprocess, stderrDetail } from './subprocess.js';

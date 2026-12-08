@@ -114,6 +114,7 @@ export {
   SignInRequiredError,
   storedSignIn,
 } from './sign-in.js'
+export { type ISignInCliOptions, runSignInCli } from './sign-in-cli.js'
 export { loadServedSkills, skillsDirectory } from './skills.js'
 export {
   assertMigrationsNumbered,
