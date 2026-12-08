@@ -85,14 +85,6 @@ export {
   SERVE_OPTIONS,
   serveOverStdio,
 } from './serve.js'
-export {
-  createKeySignIn,
-  type IKeyInput,
-  type IKeyOutput,
-  type IKeySignIn,
-  type IKeySignInOptions,
-  loginCommand,
-} from './key-sign-in.js'
 export { type ISecretPageOptions, secretPage } from './secret-page.js'
 export {
   type AttemptPhase,

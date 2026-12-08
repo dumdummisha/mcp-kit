@@ -11,7 +11,6 @@ import { runSubprocess } from '../src/subprocess.js'
 import { mockGoogleBrowser, mockOpeningBrowser } from '../src/testing/browsers.js'
 import { createCliStubs, SHORT_VIDEO_FFPROBE } from '../src/testing/media-cli-stubs.js'
 import { admitExecutable } from '../src/testing/executable.js'
-import { ownStart } from '../src/testing/owned-start.js'
 import { isProcessRunning, writeUnspawnableProgram } from '../src/testing/process-fixture.js'
 
 // Far longer than `true` or `/bin/ls` take to run, so only a hung process meets it.
@@ -315,37 +314,5 @@ describe('[testing] fakes of execFile', () => {
     expect(ran.exitCode).toBe(1)
     expect(unhandled).toStrictEqual([])
     await expect(browser.finished).rejects.toThrow()
-  })
-})
-
-describe('[testing] ownStart', () => {
-  it('should fail the wait for the browser at once when the start settles before saying it opened', async () => {
-    // Act
-    const start = ownStart(onTestFinished, () => Promise.reject(new Error('no client file')))
-
-    // Assert
-    await expect(start.opened).rejects.toThrow('The start failed before it said it opened the browser: no client file')
-    await expect(start.result).rejects.toThrow('no client file')
-  })
-
-  it('should abort the start in its cleanup when the test ends without stopping it', async () => {
-    // Arrange
-    let seen: AbortSignal | undefined
-    const cleanups: (() => Promise<void>)[] = []
-
-    ownStart(
-      (cleanup) => cleanups.push(cleanup),
-      (signal) => {
-        seen = signal
-
-        return new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(new Error('aborted'))))
-      }
-    )
-
-    // Act
-    await Promise.all(cleanups.map((cleanup) => cleanup()))
-
-    // Assert
-    expect(seen?.aborted).toBe(true)
   })
 })

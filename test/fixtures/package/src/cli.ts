@@ -7,20 +7,38 @@ import { z } from 'zod'
 
 // The smoke test replaces KIT_SOURCE with the absolute path of the kit's src/index.js before it builds the fixture.
 import {
-  createKeySignIn,
   fitted,
   KILL_GRACE_MS,
   loadServedSkills,
+  NO_TARGET,
+  registerSignInTools,
   runCli,
+  secretPage,
   serveOverStdio,
   skillsDirectory,
   spawnGroup,
+  storedSignIn,
   textResult,
 } from 'KIT_SOURCE'
 
 const SERVER_INFO = { name: 'misha-fixture', version: '0.0.0' }
 const TOO_LARGE = (): string => 'The result is too large.'
-const signIn = createKeySignIn({ serverName: 'misha-fixture', keyLabel: 'Fixture API key', fileName: 'api-key' })
+// Any key that is not "refused" signs in, as the fixture's own account.
+const signIn = storedSignIn({
+  serverInfo: SERVER_INFO,
+  prefix: 'fixture',
+  slot: 'api-key',
+  label: 'Fixture API key',
+  acquire: secretPage({ label: 'Fixture API key', issuerPage: 'https://fixture.example/keys' }),
+  verify: async (key) => {
+    if (key === 'refused') {
+      throw new Error('the fixture refuses this key')
+    }
+
+    return 'fixture-account'
+  },
+  revoke: 'Revoke the key at https://fixture.example/keys.',
+})
 // setTimeout's largest delay: the deaf group lives as long as the server.
 const SERVER_LIFETIME_MS = 2 ** 31 - 1
 
@@ -70,7 +88,7 @@ await runCli({
           'fixture_key_length',
           { description: 'Length of the stored key.', inputSchema: z.object({}), annotations: { readOnlyHint: true } },
           fitted(SERVER_INFO, TOO_LARGE, async (_args, ctx) =>
-            textResult({ length: (await signIn.readKey(ctx.mcpReq.signal)).length })
+            textResult({ length: (await signIn.read(ctx.mcpReq.signal)).length })
           )
         )
 
@@ -83,6 +101,7 @@ await runCli({
           )
         }
 
+        registerSignInTools(server, signIn, NO_TARGET)
         skills?.attach(server)
 
         return server
@@ -95,6 +114,7 @@ await runCli({
             throw new Error('the fixture could not release its resources')
           }
 
+          await signIn.close()
           group?.stop('release')
           await group?.closed
           appendFileSync(join(process.env.HOME ?? '', 'closed'), 'closed\n')
@@ -102,5 +122,4 @@ await runCli({
       }
     )
   },
-  commands: { login: () => signIn.login() },
 })
