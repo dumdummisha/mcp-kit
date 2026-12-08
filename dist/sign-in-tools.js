@@ -62,7 +62,8 @@ export const registerSignInTools = (server, signIn, target) => {
     server.registerTool(status, {
         title: `Sign-in status: ${label}`,
         description: `Report the ${label} attempt (the one asked for, or the target's latest) as starting, pending, signed_in, ` +
-            'refused, cancelled, interrupted, failed or superseded, from local state alone. With checkCredential it also ' +
+            'refused, cancelled, interrupted or failed (with supersededBy once a newer attempt replaced it), from local ' +
+            'state alone. With checkCredential it also ' +
             'checks with the provider whether the stored credential works now (works, missing, expired, refused, or ' +
             'unknown when the provider cannot be reached). Opens no browser.',
         inputSchema: target.extend(STATUS_QUERY.shape),
@@ -75,8 +76,11 @@ export const registerSignInTools = (server, signIn, target) => {
     }));
     server.registerTool(cancel, {
         title: `Cancel sign-in: ${label}`,
-        description: `End a ${label} attempt from any client: the process that owns it closes its listener and ends its CLI. ` +
-            'The stored credential stays as it was.',
+        description: `End a ${label} attempt from any client. It returns once the process that owns it has closed its listener ` +
+            'and stopped any CLI it ran, or once that process is dead and the CLI no longer runs; a CLI that could not be ' +
+            'stopped is reported as failed. A credential this server stores stays as it was. What a CLI had already ' +
+            'written to its own cache stays too, and a CLI stopped mid-write can leave that cache partial: this tool does ' +
+            'not check or restore it.',
         inputSchema: z.object({ attemptId: ATTEMPT_ID }),
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     }, fitted(serverInfo, tooLarge, async ({ attemptId }, ctx) => textResult(await signIn.cancel(attemptId, ctx.mcpReq.signal))));

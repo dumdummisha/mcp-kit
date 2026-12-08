@@ -22,6 +22,7 @@ declare const AttemptRowSchema: z.ZodObject<{
     approve: z.ZodNullable<z.ZodString>;
     outcome: z.ZodNullable<z.ZodString>;
     identity: z.ZodNullable<z.ZodString>;
+    process_group: z.ZodNullable<z.ZodNumber>;
 }, z.core.$strip>;
 export type IAttempt = z.infer<typeof AttemptRowSchema>;
 declare const CredentialRowSchema: z.ZodObject<{
@@ -55,9 +56,10 @@ export interface ISignInStore {
     readonly released: (claim: string, attemptId: string, signal: AbortSignal) => Promise<boolean>;
     readonly find: (id: string, signal?: AbortSignal) => Promise<IAttempt | null>;
     readonly latest: (claim: string, slot?: string, signal?: AbortSignal) => Promise<IAttempt | null>;
-    readonly pending: (attempt: IAttempt, approve: string) => Promise<boolean>;
+    readonly pending: (attempt: IAttempt, approve: string, signal?: AbortSignal) => Promise<boolean>;
+    readonly recordProcessGroup: (attempt: IAttempt, group: number) => Promise<boolean>;
     readonly settle: (attempt: IAttempt, phase: StoredPhase, outcome: string) => Promise<boolean>;
-    readonly finish: (attempt: IAttempt, end: AttemptEnd, lock: ILock) => Promise<void>;
+    readonly finish: (attempt: IAttempt, end: AttemptEnd | (() => AttemptEnd), lock: ILock) => Promise<void>;
     readonly cancel: (id: string, outcome: string, signal: AbortSignal) => Promise<IAttempt | null>;
     readonly logout: (slot: string, signal: AbortSignal) => Promise<boolean>;
     readonly read: (slot: string, signal: AbortSignal) => Promise<IStoredCredential | null>;

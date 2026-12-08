@@ -12,18 +12,21 @@ import { AttemptTeardownError, BROWSER_COMMAND, BROWSER_OPEN_TIMEOUT_MS } from '
 //
 // The CLI runs under a guard script that leads its process group and holds a pipe from the owner process. A cancel or a
 // shutdown stops the group, and the attempt ends only once the group is gone or its teardown failure is recorded. When
-// the owner process dies, however it dies (SIGKILL included), the pipe closes and the guard kills the whole group: that
-// happens right after the operating system releases the owner's claim, so a new attempt can begin a moment before the
-// old CLI is gone. The kit does not fence the CLI's own cache (it takes no lock of ours), and a write the CLI made before
-// it was stopped stays. What the CLI prints is never kept or shown, since it can carry its device code or URL.
+// the owner process dies, however it dies (SIGKILL included), the pipe closes and the guard kills the whole group, on
+// its own schedule after the operating system released the owner's claim. So the attempt records the group right after
+// the spawn, before it publishes what to approve: a cancel returns, and a new attempt of the claim starts, only once the
+// operating system says that group is gone. That establishes that the CLI no longer runs. It does not establish what the
+// CLI left in its own cache: a CLI stopped mid-write can leave it partial or unreadable, and the kit neither checks nor
+// restores it. What the CLI prints is never kept or shown, since it can carry its device code or URL.
 const OPENED = 'mcp-kit-browser-opened';
 const FAILED = 'mcp-kit-browser-failed';
 // The opener runs as the CLI's BROWSER program, so it needs execute permission: the user's only.
 const OPENER_MODE = 0o700;
 // The owner's pipe moves to fd 3, since a non-interactive shell gives a background job /dev/null for stdin (POSIX); the
 // CLI runs in the background without it, a watcher holding no other pipe of the owner's kills the whole group once the
-// pipe reaches its end, and the CLI's own status is the guard's.
-const GUARD = 'exec 3<&0\n"$@" 3<&- &\ncli=$!\n(cat <&3; kill -KILL 0) >/dev/null 2>&1 &\nwait "$cli"\n';
+// pipe reaches its end, and the CLI's own status is the guard's. The watcher ignores SIGTERM (its cat inherits that), so
+// the stop's SIGTERM to the group leaves it watching through the grace, until SIGKILL.
+const GUARD = 'exec 3<&0\n"$@" 3<&- &\ncli=$!\n(trap \'\' TERM; cat <&3; kill -KILL 0) >/dev/null 2>&1 &\nwait "$cli"\n';
 // A marker line is at most the longer marker; a longer line is no marker, so no more of it is kept.
 const MAX_MARKER_LENGTH = Math.max(OPENED.length, FAILED.length);
 export const runSignInCli = async (ctx, { command, args, env, label, approve, killGraceMs }) => {
@@ -54,15 +57,33 @@ export const runSignInCli = async (ctx, { command, args, env, label, approve, ki
         failure ??= error;
         group.stop('release');
     };
+    // The opening stage: it ends when the browser opened and that is recorded, when its bound passes, or when the CLI
+    // exits. A publication still waiting for the state then writes nothing, so no stopped CLI is announced as pending.
+    const stage = new AbortController();
     // Only opening the browser, and recording that it opened, is bounded; how long the human takes to approve is not.
-    const opening = setTimeout(() => fail(new PublicToolError(`${label} did not open the browser within ${BROWSER_OPEN_TIMEOUT_MS / 1000} s.`, 'TIMEOUT')), BROWSER_OPEN_TIMEOUT_MS);
+    const opening = setTimeout(() => {
+        stage.abort();
+        fail(new PublicToolError(`${label} did not open the browser within ${BROWSER_OPEN_TIMEOUT_MS / 1000} s.`, 'TIMEOUT'));
+    }, BROWSER_OPEN_TIMEOUT_MS);
+    const { pid } = group.child;
+    // Recorded before anything is published, so no successor starts while this CLI may still run.
+    const recorded = pid === undefined
+        ? Promise.resolve()
+        : ctx.recordProcessGroup(pid).catch(() => {
+            fail(new PublicToolError(`${label} started, but the attempt could not record its process.`, 'INTERNAL_ERROR'));
+        });
     group.child.stdout?.setEncoding('utf8').on('data', (chunk) => {
         const lines = (partial + chunk).split('\n');
         partial = (lines.pop() ?? '').slice(0, MAX_MARKER_LENGTH + 1);
         if (lines.includes(OPENED) && publishing === null) {
-            publishing = ctx.pending(approve).then(() => clearTimeout(opening), () => {
+            publishing = recorded
+                .then(() => (failure === null ? ctx.pending(approve, stage.signal) : undefined))
+                .then(() => clearTimeout(opening), () => {
                 clearTimeout(opening);
-                fail(new PublicToolError(`${label} opened the browser, but the attempt could not record it.`, 'INTERNAL_ERROR'));
+                // Ended by the bound or the CLI's exit, whose own outcome stands; any other failure is the recording's.
+                if (!stage.signal.aborted) {
+                    fail(new PublicToolError(`${label} opened the browser, but the attempt could not record it.`, 'INTERNAL_ERROR'));
+                }
             });
         }
         if (lines.includes(FAILED)) {
@@ -75,7 +96,11 @@ export const runSignInCli = async (ctx, { command, args, env, label, approve, ki
         .catch((error) => {
         throw error instanceof ToolError ? new AttemptTeardownError(`${label} did not stop: ${error.message}`) : error;
     })
-        .finally(() => clearTimeout(opening));
+        .finally(() => {
+        clearTimeout(opening);
+        stage.abort();
+    });
+    await recorded;
     await publishing;
     if (exit.stopReason === 'abort') {
         throw new PublicToolError(`${label} was cancelled.`, 'ABORTED');

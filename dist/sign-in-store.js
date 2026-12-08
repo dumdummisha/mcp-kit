@@ -4,7 +4,7 @@ import { lstat, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { hasErrorCode, ToolError } from './errors.js';
+import { hasErrorCode, PublicToolError, ToolError } from './errors.js';
 import { sleep } from './format.js';
 import { assertPrivateIfPresent, ensurePrivateDirectory, PRIVATE_FILE_MODE, stateDirectory, UnsafePrivateFileError, } from './private-files.js';
 import { migrateSqlite, rollBackOpenTransaction } from './sqlite-migrations.js';
@@ -51,6 +51,9 @@ const AttemptRowSchema = z.object({
     approve: z.string().nullable(),
     outcome: z.string().nullable(),
     identity: z.string().nullable(),
+    // The process group of an external program the attempt ran (a CLI) that can outlive its owner, until the owner saw it
+    // end; null when there is none or it ended.
+    process_group: z.number().nullable(),
 });
 const CredentialRowSchema = z.object({ value: z.string(), attempt: z.string(), version: z.number() });
 const MIGRATIONS = [
@@ -77,6 +80,7 @@ const MIGRATIONS = [
       );
     `,
     },
+    { version: 2, sql: 'ALTER TABLE attempts ADD COLUMN process_group INTEGER;' },
 ];
 // The write only an attempt that is still live and still the newest of its claim may make: the generation check and the
 // write run in one statement, inside the caller's transaction.
@@ -207,6 +211,13 @@ export const openSignInStore = async (scope, signal) => {
                     const holder = latestIn(claim);
                     return holder !== null && isLivePhase(holder.phase) ? { holder } : null;
                 }
+                const running = runningGroup(latestIn(claim));
+                // The lock says the previous owner is gone, not that the program it ran is: a dead owner's CLI is killed by its
+                // guard on its own schedule, and may still be writing the cache a new attempt would use.
+                if (running !== null) {
+                    throw new PublicToolError(`The previous sign-in's CLI (process group ${running}) has not ended, so it may still be writing its ` +
+                        'cache; nothing was started. Call the login again once it has ended.', 'EXTERNAL_API_ERROR');
+                }
                 interruptLive(claim);
                 const { next } = z
                     .object({ next: z.number() })
@@ -245,6 +256,9 @@ export const openSignInStore = async (scope, signal) => {
         released: async (claim, attemptId, signal) => {
             const path = await prepare(`${claim}.owner.lock`);
             return transaction(() => {
+                if (runningGroup(findIn(attemptId)) !== null) {
+                    return false;
+                }
                 if (latestIn(claim)?.id !== attemptId) {
                     return true;
                 }
@@ -255,11 +269,18 @@ export const openSignInStore = async (scope, signal) => {
         },
         find: (id, signal) => transaction(() => findIn(id), signal),
         latest: (claim, slot, signal) => transaction(() => latestIn(claim, slot), signal),
-        pending: (attempt, approve) => transaction(() => fenced(attempt, "phase = 'pending', approve = :approve", { approve })),
+        pending: (attempt, approve, signal) => transaction(() => fenced(attempt, "phase = 'pending', approve = :approve", { approve }), signal),
+        recordProcessGroup: (attempt, group) => transaction(() => fenced(attempt, 'process_group = :group', { group })),
         settle: (attempt, phase, outcome) => transaction(() => fenced(attempt, 'phase = :phase, outcome = :outcome', { phase, outcome })),
-        finish: async (attempt, end, lock) => {
+        finish: async (attempt, decide, lock) => {
             try {
                 await transaction(() => {
+                    // Decided here, inside the transaction, when the owner passes a decision.
+                    const end = typeof decide === 'function' ? decide() : decide;
+                    // The owner saw its programs end, unless it records that one did not.
+                    if (end.phase === 'signed_in' || end.unfenced !== true) {
+                        db.prepare('UPDATE attempts SET process_group = NULL WHERE id = ?').run(attempt.id);
+                    }
                     if (end.phase !== 'signed_in' && end.unfenced === true) {
                         db.prepare('UPDATE attempts SET phase = ?, outcome = ? WHERE id = ?').run(end.phase, end.outcome, attempt.id);
                     }
@@ -349,9 +370,26 @@ const assertNotAborted = (signal) => {
         throw new ToolError('Waiting for the sign-in state was aborted.', 'ABORTED');
     }
 };
+// Checked again after the wait, so a caller that stopped waiting during it tries nothing more.
 const pause = async (signal) => {
     assertNotAborted(signal);
     await sleep(LOCK_RETRY_MS);
+    assertNotAborted(signal);
+};
+// The recorded process group of the attempt while it still runs, by the operating system's own answer; a group another
+// account owns (EPERM) counts as running, so a reused id refuses rather than admits.
+const runningGroup = (attempt) => {
+    const group = attempt?.process_group ?? null;
+    if (group === null) {
+        return null;
+    }
+    try {
+        process.kill(-group, 0);
+        return group;
+    }
+    catch (error) {
+        return hasErrorCode(error, 'ESRCH') ? null : group;
+    }
 };
 // A write-ahead log sidecar means a database in a mode the state does not use; it is refused, never removed, since a
 // process using it may still run.

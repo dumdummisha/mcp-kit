@@ -1,5 +1,6 @@
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
+import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -39,6 +40,15 @@ printf '%s' "$$" > "$WORK/pid"
 "$BROWSER" "https://oidc.example/authorize?response_type=code&state=state-1&code_challenge=challenge-1"
 read answer < "$WORK/fifo"
 exit "$answer"
+`
+
+// A CLI that survives SIGTERM, as one that delays it does: it notes the signal and keeps running (its own sleeps,
+// one second each to keep it alive, die of it), so only SIGKILL ends it.
+const FAKE_CLI_IGNORING_TERM = `#!/bin/sh
+printf '%s' "$$" > "$WORK/pid"
+trap 'printf x > "$WORK/termed"' TERM
+"$BROWSER" "https://oidc.example/authorize?response_type=code&state=state-1&code_challenge=challenge-1"
+while :; do sleep 1; done
 `
 
 const FAKE_OPEN = '#!/bin/sh\nexit 0\n'
@@ -151,10 +161,12 @@ const started = async (child: IChild): Promise<IStartResult> =>
   (await child.next((event) => 'started' in event)).started as IStartResult
 
 // A fake CLI and platform opener in a work folder, for a child's CLI sign-in.
-const cliWork = async (): Promise<{ env: Record<string, string>; pid: () => Promise<number> }> => {
+const cliWork = async (
+  script = FAKE_CLI
+): Promise<{ env: Record<string, string>; pid: () => Promise<number>; work: string }> => {
   const work = await mkdtemp(join(home.path, 'cli-'))
   await mkdir(join(work, 'bin'))
-  await writeFile(join(work, 'cli'), FAKE_CLI, { mode: 0o700 })
+  await writeFile(join(work, 'cli'), script, { mode: 0o700 })
 
   for (const opener of ['open', 'xdg-open']) {
     await writeFile(join(work, 'bin', opener), FAKE_OPEN, { mode: 0o700 })
@@ -165,6 +177,7 @@ const cliWork = async (): Promise<{ env: Record<string, string>; pid: () => Prom
   return {
     env: { CHILD_CLI: join(work, 'cli'), CHILD_PATH: `${join(work, 'bin')}:/usr/bin:/bin`, CHILD_WORK: work },
     pid: async () => Number(await readFile(join(work, 'pid'), 'utf8')),
+    work,
   }
 }
 
@@ -228,7 +241,10 @@ describe('[sign-in] Attempts - across processes', () => {
     // Assert
     expect(mine.outcome).toBe('started')
     expect(contender).toMatchObject({ outcome: 'joined', attempt: { attemptId: mine.attempt.attemptId } })
-    expect((await parent.status({}, { attemptId: stale.attemptId }, UNCANCELLED)).attempt?.phase).toBe('superseded')
+    expect((await parent.status({}, { attemptId: stale.attemptId }, UNCANCELLED)).attempt).toMatchObject({
+      phase: 'interrupted',
+      supersededBy: mine.attempt.attemptId,
+    })
   })
 
   it('should report a cancel of a dead owner’s attempt as interrupted, the owner’s death being its cause', async () => {
@@ -359,6 +375,53 @@ describe('[sign-in] Attempts - across processes', () => {
 
     // Assert - reaching here means the group is gone; the test's timeout is the bound
     expect(isGroupAlive(group)).toBe(false)
+  })
+
+  it('should return from a cancel of a dead owner’s CLI attempt only once the CLI’s process group is gone', async () => {
+    // Arrange - the owner dies mid-approval; its guard kills the CLI on its own schedule
+    const server = nextServer()
+    const parent = parentFor(server)
+    const cli = await cliWork()
+    const owner = spawnChild('cli', server, cli.env)
+    const { attempt } = await started(owner)
+    const group = groupOf(await cli.pid())
+    await owner.kill()
+
+    // Act
+    const cancelled = await parent.signIn.cancel(attempt.attemptId, UNCANCELLED)
+
+    // Assert
+    expect(isGroupAlive(group)).toBe(false)
+    expect(cancelled).toMatchObject({ phase: 'interrupted', outcome: 'The server process that owned it ended.' })
+  })
+
+  it('should keep the guard watching through a cancel’s SIGTERM, so the owner’s death during the grace ends the CLI', async () => {
+    // Arrange - a CLI that survives SIGTERM, whose owner stops it on a cancel
+    const server = nextServer()
+    const parent = parentFor(server)
+    const cli = await cliWork(FAKE_CLI_IGNORING_TERM)
+    const owner = spawnChild('cli', server, cli.env)
+    const { attempt } = await started(owner)
+    const group = groupOf(await cli.pid())
+    const stopWaiting = new AbortController()
+    onTestFinished(() => stopWaiting.abort())
+    const cancelling = parent.signIn.cancel(attempt.attemptId, stopWaiting.signal).catch((error: unknown) => error)
+
+    while (!existsSync(join(cli.work, 'termed'))) {
+      await sleep(GROUP_POLL_MS)
+    }
+
+    // Act - the owner dies during the SIGTERM grace, so its own SIGKILL never comes
+    await owner.kill()
+
+    while (isGroupAlive(group)) {
+      await sleep(GROUP_POLL_MS)
+    }
+
+    // Assert - reaching here means the group is gone; the test's timeout is the bound
+    expect(isGroupAlive(group)).toBe(false)
+    // Recorded while the owner still held the claim; the cancel returns once the group is gone.
+    expect(await cancelling).toMatchObject({ phase: 'cancelled', outcome: 'Cancelled with test_login_cancel.' })
   })
 
   it('should never let a commit undo a logout that races it', async () => {

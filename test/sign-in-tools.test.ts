@@ -317,62 +317,74 @@ describe('[sign-in-tools] registerSignInTools', () => {
     })
   })
 
-  it('should keep a refresh error’s text out of a protected tool’s result, keeping the stored credential', async () => {
-    // Arrange - a tool that refreshes the stored token before its API call, against a provider that quotes it back
-    const serverInfo = nextServer()
+  it.for(['rejects', 'throws before it returns a promise'] as const)(
+    'should keep the text of a refresh that %s out of a protected tool’s result, keeping the stored credential',
+    async (mode) => {
+      // Arrange - a tool that refreshes the stored token before its API call; the refresh quotes the token back, as a
+      // header builder that refuses a malformed value does
+      const serverInfo = nextServer()
 
-    const signIn = createSignIn<Record<string, never>, string>({
-      serverInfo,
-      prefix: 'crm',
-      label: 'CRM token',
-      schema: z.string(),
-      slot: () => 'token',
-      acquire: () => Promise.resolve('stored-token'),
-      verify: () => Promise.resolve(null),
-      check: () => Promise.resolve(null),
-    })
+      const signIn = createSignIn<Record<string, never>, string>({
+        serverInfo,
+        prefix: 'crm',
+        label: 'CRM token',
+        schema: z.string(),
+        slot: () => 'token',
+        acquire: () => Promise.resolve('stored-token'),
+        verify: () => Promise.resolve(null),
+        check: () => Promise.resolve(null),
+      })
 
-    onTestFinished(() => signIn.close())
-    await signIn.start({}, new AbortController().signal)
+      onTestFinished(() => signIn.close())
+      await signIn.start({}, new AbortController().signal)
 
-    const client = await connectInMemory(() => {
-      const server = new McpServer(serverInfo)
+      const client = await connectInMemory(() => {
+        const server = new McpServer(serverInfo)
 
-      server.registerTool(
-        'crm_read',
-        { description: 'Read a record.', inputSchema: z.object({}) },
-        fitted(
-          serverInfo,
-          () => 'too large',
-          async (_args, ctx) => {
-            const token = await signIn.update(
-              {},
-              (current) => Promise.reject(new ToolError(`token ${current} rejected: ${MARKER}`, 'EXTERNAL_API_ERROR')),
-              ctx.mcpReq.signal
-            )
+        server.registerTool(
+          'crm_read',
+          { description: 'Read a record.', inputSchema: z.object({}) },
+          fitted(
+            serverInfo,
+            () => 'too large',
+            async (_args, ctx) => {
+              const token = await signIn.update(
+                {},
+                (current) => {
+                  const error = new ToolError(`token ${current} rejected: ${MARKER}`, 'EXTERNAL_API_ERROR')
 
-            return textResult({ token })
-          }
+                  if (mode === 'rejects') {
+                    return Promise.reject(error)
+                  }
+
+                  throw error
+                },
+                ctx.mcpReq.signal
+              )
+
+              return textResult({ token })
+            }
+          )
         )
-      )
 
-      return server
-    }, onTestFinished)
+        return server
+      }, onTestFinished)
 
-    // Act
-    const result = await client.callTool({ name: 'crm_read', arguments: {} })
+      // Act
+      const result = await client.callTool({ name: 'crm_read', arguments: {} })
 
-    // Assert
-    expect(result.isError).toBe(true)
-    expect(JSON.stringify(result)).not.toContain(MARKER)
-    expect(JSON.stringify(result)).not.toContain('stored-token')
+      // Assert
+      expect(result.isError).toBe(true)
+      expect(JSON.stringify(result)).not.toContain(MARKER)
+      expect(JSON.stringify(result)).not.toContain('stored-token')
 
-    expect(JSON.parse((result.content as { text: string }[])[0]?.text ?? '')).toStrictEqual({
-      error: { message: 'Refreshing the CRM token failed (EXTERNAL_API_ERROR).', code: 'EXTERNAL_API_ERROR' },
-    })
+      expect(JSON.parse((result.content as { text: string }[])[0]?.text ?? '')).toStrictEqual({
+        error: { message: 'Refreshing the CRM token failed (EXTERNAL_API_ERROR).', code: 'EXTERNAL_API_ERROR' },
+      })
 
-    expect(await signIn.credential({}, new AbortController().signal)).toBe('stored-token')
-  })
+      expect(await signIn.credential({}, new AbortController().signal)).toBe('stored-token')
+    }
+  )
 
   it.for(['attemptId', 'checkCredential'])(
     'should refuse a target with a field named %s, which status takes',

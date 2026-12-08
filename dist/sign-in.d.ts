@@ -6,7 +6,7 @@ export declare const BROWSER_COMMAND: string;
 export declare const BROWSER_OPEN_TIMEOUT_MS = 180000;
 export declare const NO_TARGET: z.ZodObject<{}, z.core.$strip>;
 export type NoTarget = z.infer<typeof NO_TARGET>;
-export type AttemptPhase = StoredPhase | 'superseded';
+export type AttemptPhase = StoredPhase;
 export type AuthErrorCode = 'AUTH_MISSING' | 'AUTH_EXPIRED' | 'AUTH_INVALID';
 export interface IAttemptView {
     readonly attemptId: string;
@@ -15,6 +15,7 @@ export interface IAttemptView {
     readonly approve?: string;
     readonly outcome?: string;
     readonly identity?: string;
+    readonly supersededBy?: string;
 }
 export interface IStartResult {
     readonly outcome: 'started' | 'joined' | 'busy';
@@ -39,7 +40,8 @@ export interface IAttemptContext {
     readonly signal: AbortSignal;
     readonly launch: (html: string) => Promise<void>;
     readonly attemptFile: (kind: 'opener') => string;
-    readonly pending: (approve: string) => Promise<void>;
+    readonly pending: (approve: string, signal?: AbortSignal) => Promise<void>;
+    readonly recordProcessGroup: (group: number) => Promise<void>;
 }
 export interface ISignInOptions<TTarget, TCredential> {
     readonly serverInfo: IServerInfo;

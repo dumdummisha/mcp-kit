@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 import { z } from 'zod'
 
-import { hasErrorCode, ToolError } from './errors.js'
+import { hasErrorCode, PublicToolError, ToolError } from './errors.js'
 import { sleep } from './format.js'
 import {
   assertPrivateIfPresent,
@@ -71,6 +71,9 @@ const AttemptRowSchema = z.object({
   approve: z.string().nullable(),
   outcome: z.string().nullable(),
   identity: z.string().nullable(),
+  // The process group of an external program the attempt ran (a CLI) that can outlive its owner, until the owner saw it
+  // end; null when there is none or it ended.
+  process_group: z.number().nullable(),
 })
 
 export type IAttempt = z.infer<typeof AttemptRowSchema>
@@ -103,6 +106,7 @@ const MIGRATIONS: readonly ISqliteMigration[] = [
       );
     `,
   },
+  { version: 2, sql: 'ALTER TABLE attempts ADD COLUMN process_group INTEGER;' },
 ]
 
 // The write only an attempt that is still live and still the newest of its claim may make: the generation check and the
@@ -129,20 +133,25 @@ export interface ISignInStore {
   readonly attemptFolder: (claim: string) => Promise<string>
   // The owner lock and a published attempt, or the live attempt of the process that holds the lock; waits while the
   // holder has no live attempt (an owner recording its end, or a claimant about to publish) until the signal aborts.
+  // Refuses, electing nothing, while the claim's previous attempt has a recorded process group that still runs.
   readonly elect: (claim: string, slot: string, target: string, signal: AbortSignal) => Promise<Election>
   // Interrupts the claim's live attempt when no process holds its owner lock: its owner died.
   readonly classify: (claim: string, signal: AbortSignal) => Promise<void>
-  // Whether the owner of the attempt has let go of the claim: it released the lock or died, or a newer attempt took it.
+  // Whether the owner of the attempt has let go of the claim (it released the lock or died, or a newer attempt took it)
+  // and no process group the attempt recorded still runs.
   readonly released: (claim: string, attemptId: string, signal: AbortSignal) => Promise<boolean>
   readonly find: (id: string, signal?: AbortSignal) => Promise<IAttempt | null>
   // The newest attempt of the claim, or of one slot under it.
   readonly latest: (claim: string, slot?: string, signal?: AbortSignal) => Promise<IAttempt | null>
-  // Fenced phase changes: false when the attempt was cancelled, logged out or replaced first.
-  readonly pending: (attempt: IAttempt, approve: string) => Promise<boolean>
+  // Fenced phase changes: false when the attempt was cancelled, logged out or replaced first. `pending` writes nothing
+  // once its signal aborts while it waits for the state.
+  readonly pending: (attempt: IAttempt, approve: string, signal?: AbortSignal) => Promise<boolean>
+  // Records, fenced, the process group of an external program the attempt runs.
+  readonly recordProcessGroup: (attempt: IAttempt, group: number) => Promise<boolean>
   readonly settle: (attempt: IAttempt, phase: StoredPhase, outcome: string) => Promise<boolean>
   // Records the end, fenced, storing the credential beside the attempt that made it, and releases the owner lock in the
   // same transaction.
-  readonly finish: (attempt: IAttempt, end: AttemptEnd, lock: ILock) => Promise<void>
+  readonly finish: (attempt: IAttempt, end: AttemptEnd | (() => AttemptEnd), lock: ILock) => Promise<void>
   // Cancels a live attempt whose owner still holds the claim; one whose owner died reads as interrupted instead.
   readonly cancel: (id: string, outcome: string, signal: AbortSignal) => Promise<IAttempt | null>
   // Forgets the slot's credential and cancels its live attempt in one transaction; true when a credential was stored.
@@ -270,7 +279,7 @@ export const openSignInStore = async (scope: string, signal: AbortSignal): Promi
     ).run(claim)
   }
 
-  const fenced = (attempt: IAttempt, set: string, values: Record<string, string | null>): boolean =>
+  const fenced = (attempt: IAttempt, set: string, values: Record<string, string | number | null>): boolean =>
     db.prepare(`UPDATE attempts SET ${set} WHERE ${FENCE}`).run({ ...values, id: attempt.id, claim: attempt.claim })
       .changes === 1
 
@@ -326,6 +335,18 @@ export const openSignInStore = async (scope: string, signal: AbortSignal): Promi
           return holder !== null && isLivePhase(holder.phase) ? { holder } : null
         }
 
+        const running = runningGroup(latestIn(claim))
+
+        // The lock says the previous owner is gone, not that the program it ran is: a dead owner's CLI is killed by its
+        // guard on its own schedule, and may still be writing the cache a new attempt would use.
+        if (running !== null) {
+          throw new PublicToolError(
+            `The previous sign-in's CLI (process group ${running}) has not ended, so it may still be writing its ` +
+              'cache; nothing was started. Call the login again once it has ended.',
+            'EXTERNAL_API_ERROR'
+          )
+        }
+
         interruptLive(claim)
 
         const { next } = z
@@ -376,6 +397,10 @@ export const openSignInStore = async (scope: string, signal: AbortSignal): Promi
       const path = await prepare(`${claim}.owner.lock`)
 
       return transaction(() => {
+        if (runningGroup(findIn(attemptId)) !== null) {
+          return false
+        }
+
         if (latestIn(claim)?.id !== attemptId) {
           return true
         }
@@ -388,13 +413,22 @@ export const openSignInStore = async (scope: string, signal: AbortSignal): Promi
     },
     find: (id, signal) => transaction(() => findIn(id), signal),
     latest: (claim, slot, signal) => transaction(() => latestIn(claim, slot), signal),
-    pending: (attempt, approve) =>
-      transaction(() => fenced(attempt, "phase = 'pending', approve = :approve", { approve })),
+    pending: (attempt, approve, signal) =>
+      transaction(() => fenced(attempt, "phase = 'pending', approve = :approve", { approve }), signal),
+    recordProcessGroup: (attempt, group) => transaction(() => fenced(attempt, 'process_group = :group', { group })),
     settle: (attempt, phase, outcome) =>
       transaction(() => fenced(attempt, 'phase = :phase, outcome = :outcome', { phase, outcome })),
-    finish: async (attempt, end, lock) => {
+    finish: async (attempt, decide, lock) => {
       try {
         await transaction(() => {
+          // Decided here, inside the transaction, when the owner passes a decision.
+          const end = typeof decide === 'function' ? decide() : decide
+
+          // The owner saw its programs end, unless it records that one did not.
+          if (end.phase === 'signed_in' || end.unfenced !== true) {
+            db.prepare('UPDATE attempts SET process_group = NULL WHERE id = ?').run(attempt.id)
+          }
+
           if (end.phase !== 'signed_in' && end.unfenced === true) {
             db.prepare('UPDATE attempts SET phase = ?, outcome = ? WHERE id = ?').run(
               end.phase,
@@ -513,9 +547,29 @@ const assertNotAborted = (signal?: AbortSignal): void => {
   }
 }
 
+// Checked again after the wait, so a caller that stopped waiting during it tries nothing more.
 const pause = async (signal?: AbortSignal): Promise<void> => {
   assertNotAborted(signal)
   await sleep(LOCK_RETRY_MS)
+  assertNotAborted(signal)
+}
+
+// The recorded process group of the attempt while it still runs, by the operating system's own answer; a group another
+// account owns (EPERM) counts as running, so a reused id refuses rather than admits.
+const runningGroup = (attempt: IAttempt | null): number | null => {
+  const group = attempt?.process_group ?? null
+
+  if (group === null) {
+    return null
+  }
+
+  try {
+    process.kill(-group, 0)
+
+    return group
+  } catch (error) {
+    return hasErrorCode(error, 'ESRCH') ? null : group
+  }
 }
 
 // A write-ahead log sidecar means a database in a mode the state does not use; it is refused, never removed, since a

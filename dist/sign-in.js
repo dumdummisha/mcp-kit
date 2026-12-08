@@ -69,9 +69,13 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
         slot: assertSignInName(slotOf(target), 'slot'),
         claim: assertSignInName(claimOf(target), 'claim'),
     });
+    // The parsed target describes which sign-in; the call itself takes the fields as the caller gave them, which a
+    // transforming target schema can have changed.
     const loginCall = (target) => {
         const shown = JSON.stringify(target ?? {});
-        return shown === '{}' ? `${prefix}_login` : `${prefix}_login with ${shown}`;
+        return shown === '{}'
+            ? `${prefix}_login`
+            : `${prefix}_login with this target's fields as you gave them (for ${shown})`;
     };
     const required = (code, target, problem) => new SignInRequiredError(code, problem, loginCall(target), `${prefix}_auth_status`);
     // Every call that uses the state, tracked from its entry so close waits for it; none is admitted once closing.
@@ -93,35 +97,39 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
         running.then(forget, forget);
         return running;
     };
-    const view = async (state, attempt) => {
-        const newest = await state.latest(attempt.claim, attempt.slot);
-        const isSuperseded = newest !== null && newest.id !== attempt.id;
+    const view = async (state, attempt, signal) => {
+        const newest = await state.latest(attempt.claim, attempt.slot, signal);
         return {
             attemptId: attempt.id,
             target: attempt.target,
-            phase: isSuperseded ? 'superseded' : attempt.phase,
+            phase: attempt.phase,
             ...optional('approve', attempt.approve),
-            ...(isSuperseded ? { outcome: `Replaced by attempt ${newest.id}.` } : optional('outcome', attempt.outcome)),
+            ...optional('outcome', attempt.outcome),
             ...optional('identity', attempt.identity),
+            ...(newest !== null && newest.id !== attempt.id ? { supersededBy: newest.id } : {}),
         };
     };
-    // Ends every attempt this process owns: fenced first, so a verify that succeeds despite the abort commits nothing.
-    const endOwned = async (state, reason) => {
-        for (const { attempt, controller } of owned.values()) {
-            await state?.settle(attempt, PHASES[reason], OUTCOMES[reason]).catch(() => false);
+    // Ends the attempts this process owns (those elected under `watching`, when given). Each is aborted before anything
+    // awaits, and its commit decides at the write whether it was aborted, so no success can land after this begins; the
+    // durable fences then go out together.
+    const endOwned = async (state, reason, watching) => {
+        const ending = [...owned.values()].filter((entry) => watching === undefined || entry.watching === watching);
+        for (const { controller } of ending) {
             controller.abort(reason);
         }
+        await Promise.all(ending.map(({ attempt }) => state?.settle(attempt, PHASES[reason], OUTCOMES[reason]).catch(() => false)));
     };
     // An attempt this process owns ends once the state says it is no longer live: another process cancelled it or logged
-    // its slot out. Losing the watch or this read loses the only way another client can end an attempt, so it ends them.
-    const checkOwned = (state) => {
+    // its slot out. Losing the watch or this read loses the only way another client can end an attempt, so it ends the
+    // attempts that watch served.
+    const checkOwned = (state, watching) => {
         void (async () => {
             for (const [id, { controller }] of owned) {
                 if (!isLivePhase((await state.find(id))?.phase)) {
                     controller.abort('cancelled');
                 }
             }
-        })().catch(() => endOwned(state, 'unwatched'));
+        })().catch(() => endOwned(state, 'unwatched', watching));
     };
     // The folder's watch, shared by every start from before its election until its attempt has ended, and replaced once
     // it fails. A start waits until the watch has reported a change, probing the folder until it does, so no change after
@@ -135,14 +143,14 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
             const watcher = state.watch(() => {
                 isReady = true;
                 markReady();
-                checkOwned(state);
+                checkOwned(state, fresh);
             });
             const fresh = { watcher, ready, users: 0, isLost: false };
             watcher.on('error', () => {
                 fresh.isLost = true;
                 watcher.close();
                 markReady();
-                void endOwned(state, 'unwatched');
+                void endOwned(state, 'unwatched', fresh);
             });
             watching = fresh;
             // At the kit's retry cadence (LOCK_RETRY_MS); one probe is a create and an unlink, and it stops at the first report.
@@ -158,6 +166,7 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
         held.users += 1;
         probe();
         const subscription = {
+            watching: held,
             isLost: () => held.isLost,
             release: () => {
                 if (isReleased) {
@@ -183,13 +192,20 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
     // The JSON a write stores, checked to read back unchanged before it replaces anything; the schema's own words stay
     // private.
     const serialize = (value, shape) => {
-        const json = JSON.stringify(value);
-        const stored = json === undefined ? undefined : JSON.parse(json);
-        const read = shape.safeParse(stored);
-        if (json === undefined || !read.success || !isDeepStrictEqual(read.data, stored)) {
-            throw new PublicToolError(`The new ${label} does not have the shape the sign-in stores; it was not saved.`, 'INTERNAL_ERROR');
+        const refused = () => new PublicToolError(`The new ${label} does not have the shape the sign-in stores; it was not saved.`, 'INTERNAL_ERROR');
+        // A serializer or a schema refinement that throws says no more than one that refuses: its text can quote the value.
+        try {
+            const json = JSON.stringify(value);
+            const stored = json === undefined ? undefined : JSON.parse(json);
+            const read = shape.safeParse(stored);
+            if (json === undefined || !read.success || !isDeepStrictEqual(read.data, stored)) {
+                throw refused();
+            }
+            return json;
         }
-        return json;
+        catch {
+            throw refused();
+        }
     };
     // What a refresh error may show: a PublicToolError as written, anything else as its code; an AUTH_ code is the
     // sign-in error, which names the login tool.
@@ -239,7 +255,10 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
         });
         if ('holder' in elected) {
             subscription.release();
-            return { outcome: elected.holder.slot === slot ? 'joined' : 'busy', attempt: await view(state, elected.holder) };
+            return {
+                outcome: elected.holder.slot === slot ? 'joined' : 'busy',
+                attempt: await view(state, elected.holder, whileOpen(signal)),
+            };
         }
         const { attempt, lock } = elected;
         const lost = isClosing
@@ -280,9 +299,14 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
                 }
             },
             attemptFile: (kind) => join(attemptFolder, `${kind}-${attempt.id}`),
-            pending: async (approve) => {
+            recordProcessGroup: async (group) => {
+                if (!(await state.recordProcessGroup(attempt, group))) {
+                    controller.abort('cancelled');
+                }
+            },
+            pending: async (approve, publishing) => {
                 // A fence that refuses means the attempt was cancelled first: it ends now, whether or not a watch event came.
-                if (await state.pending(attempt, approve)) {
+                if (await state.pending(attempt, approve, publishing)) {
                     report(await view(state, (await state.find(attempt.id)) ?? attempt));
                 }
                 else {
@@ -297,7 +321,6 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
                 const candidate = await acquire(target, ctx);
                 const value = schema === null ? null : serialize(candidate, schema);
                 const identity = await verify(candidate, target, controller.signal);
-                // Ended while verify ran (a cancel, a shutdown, a lost watch): nothing is committed, whatever verify returned.
                 end = { phase: 'signed_in', value, identity };
             }
             catch (error) {
@@ -306,8 +329,11 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
             if (attemptFolder !== '') {
                 await rm(attemptFolder, { recursive: true, force: true }).catch((error) => logger.warn('Removing the files of a sign-in attempt failed', error));
             }
-            // A commit after a cancel, a logout, a shutdown or a newer attempt changes nothing: the fence refuses it.
-            await state.finish(attempt, end, lock);
+            // A commit after a cancel, a logout, a shutdown or a newer attempt changes nothing: the fence refuses it. Whether
+            // the attempt was ended locally (a cancel, a shutdown, a lost watch) is decided inside the write's transaction, so a
+            // success queued before the end began still commits nothing once it has.
+            const decided = end;
+            await state.finish(attempt, () => (decided.phase === 'signed_in' && controller.signal.aborted ? ending(null, controller.signal) : decided), lock);
             owned.delete(attempt.id);
             subscription.release();
             report(await view(state, (await state.find(attempt.id)) ?? attempt));
@@ -318,7 +344,7 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
             logger.error('Recording the end of a sign-in attempt failed', error);
             fail(error);
         });
-        owned.set(attempt.id, { attempt, controller, done });
+        owned.set(attempt.id, { attempt, controller, done, watching: subscription.watching });
         // Read again once subscribed: a cancel that landed between publication and here ends the attempt now.
         checkOwned(state);
         return { outcome: 'started', attempt: await reported };
@@ -342,9 +368,9 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
                 }
             }
             await state.classify(claim, open);
-            const attempt = attemptId === undefined ? await state.latest(claim, slot, open) : await state.find(attemptId);
+            const attempt = attemptId === undefined ? await state.latest(claim, slot, open) : await state.find(attemptId, open);
             return {
-                attempt: attempt === null ? null : await view(state, attempt),
+                attempt: attempt === null ? null : await view(state, attempt, open),
                 ...(scope === undefined ? {} : { scope }),
                 ...(checkCredential ? { credential: await liveCheck(check, target, signal) } : {}),
             };
@@ -368,7 +394,7 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
                 }
                 await sleep(LOCK_RETRY_MS);
             }
-            return view(state, (await state.find(attemptId)) ?? cancelled);
+            return view(state, (await state.find(attemptId, open)) ?? cancelled, open);
         }),
         logout: revoke === undefined
             ? undefined
@@ -388,9 +414,14 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
                 if (stored === null) {
                     throw required('AUTH_MISSING', target, `No ${label} is stored.`);
                 }
-                const next = await refresh(parse(target, stored.value, shape)).catch((error) => {
+                let next;
+                // The callback's own throw (before it returns a promise) and its rejection alike; the writes stay outside.
+                try {
+                    next = await refresh(parse(target, stored.value, shape));
+                }
+                catch (error) {
                     throw refreshFailure(target, error);
-                });
+                }
                 const json = serialize(next, shape);
                 // Written even when unchanged: the fence is what tells a refresh from one a logout or a new login overtook.
                 if (await state.replace(slot, stored, json)) {

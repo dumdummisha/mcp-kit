@@ -45,7 +45,7 @@ export const NO_TARGET = z.object({})
 
 export type NoTarget = z.infer<typeof NO_TARGET>
 
-export type AttemptPhase = StoredPhase | 'superseded'
+export type AttemptPhase = StoredPhase
 
 export type AuthErrorCode = 'AUTH_MISSING' | 'AUTH_EXPIRED' | 'AUTH_INVALID'
 
@@ -58,6 +58,8 @@ export interface IAttemptView {
   readonly approve?: string
   readonly outcome?: string
   readonly identity?: string
+  // The newer attempt of the same claim that replaced this one; the attempt's own phase and outcome stay as recorded.
+  readonly supersededBy?: string
 }
 
 export interface IStartResult {
@@ -102,8 +104,12 @@ export interface IAttemptContext {
   readonly launch: (html: string) => Promise<void>
   // A private path for a helper file of the attempt, removed when the attempt ends and at the claim's next start.
   readonly attemptFile: (kind: 'opener') => string
-  // Publishes what the human approves (public text); the login call returns with it.
-  readonly pending: (approve: string) => Promise<void>
+  // Publishes what the human approves (public text); the login call returns with it. Once `signal` aborts while the
+  // write still waits for the state, nothing is published.
+  readonly pending: (approve: string, signal?: AbortSignal) => Promise<void>
+  // Records the process group of an external program the step runs that can outlive this process (a CLI under its
+  // guard): until the operating system says that group is gone, a cancel does not return and no new attempt starts.
+  readonly recordProcessGroup: (group: number) => Promise<void>
 }
 
 export interface ISignInOptions<TTarget, TCredential> {
@@ -141,7 +147,9 @@ export interface ISignIn<TTarget, TCredential> {
   readonly start: (target: TTarget, signal: AbortSignal) => Promise<IStartResult>
   readonly status: (target: TTarget, query: IStatusQuery, signal: AbortSignal) => Promise<ISignInStatus>
   // Returns once the owner has ended the attempt (its listener closed and its child gone, or a teardown failure
-  // recorded), or once the owner is dead: a dead owner's CLI is then killed by its guard a moment later.
+  // recorded), or once the owner is dead and any process group the attempt recorded is gone. That establishes that no
+  // program of the attempt still runs; it does not establish what an external program left in its own cache (a CLI
+  // killed mid-write can leave it unreadable), which the kit neither checks nor restores.
   readonly cancel: (attemptId: string, signal: AbortSignal) => Promise<IAttemptView>
   readonly logout:
     | ((target: TTarget, signal: AbortSignal) => Promise<{ readonly forgotten: boolean; readonly revoke: string }>)
@@ -211,10 +219,13 @@ interface IOwned {
   readonly attempt: IAttempt
   readonly controller: AbortController
   readonly done: Promise<void>
+  // The watch it was elected under: losing that watch ends it, a later watch's loss does not.
+  readonly watching: IWatching
 }
 
 // One start's hold on the state folder's watch, from before its election until its attempt has ended.
 interface ISubscription {
+  readonly watching: IWatching
   // True once the watch it holds failed: an attempt elected under it would miss a cancel.
   readonly isLost: () => boolean
   readonly release: () => void
@@ -268,10 +279,14 @@ export const createSignIn = <TTarget, TCredential>({
     claim: assertSignInName(claimOf(target), 'claim'),
   })
 
+  // The parsed target describes which sign-in; the call itself takes the fields as the caller gave them, which a
+  // transforming target schema can have changed.
   const loginCall = (target: TTarget | undefined): string => {
     const shown = JSON.stringify(target ?? {})
 
-    return shown === '{}' ? `${prefix}_login` : `${prefix}_login with ${shown}`
+    return shown === '{}'
+      ? `${prefix}_login`
+      : `${prefix}_login with this target's fields as you gave them (for ${shown})`
   }
 
   const required = (code: AuthErrorCode, target: TTarget | undefined, problem: string): SignInRequiredError =>
@@ -306,38 +321,50 @@ export const createSignIn = <TTarget, TCredential>({
     return running
   }
 
-  const view = async (state: ISignInStore, attempt: IAttempt): Promise<IAttemptView> => {
-    const newest = await state.latest(attempt.claim, attempt.slot)
-    const isSuperseded = newest !== null && newest.id !== attempt.id
+  const view = async (state: ISignInStore, attempt: IAttempt, signal?: AbortSignal): Promise<IAttemptView> => {
+    const newest = await state.latest(attempt.claim, attempt.slot, signal)
 
     return {
       attemptId: attempt.id,
       target: attempt.target,
-      phase: isSuperseded ? 'superseded' : attempt.phase,
+      phase: attempt.phase,
       ...optional('approve', attempt.approve),
-      ...(isSuperseded ? { outcome: `Replaced by attempt ${newest.id}.` } : optional('outcome', attempt.outcome)),
+      ...optional('outcome', attempt.outcome),
       ...optional('identity', attempt.identity),
+      ...(newest !== null && newest.id !== attempt.id ? { supersededBy: newest.id } : {}),
     }
   }
 
-  // Ends every attempt this process owns: fenced first, so a verify that succeeds despite the abort commits nothing.
-  const endOwned = async (state: ISignInStore | null, reason: Exclude<EndReason, 'cancelled'>): Promise<void> => {
-    for (const { attempt, controller } of owned.values()) {
-      await state?.settle(attempt, PHASES[reason], OUTCOMES[reason]).catch(() => false)
+  // Ends the attempts this process owns (those elected under `watching`, when given). Each is aborted before anything
+  // awaits, and its commit decides at the write whether it was aborted, so no success can land after this begins; the
+  // durable fences then go out together.
+  const endOwned = async (
+    state: ISignInStore | null,
+    reason: Exclude<EndReason, 'cancelled'>,
+    watching?: IWatching
+  ): Promise<void> => {
+    const ending = [...owned.values()].filter((entry) => watching === undefined || entry.watching === watching)
+
+    for (const { controller } of ending) {
       controller.abort(reason)
     }
+
+    await Promise.all(
+      ending.map(({ attempt }) => state?.settle(attempt, PHASES[reason], OUTCOMES[reason]).catch(() => false))
+    )
   }
 
   // An attempt this process owns ends once the state says it is no longer live: another process cancelled it or logged
-  // its slot out. Losing the watch or this read loses the only way another client can end an attempt, so it ends them.
-  const checkOwned = (state: ISignInStore): void => {
+  // its slot out. Losing the watch or this read loses the only way another client can end an attempt, so it ends the
+  // attempts that watch served.
+  const checkOwned = (state: ISignInStore, watching?: IWatching): void => {
     void (async () => {
       for (const [id, { controller }] of owned) {
         if (!isLivePhase((await state.find(id))?.phase)) {
           controller.abort('cancelled')
         }
       }
-    })().catch(() => endOwned(state, 'unwatched'))
+    })().catch(() => endOwned(state, 'unwatched', watching))
   }
 
   // The folder's watch, shared by every start from before its election until its attempt has ended, and replaced once
@@ -354,7 +381,7 @@ export const createSignIn = <TTarget, TCredential>({
       const watcher = state.watch(() => {
         isReady = true
         markReady()
-        checkOwned(state)
+        checkOwned(state, fresh)
       })
 
       const fresh: IWatching = { watcher, ready, users: 0, isLost: false }
@@ -363,7 +390,7 @@ export const createSignIn = <TTarget, TCredential>({
         fresh.isLost = true
         watcher.close()
         markReady()
-        void endOwned(state, 'unwatched')
+        void endOwned(state, 'unwatched', fresh)
       })
 
       watching = fresh
@@ -384,6 +411,7 @@ export const createSignIn = <TTarget, TCredential>({
     probe()
 
     const subscription: ISubscription = {
+      watching: held,
       isLost: () => held.isLost,
       release: () => {
         if (isReleased) {
@@ -413,18 +441,26 @@ export const createSignIn = <TTarget, TCredential>({
   // The JSON a write stores, checked to read back unchanged before it replaces anything; the schema's own words stay
   // private.
   const serialize = (value: TCredential, shape: z.ZodType<TCredential>): string => {
-    const json = JSON.stringify(value) as string | undefined
-    const stored: unknown = json === undefined ? undefined : JSON.parse(json)
-    const read = shape.safeParse(stored)
-
-    if (json === undefined || !read.success || !isDeepStrictEqual(read.data, stored)) {
-      throw new PublicToolError(
+    const refused = (): PublicToolError =>
+      new PublicToolError(
         `The new ${label} does not have the shape the sign-in stores; it was not saved.`,
         'INTERNAL_ERROR'
       )
-    }
 
-    return json
+    // A serializer or a schema refinement that throws says no more than one that refuses: its text can quote the value.
+    try {
+      const json = JSON.stringify(value) as string | undefined
+      const stored: unknown = json === undefined ? undefined : JSON.parse(json)
+      const read = shape.safeParse(stored)
+
+      if (json === undefined || !read.success || !isDeepStrictEqual(read.data, stored)) {
+        throw refused()
+      }
+
+      return json
+    } catch {
+      throw refused()
+    }
   }
 
   // What a refresh error may show: a PublicToolError as written, anything else as its code; an AUTH_ code is the
@@ -491,7 +527,10 @@ export const createSignIn = <TTarget, TCredential>({
     if ('holder' in elected) {
       subscription.release()
 
-      return { outcome: elected.holder.slot === slot ? 'joined' : 'busy', attempt: await view(state, elected.holder) }
+      return {
+        outcome: elected.holder.slot === slot ? 'joined' : 'busy',
+        attempt: await view(state, elected.holder, whileOpen(signal)),
+      }
     }
 
     const { attempt, lock } = elected
@@ -543,9 +582,14 @@ export const createSignIn = <TTarget, TCredential>({
         }
       },
       attemptFile: (kind) => join(attemptFolder, `${kind}-${attempt.id}`),
-      pending: async (approve) => {
+      recordProcessGroup: async (group) => {
+        if (!(await state.recordProcessGroup(attempt, group))) {
+          controller.abort('cancelled')
+        }
+      },
+      pending: async (approve, publishing) => {
         // A fence that refuses means the attempt was cancelled first: it ends now, whether or not a watch event came.
-        if (await state.pending(attempt, approve)) {
+        if (await state.pending(attempt, approve, publishing)) {
           report(await view(state, (await state.find(attempt.id)) ?? attempt))
         } else {
           controller.abort('cancelled')
@@ -561,7 +605,6 @@ export const createSignIn = <TTarget, TCredential>({
         const candidate = await acquire(target, ctx)
         const value = schema === null ? null : serialize(candidate, schema)
         const identity = await verify(candidate, target, controller.signal)
-        // Ended while verify ran (a cancel, a shutdown, a lost watch): nothing is committed, whatever verify returned.
         end = { phase: 'signed_in', value, identity }
       } catch (error) {
         end = ending(error, controller.signal)
@@ -573,8 +616,15 @@ export const createSignIn = <TTarget, TCredential>({
         )
       }
 
-      // A commit after a cancel, a logout, a shutdown or a newer attempt changes nothing: the fence refuses it.
-      await state.finish(attempt, end, lock)
+      // A commit after a cancel, a logout, a shutdown or a newer attempt changes nothing: the fence refuses it. Whether
+      // the attempt was ended locally (a cancel, a shutdown, a lost watch) is decided inside the write's transaction, so a
+      // success queued before the end began still commits nothing once it has.
+      const decided = end
+      await state.finish(
+        attempt,
+        () => (decided.phase === 'signed_in' && controller.signal.aborted ? ending(null, controller.signal) : decided),
+        lock
+      )
       owned.delete(attempt.id)
       subscription.release()
       report(await view(state, (await state.find(attempt.id)) ?? attempt))
@@ -586,7 +636,7 @@ export const createSignIn = <TTarget, TCredential>({
       fail(error)
     })
 
-    owned.set(attempt.id, { attempt, controller, done })
+    owned.set(attempt.id, { attempt, controller, done, watching: subscription.watching })
     // Read again once subscribed: a cancel that landed between publication and here ends the attempt now.
     checkOwned(state)
 
@@ -621,10 +671,11 @@ export const createSignIn = <TTarget, TCredential>({
         }
 
         await state.classify(claim, open)
-        const attempt = attemptId === undefined ? await state.latest(claim, slot, open) : await state.find(attemptId)
+        const attempt =
+          attemptId === undefined ? await state.latest(claim, slot, open) : await state.find(attemptId, open)
 
         return {
-          attempt: attempt === null ? null : await view(state, attempt),
+          attempt: attempt === null ? null : await view(state, attempt, open),
           ...(scope === undefined ? {} : { scope }),
           ...(checkCredential ? { credential: await liveCheck(check, target, signal) } : {}),
         }
@@ -658,7 +709,7 @@ export const createSignIn = <TTarget, TCredential>({
           await sleep(LOCK_RETRY_MS)
         }
 
-        return view(state, (await state.find(attemptId)) ?? cancelled)
+        return view(state, (await state.find(attemptId, open)) ?? cancelled, open)
       }),
     logout:
       revoke === undefined
@@ -685,9 +736,14 @@ export const createSignIn = <TTarget, TCredential>({
             throw required('AUTH_MISSING', target, `No ${label} is stored.`)
           }
 
-          const next = await refresh(parse(target, stored.value, shape)).catch((error: unknown) => {
+          let next: TCredential
+
+          // The callback's own throw (before it returns a promise) and its rejection alike; the writes stay outside.
+          try {
+            next = await refresh(parse(target, stored.value, shape))
+          } catch (error) {
             throw refreshFailure(target, error)
-          })
+          }
 
           const json = serialize(next, shape)
 

@@ -209,6 +209,7 @@ describe('[sign-in-cli] runSignInCli', () => {
       launch: () => Promise.reject(new Error('not used')),
       attemptFile: (kind) => join(work, `${kind}-attempt-1`),
       pending: () => Promise.reject(new Error('the state database is gone')),
+      recordProcessGroup: () => Promise.resolve(),
     }
 
     // Act
@@ -230,4 +231,72 @@ describe('[sign-in-cli] runSignInCli', () => {
 
     expect(isProcessRunning(Number(await readFile(join(work, 'pid'), 'utf8')))).toBe(false)
   })
+
+  it.for(['the CLI exits', 'the opening bound passes'] as const)(
+    'should publish nothing still waiting for the state when %s',
+    async (ending) => {
+      // Arrange - a publication that waits for the state until its signal aborts
+      if (ending === 'the opening bound passes') {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'], shouldAdvanceTime: true })
+        onTestFinished(() => void vi.useRealTimers())
+      }
+
+      const { work } = await cliSignIn()
+      const controller = new AbortController()
+      onTestFinished(() => controller.abort())
+      let publication: AbortSignal | undefined
+
+      const ctx: IAttemptContext = {
+        attemptId: 'attempt-1',
+        signal: controller.signal,
+        launch: () => Promise.reject(new Error('not used')),
+        attemptFile: (kind) => join(work, `${kind}-attempt-1`),
+        pending: (_approve, signal) =>
+          new Promise((_resolve, reject) => {
+            publication = signal
+            signal?.addEventListener('abort', () => reject(new Error('the write was not made')))
+          }),
+        recordProcessGroup: () => Promise.resolve(),
+      }
+
+      const running = runSignInCli(ctx, {
+        command: join(work, 'cli'),
+        args: [],
+        env: { PATH: `${join(work, 'bin')}:/usr/bin:/bin`, WORK: work },
+        label: 'fake-cli login',
+        approve: 'Approve in the browser.',
+        // The kit's own grace for the groups it ends; it also bounds the wait for the group to be gone after SIGKILL.
+        killGraceMs: KILL_GRACE_MS,
+      }).then(
+        () => 'resolved',
+        (error: unknown) => error
+      )
+
+      // The browser opened and the publication waits.
+      while (publication === undefined) {
+        await new Promise((resolve) => setImmediate(resolve))
+      }
+
+      // Act
+      if (ending === 'the CLI exits') {
+        await writeFile(join(work, 'fifo'), '0\n')
+      } else {
+        await vi.advanceTimersByTimeAsync(BROWSER_OPEN_TIMEOUT_MS)
+      }
+
+      const result = await running
+
+      // Assert
+      expect(publication?.aborted).toBe(true)
+
+      expect(result).toEqual(
+        ending === 'the CLI exits'
+          ? 'resolved'
+          : expect.objectContaining({
+              code: 'TIMEOUT',
+              message: 'fake-cli login did not open the browser within 180 s.',
+            })
+      )
+    }
+  )
 })
