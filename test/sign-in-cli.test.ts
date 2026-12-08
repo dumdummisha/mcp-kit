@@ -13,7 +13,8 @@ import {
   type ISignIn,
   type NoTarget,
 } from '../src/sign-in.js'
-import { KILL_GRACE_MS } from '../src/process-group.js'
+import { sleep } from '../src/format.js'
+import { GROUP_POLL_MS, KILL_GRACE_MS } from '../src/process-group.js'
 import { runSignInCli } from '../src/sign-in-cli.js'
 import { isProcessRunning } from '../src/testing/process-fixture.js'
 
@@ -57,12 +58,21 @@ exit "\${OPEN_EXIT:-0}"
 let serverCount = 0
 
 // A sign-in whose credential the CLI keeps in its own cache: the kit stores none.
-const cliSignIn = async ({ openExit = '0', skipBrowser = '' } = {}) => {
+// A CLI that handles SIGTERM with cleanup that takes a moment (half a second, well inside the kit's two-second grace),
+// noting when it finished, as a CLI saving its cache before it exits would.
+const FAKE_CLI_CLEANING_UP = `#!/bin/sh
+printf '%s\\n' "$$" > "$WORK/pid"
+trap 'sleep 0.5; printf x > "$WORK/cleaned"; exit 0' TERM
+"$BROWSER" "${PKCE_URL}"
+while :; do sleep 1; done
+`
+
+const cliSignIn = async ({ openExit = '0', skipBrowser = '', script = FAKE_CLI } = {}) => {
   serverCount += 1
   const server = `kit-cli-${serverCount}`
   const work = join(home.path, `work-${serverCount}`)
   await mkdir(join(work, 'bin'), { recursive: true })
-  await writeFile(join(work, 'cli'), FAKE_CLI, { mode: 0o700 })
+  await writeFile(join(work, 'cli'), script, { mode: 0o700 })
 
   for (const opener of ['open', 'xdg-open']) {
     await writeFile(join(work, 'bin', opener), FAKE_OPEN, { mode: 0o700 })
@@ -299,4 +309,58 @@ describe('[sign-in-cli] runSignInCli', () => {
       )
     }
   )
+
+  it('should never start the CLI when the attempt cannot record its process group', async () => {
+    // Arrange - an attempt whose record of the group is refused
+    const { work } = await cliSignIn()
+    const controller = new AbortController()
+    onTestFinished(() => controller.abort())
+
+    const ctx: IAttemptContext = {
+      attemptId: 'attempt-1',
+      signal: controller.signal,
+      launch: () => Promise.reject(new Error('not used')),
+      attemptFile: (kind) => join(work, `${kind}-attempt-1`),
+      pending: () => Promise.resolve(),
+      // Refused only after a while (ten group poll periods), long enough for a CLI started without the record to write
+      // its pid, its first command.
+      recordProcessGroup: async () => {
+        await sleep(GROUP_POLL_MS * 10)
+
+        throw new Error('the attempt already ended')
+      },
+    }
+
+    // Act
+    const running = runSignInCli(ctx, {
+      command: join(work, 'cli'),
+      args: [],
+      env: { PATH: `${join(work, 'bin')}:/usr/bin:/bin`, WORK: work },
+      label: 'fake-cli login',
+      approve: 'Approve in the browser.',
+      // The kit's own grace for the groups it ends; it also bounds the wait for the group to be gone after SIGKILL.
+      killGraceMs: KILL_GRACE_MS,
+    })
+
+    // Assert - the guard has ended by the time the call returns; the CLI never wrote its pid
+    await expect(running).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+      message: 'fake-cli login could not record its process group, so it did not start.',
+    })
+
+    expect(existsSync(join(work, 'pid'))).toBe(false)
+  })
+
+  it('should give a CLI that handles SIGTERM its grace on an ordinary cancel', async () => {
+    // Arrange
+    const { signIn, work } = await cliSignIn({ script: FAKE_CLI_CLEANING_UP })
+    const { attempt } = await signIn.start({}, UNCANCELLED)
+
+    // Act
+    const cancelled = await signIn.cancel(attempt.attemptId, UNCANCELLED)
+
+    // Assert - its cleanup ran to the end before the group was gone
+    expect(cancelled.phase).toBe('cancelled')
+    expect(existsSync(join(work, 'cleaned'))).toBe(true)
+  })
 })

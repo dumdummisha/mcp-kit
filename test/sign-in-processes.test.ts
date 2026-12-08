@@ -1,4 +1,4 @@
-import { type ChildProcess, execFileSync, spawn } from 'node:child_process'
+import { type ChildProcess, execFileSync, spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
@@ -173,6 +173,9 @@ const cliWork = async (
   }
 
   execFileSync('mkfifo', [join(work, 'fifo')])
+  // Stops whatever of this work folder's CLI and guard still runs, even when a regression left them behind; pkill
+  // exits 1 when nothing matched.
+  onTestFinished(() => void spawnSync('pkill', ['-KILL', '-f', join(work, 'cli')]))
 
   return {
     env: { CHILD_CLI: join(work, 'cli'), CHILD_PATH: `${join(work, 'bin')}:/usr/bin:/bin`, CHILD_WORK: work },
@@ -393,6 +396,32 @@ describe('[sign-in] Attempts - across processes', () => {
     // Assert
     expect(isGroupAlive(group)).toBe(false)
     expect(cancelled).toMatchObject({ phase: 'interrupted', outcome: 'The server process that owned it ended.' })
+  })
+
+  it('should never start the CLI when its owner dies before the CLI’s group is recorded', async () => {
+    // Arrange - the owner's record of the group waits for a state database it holds itself, and its guard is up
+    const server = nextServer()
+    const cli = await cliWork()
+    const owner = spawnChild('cli', server, { ...cli.env, CHILD_HOLD_STATE: '1' })
+    await owner.next((event) => event.holding === true)
+    const isGuardRunning = (): boolean => spawnSync('pgrep', ['-f', join(cli.work, 'cli')]).status === 0
+
+    while (!isGuardRunning()) {
+      await sleep(GROUP_POLL_MS)
+    }
+
+    // Ten poll periods: far longer than a CLI the guard had started would take to write its pid, its first command.
+    await sleep(GROUP_POLL_MS * 10)
+
+    // Act
+    await owner.kill()
+
+    while (isGuardRunning()) {
+      await sleep(GROUP_POLL_MS)
+    }
+
+    // Assert - the guard ended without starting the CLI, which writes its pid first thing
+    expect(existsSync(join(cli.work, 'pid'))).toBe(false)
   })
 
   it('should keep the guard watching through a cancel’s SIGTERM, so the owner’s death during the grace ends the CLI', async () => {

@@ -1222,3 +1222,35 @@ describe('[sign-in] createSignIn - review round 3', () => {
     expect(status.attempt).toMatchObject({ phase: 'failed', outcome: teardown, supersededBy: next.attempt.attemptId })
   })
 })
+
+describe('[sign-in] createSignIn - review round 4', () => {
+  it('should reject recording a process group for an attempt that already ended, so nothing is launched', async () => {
+    // Arrange - another client logs the slot out while the step is about to record its program's group
+    const server = nextServer()
+    const other = testSignIn({ revoke: () => 'Revoke it at the test provider.' }, server)
+    let recorded: unknown = null
+
+    const signIn = testSignIn(
+      {
+        acquire: async (_target, ctx) => {
+          await other.logout?.({}, UNCANCELLED)
+          // Never probed: the refused record stores nothing.
+          recorded = await ctx.recordProcessGroup(process.pid).then(
+            () => 'recorded',
+            (error: unknown) => error
+          )
+
+          throw new Error('the step stops here')
+        },
+      },
+      server
+    )
+
+    // Act
+    const { attempt } = await signIn.start({}, UNCANCELLED)
+
+    // Assert
+    expect(recorded).toMatchObject({ code: 'ABORTED' })
+    expect(attempt.phase).toBe('cancelled')
+  })
+})

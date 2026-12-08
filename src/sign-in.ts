@@ -108,7 +108,8 @@ export interface IAttemptContext {
   // write still waits for the state, nothing is published.
   readonly pending: (approve: string, signal?: AbortSignal) => Promise<void>
   // Records the process group of an external program the step runs that can outlive this process (a CLI under its
-  // guard): until the operating system says that group is gone, a cancel does not return and no new attempt starts.
+  // guard), rejecting when the attempt already ended, so the step starts nothing. Until the operating system says that
+  // group is gone, a cancel does not return and no new attempt starts.
   readonly recordProcessGroup: (group: number) => Promise<void>
 }
 
@@ -583,8 +584,10 @@ export const createSignIn = <TTarget, TCredential>({
       },
       attemptFile: (kind) => join(attemptFolder, `${kind}-${attempt.id}`),
       recordProcessGroup: async (group) => {
+        // Refused, the attempt already ended: the program must not start, so this rejects.
         if (!(await state.recordProcessGroup(attempt, group))) {
           controller.abort('cancelled')
+          throw new ToolError('The attempt ended before its process group was recorded.', 'ABORTED')
         }
       },
       pending: async (approve, publishing) => {

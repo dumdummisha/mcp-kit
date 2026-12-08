@@ -7,7 +7,8 @@
 //     hang <value>: writes a commit by hand and stops inside that transaction, as a process killed mid-commit leaves
 //       the database (the production commit cannot be paused from outside)
 //   port <server>: starts a sign-in whose acquire step holds the loopback port CHILD_PORT until the attempt ends
-//   cli <server>: starts a sign-in whose acquire step runs the CLI CHILD_CLI through runSignInCli, with CHILD_PATH
+//   cli <server>: starts a sign-in whose acquire step runs the CLI CHILD_CLI through runSignInCli, with CHILD_PATH;
+//     with CHILD_HOLD_STATE, it first holds the state database, so the CLI's group is never recorded
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -55,6 +56,13 @@ const holdPort = async (ctx: IAttemptContext): Promise<string> => {
 }
 
 const runCli = async (ctx: IAttemptContext): Promise<string> => {
+  // With CHILD_HOLD_STATE, this process holds the state database through a connection of its own, so the attempt's
+  // record of the CLI's group waits behind it and is never made.
+  if (process.env.CHILD_HOLD_STATE !== undefined) {
+    new DatabaseSync(join(folder, 'state.sqlite'), { timeout: 0 }).exec('BEGIN IMMEDIATE')
+    say({ holding: true })
+  }
+
   await runSignInCli(ctx, {
     command: process.env.CHILD_CLI ?? '',
     args: ['sso', 'login'],

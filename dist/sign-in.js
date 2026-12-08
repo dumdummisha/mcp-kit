@@ -300,8 +300,10 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
             },
             attemptFile: (kind) => join(attemptFolder, `${kind}-${attempt.id}`),
             recordProcessGroup: async (group) => {
+                // Refused, the attempt already ended: the program must not start, so this rejects.
                 if (!(await state.recordProcessGroup(attempt, group))) {
                     controller.abort('cancelled');
+                    throw new ToolError('The attempt ended before its process group was recorded.', 'ABORTED');
                 }
             },
             pending: async (approve, publishing) => {
