@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import { type AddressInfo } from 'node:net'
+import { type AddressInfo, type Socket } from 'node:net'
 
 import { hasErrorCode, PublicToolError, ToolError } from './errors.js'
 
@@ -9,7 +9,7 @@ import { hasErrorCode, PublicToolError, ToolError } from './errors.js'
 // moment while it is joined); everything else is refused without ending the attempt, and nothing a request carried is
 // shown or logged. Every answer forbids caching and referrers and closes its connection. Reading a request is bounded by
 // Node's documented server defaults (headersTimeout 60 s, requestTimeout 300 s) while the attempt waits; once it has its
-// result, a request still being read is cut off, and one already read gets 409 without being answered.
+// result, every connection is closed (one that sent no headers yet included) but those whose request was read whole, which get 409 without being answered.
 
 export const IPV4_LOOPBACK = '127.0.0.1'
 export const IPV6_LOOPBACK = '::1'
@@ -58,26 +58,24 @@ export const serveLoopback = async <TResult>({
   answer,
 }: ILoopbackOptions<TResult>): Promise<ILoopback<TResult>> => {
   const servers: Server[] = []
-  const reading = new Set<IncomingMessage>()
+  // Every accepted connection, headers or not, and those whose request was read whole, which may finish their reply.
+  const sockets = new Set<Socket>()
+  const answering = new Set<Socket>()
   let buffered = 0
   let isSettled = false
   let settle = (_error: unknown, _result?: TResult, _isCancelled?: boolean): void => undefined
 
-  // A cancel drops every connection. A final answer cuts off the requests still being read and the idle connections,
-  // and lets a request already read get its 409.
+  // A cancel drops every connection. A final answer drops every connection but those whose request was read whole,
+  // which get their reply (409 for the others) and close.
   const closeAll = (isCancelled: boolean): void => {
     for (const server of servers) {
       server.close()
-
-      if (isCancelled) {
-        server.closeAllConnections()
-      } else {
-        server.closeIdleConnections()
-      }
     }
 
-    for (const request of reading) {
-      request.socket.destroy()
+    for (const socket of sockets) {
+      if (isCancelled || !answering.has(socket)) {
+        socket.destroy()
+      }
     }
   }
 
@@ -122,24 +120,20 @@ export const serveLoopback = async <TResult>({
     const chunks: Buffer[] = []
 
     try {
-      reading.add(request)
+      for await (const chunk of request as AsyncIterable<Buffer>) {
+        size += chunk.length
+        buffered += chunk.length
 
-      try {
-        for await (const chunk of request as AsyncIterable<Buffer>) {
-          size += chunk.length
-          buffered += chunk.length
+        if (buffered > maxBufferedBytes) {
+          respond({ status: 413 })
 
-          if (buffered > maxBufferedBytes) {
-            respond({ status: 413 })
-
-            return
-          }
-
-          chunks.push(chunk)
+          return
         }
-      } finally {
-        reading.delete(request)
+
+        chunks.push(chunk)
       }
+
+      answering.add(request.socket)
 
       if (isSettled) {
         respond({ status: 409 })
@@ -172,6 +166,13 @@ export const serveLoopback = async <TResult>({
         if (!response.headersSent) {
           response.writeHead(400, { 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' }).end()
         }
+      })
+    }).on('connection', (socket: Socket) => {
+      sockets.add(socket)
+
+      socket.once('close', () => {
+        sockets.delete(socket)
+        answering.delete(socket)
       })
     })
 

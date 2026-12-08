@@ -6,31 +6,29 @@ import { hasErrorCode, PublicToolError, ToolError } from './errors.js';
 // moment while it is joined); everything else is refused without ending the attempt, and nothing a request carried is
 // shown or logged. Every answer forbids caching and referrers and closes its connection. Reading a request is bounded by
 // Node's documented server defaults (headersTimeout 60 s, requestTimeout 300 s) while the attempt waits; once it has its
-// result, a request still being read is cut off, and one already read gets 409 without being answered.
+// result, every connection is closed (one that sent no headers yet included) but those whose request was read whole, which get 409 without being answered.
 export const IPV4_LOOPBACK = '127.0.0.1';
 export const IPV6_LOOPBACK = '::1';
 // Resolves once every address listens. A port another program holds on any of them fails it: an unknown listener is a
 // conflict, never another sign-in. A family the machine does not have (no IPv6) is one the browser cannot use either.
 export const serveLoopback = async ({ port, addresses, host, maxBufferedBytes, signal, answer, }) => {
     const servers = [];
-    const reading = new Set();
+    // Every accepted connection, headers or not, and those whose request was read whole, which may finish their reply.
+    const sockets = new Set();
+    const answering = new Set();
     let buffered = 0;
     let isSettled = false;
     let settle = (_error, _result, _isCancelled) => undefined;
-    // A cancel drops every connection. A final answer cuts off the requests still being read and the idle connections,
-    // and lets a request already read get its 409.
+    // A cancel drops every connection. A final answer drops every connection but those whose request was read whole,
+    // which get their reply (409 for the others) and close.
     const closeAll = (isCancelled) => {
         for (const server of servers) {
             server.close();
-            if (isCancelled) {
-                server.closeAllConnections();
-            }
-            else {
-                server.closeIdleConnections();
-            }
         }
-        for (const request of reading) {
-            request.socket.destroy();
+        for (const socket of sockets) {
+            if (isCancelled || !answering.has(socket)) {
+                socket.destroy();
+            }
         }
     };
     const result = new Promise((resolve, reject) => {
@@ -68,21 +66,16 @@ export const serveLoopback = async ({ port, addresses, host, maxBufferedBytes, s
         let size = 0;
         const chunks = [];
         try {
-            reading.add(request);
-            try {
-                for await (const chunk of request) {
-                    size += chunk.length;
-                    buffered += chunk.length;
-                    if (buffered > maxBufferedBytes) {
-                        respond({ status: 413 });
-                        return;
-                    }
-                    chunks.push(chunk);
+            for await (const chunk of request) {
+                size += chunk.length;
+                buffered += chunk.length;
+                if (buffered > maxBufferedBytes) {
+                    respond({ status: 413 });
+                    return;
                 }
+                chunks.push(chunk);
             }
-            finally {
-                reading.delete(request);
-            }
+            answering.add(request.socket);
             if (isSettled) {
                 respond({ status: 409 });
                 return;
@@ -107,6 +100,12 @@ export const serveLoopback = async ({ port, addresses, host, maxBufferedBytes, s
             if (!response.headersSent) {
                 response.writeHead(400, { 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' }).end();
             }
+        });
+    }).on('connection', (socket) => {
+        sockets.add(socket);
+        socket.once('close', () => {
+            sockets.delete(socket);
+            answering.delete(socket);
         });
     });
     if (signal.aborted) {

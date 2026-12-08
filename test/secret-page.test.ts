@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto'
+import { once } from 'node:events'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { createServer, request } from 'node:http'
+import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -271,6 +273,26 @@ describe('[secret-page] secretPage', () => {
     expect(submitted.status).toBe(204)
     expect(await ended).toBe('socket hang up')
     expect(await untilSettled(signIn, attemptId)).toBe('signed_in')
+  })
+
+  it('should close a connection that sent no headers yet once the right envelope ends the attempt', async () => {
+    // Arrange - a spare connection to the page's listener, as a browser opens one, with nothing sent on it
+    const browser = mockOpeningBrowser(onTestFinished)
+    const signIn = keySignIn()
+    const { html } = await startPage(signIn, browser.opened)
+    const spare = connect(Number(new URL(readSecretPage(html).url).port), '127.0.0.1')
+    onTestFinished(() => void spare.destroy())
+    await once(spare, 'connect')
+    const closed = once(spare, 'close')
+    // A request the listener answers after it has accepted the spare connection.
+    await send(readSecretPage(html).url, { path: '/other' })
+
+    // Act
+    const submitted = await submitSecretPage(html, 'key-123')
+
+    // Assert - the listener closed it; the test's timeout bounds the wait
+    expect(submitted.status).toBe(204)
+    await closed
   })
 
   it('should bound the secret so that its sealed envelope fits the listener’s budget exactly', async () => {
