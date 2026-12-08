@@ -1204,7 +1204,7 @@ describe('[sign-in] createSignIn - review round 3', () => {
 
     // Assert
     await expect(blocked).rejects.toThrow(
-      `Process group ${group}, which the previous sign-in's CLI ran in, still exists`
+      `Process group ${group}, recorded for the previous sign-in's CLI, still exists`
     )
     expect([whileHeld, whileRunning, after]).toStrictEqual(['held', 'running', 'released'])
     expect(retired).toBeNull()
@@ -1290,8 +1290,13 @@ describe('[sign-in] createSignIn - review round 4', () => {
     const cancelled = await signIn.cancel(attempt.attemptId, UNCANCELLED)
     const next = signIn.start({}, UNCANCELLED)
 
-    // Assert
-    expect(cancelled).toMatchObject({ phase: 'failed', outcome: teardown })
+    // Assert - the reply, not the recorded outcome, says why a new login fails
+    expect(cancelled).toMatchObject({
+      phase: 'failed',
+      outcome: `${teardown} The process group it recorded still exists, so a new login fails until it has ended.`,
+    })
+
+    expect((await signIn.status({}, { attemptId: attempt.attemptId }, UNCANCELLED)).attempt?.outcome).toBe(teardown)
     await expect(next).rejects.toMatchObject({ code: 'EXTERNAL_API_ERROR' })
   })
 
@@ -1366,5 +1371,26 @@ describe('[sign-in] createSignIn - review round 4', () => {
     // Assert
     expect(published).toMatchObject({ code: 'ABORTED' })
     expect(attempt.phase).toBe('failed')
+  })
+})
+
+describe('[sign-in] createSignIn - review round 5', () => {
+  it('should name the successor of an attempt that another slot of its claim replaced', async () => {
+    // Arrange - two sites share one claim (a callback port); site a's attempt ends, then site b's starts
+    const signIn = testSignIn<{ slot: string }>({
+      slot: ({ slot }) => slot,
+      claim: () => 'callback-port',
+      acquire: untilEnded,
+    })
+
+    const first = await signIn.start({ slot: 'a' }, UNCANCELLED)
+    await signIn.cancel(first.attempt.attemptId, UNCANCELLED)
+    const second = await signIn.start({ slot: 'b' }, UNCANCELLED)
+
+    // Act
+    const status = await signIn.status({ slot: 'a' }, { attemptId: first.attempt.attemptId }, UNCANCELLED)
+
+    // Assert
+    expect(status.attempt).toMatchObject({ phase: 'cancelled', supersededBy: second.attempt.attemptId })
   })
 })

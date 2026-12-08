@@ -148,11 +148,12 @@ export interface ISignIn<TTarget, TCredential> {
   readonly start: (target: TTarget, signal: AbortSignal) => Promise<IStartResult>
   readonly status: (target: TTarget, query: IStatusQuery, signal: AbortSignal) => Promise<ISignInStatus>
   // Returns once the owner has ended the attempt (its listener closed and its child gone), or once the owner is dead and
-  // any process group the attempt recorded is gone; either establishes that no program of the attempt still runs. Or it
-  // returns, once the owner has let go, an attempt that ended failed while its recorded group still exists (its owner
-  // recorded a teardown failure, or died after the attempt failed): the group was not confirmed gone, and no new attempt
-  // of the claim starts while that group exists. Neither establishes what an external program left in its own cache (a
-  // CLI killed mid-write can leave it unreadable), which the kit neither checks nor restores.
+  // any process group the attempt recorded is gone; either establishes that the CLI no longer runs (a guard that never
+  // started it can briefly outlive an owner that died before recording its group). Or it returns, once the owner has
+  // let go, an attempt that ended failed while its recorded group still exists (its owner recorded a teardown failure,
+  // or died after the attempt failed), saying so in the reply's outcome: the group was not confirmed gone, and no new
+  // attempt of the claim starts while that group exists. Neither establishes what an external program left in its own
+  // cache (a CLI killed mid-write can leave it unreadable), which the kit neither checks nor restores.
   readonly cancel: (attemptId: string, signal: AbortSignal) => Promise<IAttemptView>
   readonly logout:
     | ((target: TTarget, signal: AbortSignal) => Promise<{ readonly forgotten: boolean; readonly revoke: string }>)
@@ -325,7 +326,8 @@ export const createSignIn = <TTarget, TCredential>({
   }
 
   const view = async (state: ISignInStore, attempt: IAttempt, signal?: AbortSignal): Promise<IAttemptView> => {
-    const newest = await state.latest(attempt.claim, attempt.slot, signal)
+    // The claim's newest attempt, of whichever slot: a claim two slots share is replaced by either.
+    const newest = await state.latest(attempt.claim, undefined, signal)
 
     return {
       attemptId: attempt.id,
@@ -713,13 +715,13 @@ export const createSignIn = <TTarget, TCredential>({
         // Done once the owner let go of the claim (ending the attempt or dying) and no program the attempt recorded still
         // runs, or, once it let go of an attempt that ended failed, with that failure while the group exists (a teardown
         // failure): new attempts stay refused until it is gone.
+        let isRunning = false
+
         const isAnswered = async (): Promise<boolean> => {
           const ownership = await state.ownership(cancelled.claim, attemptId, open)
+          isRunning = ownership === 'running'
 
-          return (
-            ownership === 'released' ||
-            (ownership === 'running' && (await state.find(attemptId, open))?.phase === 'failed')
-          )
+          return ownership === 'released' || (isRunning && (await state.find(attemptId, open))?.phase === 'failed')
         }
 
         while (!(await isAnswered())) {
@@ -734,7 +736,20 @@ export const createSignIn = <TTarget, TCredential>({
           await sleep(LOCK_RETRY_MS)
         }
 
-        return view(state, (await state.find(attemptId, open)) ?? cancelled, open)
+        const shown = await view(state, (await state.find(attemptId, open)) ?? cancelled, open)
+
+        // The reply, not the recorded outcome, says why a new login fails now.
+        return isRunning
+          ? {
+              ...shown,
+              outcome: [
+                shown.outcome,
+                'The process group it recorded still exists, so a new login fails until it has ended.',
+              ]
+                .join(' ')
+                .trim(),
+            }
+          : shown
       }),
     logout:
       revoke === undefined

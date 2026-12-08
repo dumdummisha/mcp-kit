@@ -374,7 +374,7 @@ export const openSignInStore = async (scope: string, signal: AbortSignal): Promi
         // guard on its own schedule. Only the group's number is known, so a number still in use refuses.
         if (running !== null) {
           throw new PublicToolError(
-            `Process group ${running}, which the previous sign-in's CLI ran in, still exists, so that CLI may still ` +
+            `Process group ${running}, recorded for the previous sign-in's CLI, still exists, so that CLI may still ` +
               'be running; nothing was started. Call the login again once that group has ended.',
             'EXTERNAL_API_ERROR'
           )

@@ -98,7 +98,8 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
         return running;
     };
     const view = async (state, attempt, signal) => {
-        const newest = await state.latest(attempt.claim, attempt.slot, signal);
+        // The claim's newest attempt, of whichever slot: a claim two slots share is replaced by either.
+        const newest = await state.latest(attempt.claim, undefined, signal);
         return {
             attemptId: attempt.id,
             target: attempt.target,
@@ -395,10 +396,11 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
             // Done once the owner let go of the claim (ending the attempt or dying) and no program the attempt recorded still
             // runs, or, once it let go of an attempt that ended failed, with that failure while the group exists (a teardown
             // failure): new attempts stay refused until it is gone.
+            let isRunning = false;
             const isAnswered = async () => {
                 const ownership = await state.ownership(cancelled.claim, attemptId, open);
-                return (ownership === 'released' ||
-                    (ownership === 'running' && (await state.find(attemptId, open))?.phase === 'failed'));
+                isRunning = ownership === 'running';
+                return ownership === 'released' || (isRunning && (await state.find(attemptId, open))?.phase === 'failed');
             };
             while (!(await isAnswered())) {
                 if (open.aborted) {
@@ -407,7 +409,19 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
                 }
                 await sleep(LOCK_RETRY_MS);
             }
-            return view(state, (await state.find(attemptId, open)) ?? cancelled, open);
+            const shown = await view(state, (await state.find(attemptId, open)) ?? cancelled, open);
+            // The reply, not the recorded outcome, says why a new login fails now.
+            return isRunning
+                ? {
+                    ...shown,
+                    outcome: [
+                        shown.outcome,
+                        'The process group it recorded still exists, so a new login fails until it has ended.',
+                    ]
+                        .join(' ')
+                        .trim(),
+                }
+                : shown;
         }),
         logout: revoke === undefined
             ? undefined
