@@ -6,18 +6,18 @@ A shared library and repository template for local stdio MCP servers written in 
 - **Starting a new server repository?** [Make a package from the template](#make-a-package-from-the-template).
 - **Changing the kit?** See [Development](#development).
 
-Pre-release: not published to npm; you install it from a git commit.
+Published to npm as [`@dumdummisha/mcp-kit`](https://www.npmjs.com/package/@dumdummisha/mcp-kit).
 
 ## Install
 
-Pin the kit to a full commit sha, beside the SDK and zod it expects as peer dependencies:
+Add the kit beside the SDK and zod it expects as peer dependencies:
 
 ```sh
-pnpm add @dumdummisha/mcp-kit@github:dumdummisha/mcp-kit#<40-character commit sha> @modelcontextprotocol/server zod
+pnpm add @dumdummisha/mcp-kit @modelcontextprotocol/server zod
 pnpm add -D @modelcontextprotocol/client esbuild
 ```
 
-The kit is not on npm yet, so a git pin is the way to install it. That works because `dist/` is committed: installing a commit runs no build and no install script of the kit's own. A full sha names one commit for good, which is why the template's script accepts nothing shorter.
+A commit that is not released yet installs by a git pin to its full sha, `@dumdummisha/mcp-kit@github:dumdummisha/mcp-kit#<40-character commit sha>`. That works because `dist/` is committed: installing a commit runs no build and no install script of the kit's own. A full sha names one commit for good, which is why the template's script, which pins this way, accepts nothing shorter.
 
 `@modelcontextprotocol/client` and `esbuild` are optional peers. `./testing` needs the client; `./build` needs esbuild to bundle and the client to list a built server's tools. esbuild runs an install script of its own, so allow it in `pnpm-workspace.yaml` (the template does):
 
@@ -265,6 +265,8 @@ A release is a tag on a reviewed commit whose CI passed; a breaking change gets 
 
 1. Set `version` in `package.json` to the release's version, in a commit before the tag.
 2. Tag that commit `v<version>` and push the tag.
+
+The pushed tag runs the Release workflow (`.github/workflows/release.yml`), which checks and packs the tagged commit and publishes the package to npm with its provenance. npm trusts that workflow of this repository for the package (npm's trusted publishing), so the repository holds no npm token.
 
 ## License
 

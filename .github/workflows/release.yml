@@ -1,0 +1,59 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+jobs:
+  # Checks and packs the tagged commit with read access only: nothing that runs the repository's code can publish.
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      # Installs the pnpm version package.json pins in packageManager.
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: The tag names the package's version
+        run: test "$GITHUB_REF_NAME" = "v$(node -p "require('./package.json').version")"
+      - run: pnpm typecheck
+      - run: pnpm test
+      # The package ships dist/, so it is built from the tagged sources, and must match what the commit holds.
+      - run: pnpm build
+      - name: dist/ matches the sources
+        run: |
+          git diff --exit-code -- dist
+          test -z "$(git status --porcelain -- dist)" || { git status --porcelain -- dist; exit 1; }
+      - run: pnpm pack --pack-destination "$RUNNER_TEMP/package"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package
+          path: ${{ runner.temp }}/package/*.tgz
+          if-no-files-found: error
+
+  # Publishes the tarball the build made and runs none of the repository's code. npm trusts this workflow of this
+  # repository for the package (npm's trusted publishing, set on the package at npmjs.com), so there is no npm token:
+  # the job proves what it is with GitHub's OIDC token, and the same token signs the package's provenance.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      # Trusted publishing needs npm 11.5.1 or later, which every Node 24 since 24.5 ships. No registry-url here:
+      # setup-node would write an auth token setting that takes the place of the OIDC exchange.
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          name: package
+      # The access is the package's own publishConfig.
+      - run: npm publish ./*.tgz --provenance
