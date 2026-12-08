@@ -1,4 +1,5 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from 'node:fs';
+import { rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { promisify } from 'node:util';
@@ -89,9 +90,12 @@ export const createCliStubs = (onCleanup) => {
 };
 const isStubbedProgram = (command) => STUBBED_PROGRAMS.includes(command);
 // Waits on the folder's change events, never on a timer, so it also works on a mocked clock. It waits for the record's
-// bytes, not for the file: a program killed between creating the file and writing its line leaves it empty.
+// bytes, not for the file: a program killed between creating the file and writing its line leaves it empty. A folder
+// watch can start reporting after it is made and miss a write meanwhile (macOS's FSEvents, measured under load), so
+// until its first event a probe file is made and removed, and that event checks the record too.
 const untilRecorded = (dir, path, running) => new Promise((resolve, reject) => {
     let isSettled = false;
+    let isReporting = false;
     const watcher = watch(dir);
     const finish = (settle) => {
         if (isSettled) {
@@ -108,8 +112,18 @@ const untilRecorded = (dir, path, running) => new Promise((resolve, reject) => {
         finish(resolve);
         return true;
     };
-    watcher.on('change', check);
+    watcher.on('change', () => {
+        isReporting = true;
+        check();
+    });
     watcher.on('error', (error) => finish(() => reject(error)));
+    void (async () => {
+        const probe = join(dir, '.watch-probe');
+        while (!isReporting && !isSettled) {
+            await writeFile(probe, '');
+            await rm(probe, { force: true });
+        }
+    })().catch((error) => finish(() => reject(error)));
     running.then(() => check() || finish(() => reject(new Error(`The operation settled before ${path} was written`))), (error) => check() || finish(() => reject(new Error(`The operation failed before ${path}: ${String(error)}`))));
     check();
 });
