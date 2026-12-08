@@ -1,3 +1,5 @@
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { type FSWatcher } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -165,5 +167,68 @@ describe('[sign-in] createSignIn - cancellation watcher', () => {
     // Assert
     expect(whileSilent).toBeNull()
     expect(attempt.phase).toBe('pending')
+  })
+
+  it('should not answer a cancel from another client while the owner of an attempt whose watch failed still stops its group', async () => {
+    // Arrange - the step recorded the group of a stand-in program (one sleep leading its group, outliving the test) and
+    // stops it only when the test lets it
+    const program = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' })
+    const exited = once(program, 'exit')
+    onTestFinished(() => void program.kill('SIGKILL'))
+    await once(program, 'spawn')
+    const group = program.pid
+
+    if (group === undefined) {
+      throw new Error('The stand-in program did not start')
+    }
+
+    let letStop = (): void => undefined
+    const stopping = new Promise<void>((resolve) => (letStop = resolve))
+
+    const options = {
+      serverInfo: { name: 'kit-sign-in-watch-group', version: '0.0.0' },
+      prefix: 'test',
+      label: 'test key',
+      schema: z.string(),
+      slot: () => 'test',
+      acquire: async (_target: NoTarget, ctx: IAttemptContext): Promise<string> => {
+        await ctx.recordProcessGroup(group)
+        void ctx.pending('approve in the test')
+        await new Promise((resolve) => ctx.signal.addEventListener('abort', resolve))
+        await stopping
+        program.kill('SIGKILL')
+        await exited
+
+        throw new Error('the attempt ended')
+      },
+      verify: () => Promise.resolve(null),
+      check: () => Promise.resolve(null),
+    }
+
+    const owner = createSignIn<NoTarget, string>(options)
+    const other = createSignIn<NoTarget, string>(options)
+    onTestFinished(() => other.close())
+    onTestFinished(() => owner.close())
+    const { attempt } = await owner.start({}, UNCANCELLED)
+    watchers.at(-1)?.emit('error', new Error('the filesystem stopped reporting changes'))
+    let status = await other.status({}, { attemptId: attempt.attemptId }, UNCANCELLED)
+
+    while (status.attempt?.phase === 'pending') {
+      await new Promise((resolve) => setImmediate(resolve))
+      status = await other.status({}, { attemptId: attempt.attemptId }, UNCANCELLED)
+    }
+
+    // Act - several retry periods pass while the owner still holds the claim, then it stops the group
+    let isAnswered = false
+    const cancelling = other.cancel(attempt.attemptId, UNCANCELLED).finally(() => void (isAnswered = true))
+    await sleep(LOCK_RETRY_MS * 5)
+    const answeredWhileStopping = isAnswered
+    letStop()
+    const cancelled = await cancelling
+
+    // Assert
+    expect(status.attempt?.phase).toBe('failed')
+    expect(answeredWhileStopping).toBe(false)
+    expect(cancelled.phase).toBe('failed')
   })
 })

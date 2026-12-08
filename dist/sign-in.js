@@ -308,12 +308,16 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
             },
             pending: async (approve, publishing) => {
                 // A fence that refuses means the attempt was cancelled first: it ends now, whether or not a watch event came.
-                if (await state.pending(attempt, approve, publishing)) {
-                    report(await view(state, (await state.find(attempt.id)) ?? attempt));
-                }
-                else {
+                if (!(await state.pending(attempt, approve, publishing))) {
                     controller.abort('cancelled');
+                    return;
                 }
+                // The reply's own reads stop with the same signal, and nothing is announced once it has aborted.
+                const shown = await view(state, (await state.find(attempt.id, publishing)) ?? attempt, publishing);
+                if (publishing?.aborted === true) {
+                    throw new ToolError('The step ended before what to approve was announced.', 'ABORTED');
+                }
+                report(shown);
             },
         };
         const done = (async () => {
@@ -388,8 +392,15 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
                 local.controller.abort('cancelled');
                 await local.done;
             }
-            // Another process owns it: done once that process let go of the claim, by ending the attempt or by dying.
-            while (!(await state.released(cancelled.claim, attemptId, open))) {
+            // Done once the owner let go of the claim (ending the attempt or dying) and no program the attempt recorded still
+            // runs, or, once it let go of an attempt that ended failed, with that failure while the group exists (a teardown
+            // failure): new attempts stay refused until it is gone.
+            const isAnswered = async () => {
+                const ownership = await state.ownership(cancelled.claim, attemptId, open);
+                return (ownership === 'released' ||
+                    (ownership === 'running' && (await state.find(attemptId, open))?.phase === 'failed'));
+            };
+            while (!(await isAnswered())) {
                 if (open.aborted) {
                     throw new PublicToolError(`The attempt ${attemptId} is cancelled, but the process that owns it has not ended it yet; check it ` +
                         `with ${prefix}_auth_status.`, 'ABORTED');

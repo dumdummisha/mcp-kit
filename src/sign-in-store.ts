@@ -137,9 +137,13 @@ export interface ISignInStore {
   readonly elect: (claim: string, slot: string, target: string, signal: AbortSignal) => Promise<Election>
   // Interrupts the claim's live attempt when no process holds its owner lock: its owner died.
   readonly classify: (claim: string, signal: AbortSignal) => Promise<void>
-  // Whether the owner of the attempt has let go of the claim (it released the lock or died, or a newer attempt took it)
-  // and no process group the attempt recorded still runs.
-  readonly released: (claim: string, attemptId: string, signal: AbortSignal) => Promise<boolean>
+  // Whether the owner of the attempt still holds the claim; once it let go (it released the lock or died, or a newer
+  // attempt took it), whether a process group the attempt recorded still runs.
+  readonly ownership: (
+    claim: string,
+    attemptId: string,
+    signal: AbortSignal
+  ) => Promise<'held' | 'running' | 'released'>
   readonly find: (id: string, signal?: AbortSignal) => Promise<IAttempt | null>
   // The newest attempt of the claim, or of one slot under it.
   readonly latest: (claim: string, slot?: string, signal?: AbortSignal) => Promise<IAttempt | null>
@@ -279,6 +283,35 @@ export const openSignInStore = async (scope: string, signal: AbortSignal): Promi
     ).run(claim)
   }
 
+  // The recorded process group of the attempt while it still runs, by the operating system's own answer. A group seen
+  // gone is retired, so its number is never probed again. A group another account owns (EPERM) counts as running, so a
+  // reused number refuses rather than admits; any other answer is an error, never a guess. Inside a transaction.
+  const runningGroup = (attempt: IAttempt | null): number | null => {
+    const group = attempt?.process_group ?? null
+
+    if (attempt === null || group === null) {
+      return null
+    }
+
+    try {
+      process.kill(-group, 0)
+
+      return group
+    } catch (error) {
+      if (hasErrorCode(error, 'EPERM')) {
+        return group
+      }
+
+      if (!hasErrorCode(error, 'ESRCH')) {
+        throw error
+      }
+
+      db.prepare('UPDATE attempts SET process_group = NULL WHERE id = ?').run(attempt.id)
+
+      return null
+    }
+  }
+
   const fenced = (attempt: IAttempt, set: string, values: Record<string, string | number | null>): boolean =>
     db.prepare(`UPDATE attempts SET ${set} WHERE ${FENCE}`).run({ ...values, id: attempt.id, claim: attempt.claim })
       .changes === 1
@@ -338,11 +371,11 @@ export const openSignInStore = async (scope: string, signal: AbortSignal): Promi
         const running = runningGroup(latestIn(claim))
 
         // The lock says the previous owner is gone, not that the program it ran is: a dead owner's CLI is killed by its
-        // guard on its own schedule, and may still be writing the cache a new attempt would use.
+        // guard on its own schedule. Only the group's number is known, so a number still in use refuses.
         if (running !== null) {
           throw new PublicToolError(
-            `The previous sign-in's CLI (process group ${running}) has not ended, so it may still be writing its ` +
-              'cache; nothing was started. Call the login again once it has ended.',
+            `Process group ${running}, which the previous sign-in's CLI ran in, still exists, so that CLI may still ` +
+              'be running; nothing was started. Call the login again once that group has ended.',
             'EXTERNAL_API_ERROR'
           )
         }
@@ -393,22 +426,21 @@ export const openSignInStore = async (scope: string, signal: AbortSignal): Promi
         }
       }, signal)
     },
-    released: async (claim, attemptId, signal) => {
+    ownership: async (claim, attemptId, signal) => {
       const path = await prepare(`${claim}.owner.lock`)
 
       return transaction(() => {
-        if (runningGroup(findIn(attemptId)) !== null) {
-          return false
+        if (latestIn(claim)?.id === attemptId) {
+          const lock = tryLock(path)
+
+          if (lock === null) {
+            return 'held'
+          }
+
+          lock.release()
         }
 
-        if (latestIn(claim)?.id !== attemptId) {
-          return true
-        }
-
-        const lock = tryLock(path)
-        lock?.release()
-
-        return lock !== null
+        return runningGroup(findIn(attemptId)) === null ? 'released' : 'running'
       }, signal)
     },
     find: (id, signal) => transaction(() => findIn(id), signal),
@@ -552,24 +584,6 @@ const pause = async (signal?: AbortSignal): Promise<void> => {
   assertNotAborted(signal)
   await sleep(LOCK_RETRY_MS)
   assertNotAborted(signal)
-}
-
-// The recorded process group of the attempt while it still runs, by the operating system's own answer; a group another
-// account owns (EPERM) counts as running, so a reused id refuses rather than admits.
-const runningGroup = (attempt: IAttempt | null): number | null => {
-  const group = attempt?.process_group ?? null
-
-  if (group === null) {
-    return null
-  }
-
-  try {
-    process.kill(-group, 0)
-
-    return group
-  } catch (error) {
-    return hasErrorCode(error, 'ESRCH') ? null : group
-  }
 }
 
 // A write-ahead log sidecar means a database in a mode the state does not use; it is refused, never removed, since a

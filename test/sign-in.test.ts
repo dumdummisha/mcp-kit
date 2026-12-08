@@ -23,13 +23,36 @@ import {
 import { LOCK_RETRY_MS, openSignInStore } from '../src/sign-in-store.js'
 
 // The module reads the home folder through node:os; this file's home is a private temporary folder, so no test touches
-// the user's own state.
-const { home } = vi.hoisted(() => ({ home: { path: '' } }))
+// the user's own state. A test can run a step of its own once an attempt's pending write has committed.
+const { home, afterPendingWrite } = vi.hoisted(() => ({
+  home: { path: '' },
+  afterPendingWrite: { run: null as (() => void) | null },
+}))
 
 vi.mock('node:os', async (importOriginal) => {
   const os = await importOriginal<typeof import('node:os')>()
 
   return { ...os, homedir: () => home.path }
+})
+
+vi.mock('../src/sign-in-store.js', async (importOriginal) => {
+  const module = await importOriginal<typeof import('../src/sign-in-store.js')>()
+
+  const openSignInStore: typeof module.openSignInStore = async (...args) => {
+    const store = await module.openSignInStore(...args)
+
+    return {
+      ...store,
+      pending: async (...pending) => {
+        const written = await store.pending(...pending)
+        afterPendingWrite.run?.()
+
+        return written
+      },
+    }
+  }
+
+  return { ...module, openSignInStore }
 })
 
 home.path = await mkdtemp(join(tmpdir(), 'mcp-kit-sign-in-'))
@@ -59,6 +82,33 @@ const untilEnded = (_target: unknown, ctx: IAttemptContext): Promise<string> =>
     void ctx.pending('approve in the test')
     ctx.signal.addEventListener('abort', () => reject(new Error('the attempt ended')))
   })
+
+// A process leading its own group, standing in for a CLI's guard: one `sleep` with no descendants, stopped through its
+// handle. Its 30 s outlive any test, which stops it (or its cleanup does).
+const groupLeader = async (): Promise<{ group: number; stop: () => Promise<void> }> => {
+  const program = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' })
+  const exited = once(program, 'exit')
+
+  onTestFinished(() => {
+    if (program.exitCode === null && program.signalCode === null) {
+      program.kill('SIGKILL')
+    }
+  })
+
+  await once(program, 'spawn')
+
+  if (program.pid === undefined) {
+    throw new Error('The stand-in program did not start')
+  }
+
+  return {
+    group: program.pid,
+    stop: async () => {
+      program.kill('SIGKILL')
+      await exited
+    },
+  }
+}
 
 const nextServer = (): string => {
   serverCount += 1
@@ -1137,33 +1187,27 @@ describe('[sign-in] createSignIn - review round 3', () => {
       throw new Error('the first claimant was not elected')
     }
 
-    // Its own process group, standing in for a CLI's guard; it outlives the test unless the test kills it.
-    const program = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' })
-    const group = program.pid ?? 0
-    const exited = once(program, 'exit')
-
-    onTestFinished(() => {
-      if (program.exitCode === null && program.signalCode === null) {
-        program.kill('SIGKILL')
-      }
-    })
-
+    const { group, stop } = await groupLeader()
     await store.recordProcessGroup(elected.attempt, group)
+    const whileHeld = await store.ownership('portal', elected.attempt.id, UNCANCELLED)
     elected.lock.release()
 
     // Act
     const blocked = store.elect('portal', 'portal', '{}', UNCANCELLED)
-    const releasedWhileRunning = await store.released('portal', elected.attempt.id, UNCANCELLED)
+    const whileRunning = await store.ownership('portal', elected.attempt.id, UNCANCELLED)
     await expect(blocked).rejects.toMatchObject({ code: 'EXTERNAL_API_ERROR' })
-    process.kill(-group, 'SIGKILL')
-    await exited
-    const releasedAfter = await store.released('portal', elected.attempt.id, UNCANCELLED)
+    await stop()
+    const after = await store.ownership('portal', elected.attempt.id, UNCANCELLED)
+    const retired = (await store.find(elected.attempt.id))?.process_group
     const next = await store.elect('portal', 'portal', '{}', UNCANCELLED)
     onTestFinished(() => ('lock' in next ? next.lock.release() : undefined))
 
     // Assert
-    await expect(blocked).rejects.toThrow(`The previous sign-in's CLI (process group ${group}) has not ended`)
-    expect([releasedWhileRunning, releasedAfter]).toStrictEqual([false, true])
+    await expect(blocked).rejects.toThrow(
+      `Process group ${group}, which the previous sign-in's CLI ran in, still exists`
+    )
+    expect([whileHeld, whileRunning, after]).toStrictEqual(['held', 'running', 'released'])
+    expect(retired).toBeNull()
     expect('attempt' in next).toBe(true)
   })
 
@@ -1224,6 +1268,33 @@ describe('[sign-in] createSignIn - review round 3', () => {
 })
 
 describe('[sign-in] createSignIn - review round 4', () => {
+  it('should answer a cancel with the teardown failure of a group still present, and start nothing after it', async () => {
+    // Arrange - the step recorded a group it cannot stop
+    const { group } = await groupLeader()
+    const teardown = 'fake-cli login did not stop: its process group outlived SIGKILL.'
+
+    const signIn = testSignIn({
+      acquire: async (_target, ctx) => {
+        await ctx.recordProcessGroup(group)
+
+        return new Promise((_resolve, reject) => {
+          void ctx.pending('approve in the test')
+          ctx.signal.addEventListener('abort', () => reject(new AttemptTeardownError(teardown)))
+        })
+      },
+    })
+
+    const { attempt } = await signIn.start({}, UNCANCELLED)
+
+    // Act - the cancel returns though the group remains
+    const cancelled = await signIn.cancel(attempt.attemptId, UNCANCELLED)
+    const next = signIn.start({}, UNCANCELLED)
+
+    // Assert
+    expect(cancelled).toMatchObject({ phase: 'failed', outcome: teardown })
+    await expect(next).rejects.toMatchObject({ code: 'EXTERNAL_API_ERROR' })
+  })
+
   it('should reject recording a process group for an attempt that already ended, so nothing is launched', async () => {
     // Arrange - another client logs the slot out while the step is about to record its program's group
     const server = nextServer()
@@ -1252,5 +1323,48 @@ describe('[sign-in] createSignIn - review round 4', () => {
     // Assert
     expect(recorded).toMatchObject({ code: 'ABORTED' })
     expect(attempt.phase).toBe('cancelled')
+  })
+
+  it('should announce nothing when the opening stage ends while the reply’s reads wait for the state', async () => {
+    // Arrange - once the pending write commits, another connection holds the state database and the stage ends
+    const server = nextServer()
+    const stage = new AbortController()
+    const holding = deferred<DatabaseSync>()
+    let published: unknown = null
+    onTestFinished(() => void (afterPendingWrite.run = null))
+
+    afterPendingWrite.run = () => {
+      afterPendingWrite.run = null
+      const holder = new DatabaseSync(join(home.path, `.${server}`, 'sign-in', 'state.sqlite'), { timeout: 0 })
+      holder.exec('BEGIN IMMEDIATE')
+      stage.abort()
+      holding.resolve(holder)
+    }
+
+    const signIn = testSignIn(
+      {
+        acquire: async (_target, ctx) => {
+          published = await ctx.pending('approve in the test', stage.signal).then(
+            () => 'announced',
+            (error: unknown) => error
+          )
+
+          throw new Error('the step stops here')
+        },
+      },
+      server
+    )
+
+    // Act - the holder lets go after several retry periods
+    const starting = signIn.start({}, UNCANCELLED)
+    const holder = await holding.promise
+    await sleep(LOCK_RETRY_MS * 5)
+    holder.exec('ROLLBACK')
+    holder.close()
+    const { attempt } = await starting
+
+    // Assert
+    expect(published).toMatchObject({ code: 'ABORTED' })
+    expect(attempt.phase).toBe('failed')
   })
 })

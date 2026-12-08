@@ -105,11 +105,11 @@ export interface IAttemptContext {
   // A private path for a helper file of the attempt, removed when the attempt ends and at the claim's next start.
   readonly attemptFile: (kind: 'opener') => string
   // Publishes what the human approves (public text); the login call returns with it. Once `signal` aborts while the
-  // write still waits for the state, nothing is published.
+  // write or the reply's reads still wait for the state, nothing is published.
   readonly pending: (approve: string, signal?: AbortSignal) => Promise<void>
   // Records the process group of an external program the step runs that can outlive this process (a CLI under its
   // guard), rejecting when the attempt already ended, so the step starts nothing. Until the operating system says that
-  // group is gone, a cancel does not return and no new attempt starts.
+  // group is gone, no new attempt starts, and a cancel returns only with the attempt's failure.
   readonly recordProcessGroup: (group: number) => Promise<void>
 }
 
@@ -147,10 +147,12 @@ export interface ISignIn<TTarget, TCredential> {
   readonly label: string
   readonly start: (target: TTarget, signal: AbortSignal) => Promise<IStartResult>
   readonly status: (target: TTarget, query: IStatusQuery, signal: AbortSignal) => Promise<ISignInStatus>
-  // Returns once the owner has ended the attempt (its listener closed and its child gone, or a teardown failure
-  // recorded), or once the owner is dead and any process group the attempt recorded is gone. That establishes that no
-  // program of the attempt still runs; it does not establish what an external program left in its own cache (a CLI
-  // killed mid-write can leave it unreadable), which the kit neither checks nor restores.
+  // Returns once the owner has ended the attempt (its listener closed and its child gone), or once the owner is dead and
+  // any process group the attempt recorded is gone; either establishes that no program of the attempt still runs. Or it
+  // returns, once the owner has let go, an attempt that ended failed while its recorded group still exists (its owner
+  // recorded a teardown failure, or died after the attempt failed): the group was not confirmed gone, and no new attempt
+  // of the claim starts while that group exists. Neither establishes what an external program left in its own cache (a
+  // CLI killed mid-write can leave it unreadable), which the kit neither checks nor restores.
   readonly cancel: (attemptId: string, signal: AbortSignal) => Promise<IAttemptView>
   readonly logout:
     | ((target: TTarget, signal: AbortSignal) => Promise<{ readonly forgotten: boolean; readonly revoke: string }>)
@@ -592,11 +594,20 @@ export const createSignIn = <TTarget, TCredential>({
       },
       pending: async (approve, publishing) => {
         // A fence that refuses means the attempt was cancelled first: it ends now, whether or not a watch event came.
-        if (await state.pending(attempt, approve, publishing)) {
-          report(await view(state, (await state.find(attempt.id)) ?? attempt))
-        } else {
+        if (!(await state.pending(attempt, approve, publishing))) {
           controller.abort('cancelled')
+
+          return
         }
+
+        // The reply's own reads stop with the same signal, and nothing is announced once it has aborted.
+        const shown = await view(state, (await state.find(attempt.id, publishing)) ?? attempt, publishing)
+
+        if (publishing?.aborted === true) {
+          throw new ToolError('The step ended before what to approve was announced.', 'ABORTED')
+        }
+
+        report(shown)
       },
     }
 
@@ -699,8 +710,19 @@ export const createSignIn = <TTarget, TCredential>({
           await local.done
         }
 
-        // Another process owns it: done once that process let go of the claim, by ending the attempt or by dying.
-        while (!(await state.released(cancelled.claim, attemptId, open))) {
+        // Done once the owner let go of the claim (ending the attempt or dying) and no program the attempt recorded still
+        // runs, or, once it let go of an attempt that ended failed, with that failure while the group exists (a teardown
+        // failure): new attempts stay refused until it is gone.
+        const isAnswered = async (): Promise<boolean> => {
+          const ownership = await state.ownership(cancelled.claim, attemptId, open)
+
+          return (
+            ownership === 'released' ||
+            (ownership === 'running' && (await state.find(attemptId, open))?.phase === 'failed')
+          )
+        }
+
+        while (!(await isAnswered())) {
           if (open.aborted) {
             throw new PublicToolError(
               `The attempt ${attemptId} is cancelled, but the process that owns it has not ended it yet; check it ` +

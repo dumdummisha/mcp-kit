@@ -53,7 +53,7 @@ export interface ISignInStore {
     readonly attemptFolder: (claim: string) => Promise<string>;
     readonly elect: (claim: string, slot: string, target: string, signal: AbortSignal) => Promise<Election>;
     readonly classify: (claim: string, signal: AbortSignal) => Promise<void>;
-    readonly released: (claim: string, attemptId: string, signal: AbortSignal) => Promise<boolean>;
+    readonly ownership: (claim: string, attemptId: string, signal: AbortSignal) => Promise<'held' | 'running' | 'released'>;
     readonly find: (id: string, signal?: AbortSignal) => Promise<IAttempt | null>;
     readonly latest: (claim: string, slot?: string, signal?: AbortSignal) => Promise<IAttempt | null>;
     readonly pending: (attempt: IAttempt, approve: string, signal?: AbortSignal) => Promise<boolean>;
