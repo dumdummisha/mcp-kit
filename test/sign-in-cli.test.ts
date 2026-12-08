@@ -55,9 +55,6 @@ printf '%s\\n' "$1" > "$WORK/opened"
 exit "\${OPEN_EXIT:-0}"
 `
 
-let serverCount = 0
-
-// A sign-in whose credential the CLI keeps in its own cache: the kit stores none.
 // A CLI that handles SIGTERM with cleanup that takes a moment (half a second, well inside the kit's two-second grace),
 // noting when it finished, as a CLI saving its cache before it exits would.
 const FAKE_CLI_CLEANING_UP = `#!/bin/sh
@@ -67,6 +64,9 @@ trap 'sleep 0.5; printf x > "$WORK/cleaned"; exit 0' TERM
 while :; do sleep 1; done
 `
 
+let serverCount = 0
+
+// A sign-in whose credential the CLI keeps in its own cache: the kit stores none.
 const cliSignIn = async ({ openExit = '0', skipBrowser = '', script = FAKE_CLI } = {}) => {
   serverCount += 1
   const server = `kit-cli-${serverCount}`
