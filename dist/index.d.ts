@@ -9,7 +9,6 @@ export { DEFAULT_IMAGE_PROMPT, IMAGE_MIME_TO_EXTENSION, type IImageReading, type
 export { parseJsonLines, parseJsonObject } from './json-lines.js';
 export { type ILoadOnce, loadOnce } from './load-once.js';
 export { Logger } from './logger.js';
-export { type ILoginSteps, loginRequiredHint, STOP_LOOKING_FOR_CREDENTIAL } from './login-hint.js';
 export { MarkdownBuilder } from './markdown.js';
 export { firstVideoStream, type IMediaProbe, probeMedia } from './media-probe.js';
 export { CLAUDE_HOOKS_OFF_SETTINGS, CLAUDE_MEMORY_OFF_ENV, type IModelPromptRequest, isClaudeModel, runModelPrompt, } from './model-prompt.js';
@@ -23,6 +22,7 @@ export { createKeySignIn, type IKeyInput, type IKeyOutput, type IKeySignIn, type
 export { type ISecretPageOptions, secretPage } from './secret-page.js';
 export { type AttemptPhase, type AuthErrorCode, BROWSER_COMMAND, createSignIn, type IAttemptContext, type IAttemptView, type ICredentialCheck, type ISignIn, type ISignInOptions, type ISignInStatus, type IStartResult, type IStoredSignIn, type IStoredSignInOptions, NO_TARGET, type NoTarget, SignInRequiredError, storedSignIn, } from './sign-in.js';
 export { type ISignInCliOptions, runSignInCli } from './sign-in-cli.js';
+export { registerSignInTools } from './sign-in-tools.js';
 export { loadServedSkills, skillsDirectory } from './skills.js';
 export { assertMigrationsNumbered, assertSupportedSchema, type ISqliteMigration, migrateSqlite, rollBackOpenTransaction, } from './sqlite-migrations.js';
 export { type IRunSubprocessOptions, type ISubprocessResult, runSubprocess, stderrDetail } from './subprocess.js';

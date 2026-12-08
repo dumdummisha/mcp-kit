@@ -1,0 +1,220 @@
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { type Client } from '@modelcontextprotocol/client'
+import { McpServer } from '@modelcontextprotocol/server'
+import { z } from 'zod'
+import { afterAll, describe, expect, it, onTestFinished, vi } from 'vitest'
+
+import { secretPage } from '../src/secret-page.js'
+import { createSignIn, NO_TARGET, storedSignIn } from '../src/sign-in.js'
+import { registerSignInTools } from '../src/sign-in-tools.js'
+import { mockOpeningBrowser, submitSecretPage } from '../src/testing/browsers.js'
+import { connectInMemory } from '../src/testing/in-memory.js'
+import { toolNameProblem } from '../src/testing/tool-names.js'
+
+const { home } = vi.hoisted(() => ({ home: { path: '' } }))
+
+vi.mock('node:os', async (importOriginal) => {
+  const os = await importOriginal<typeof import('node:os')>()
+
+  return { ...os, homedir: () => home.path }
+})
+
+home.path = await mkdtemp(join(tmpdir(), 'mcp-kit-sign-in-tools-'))
+
+afterAll(() => rm(home.path, { recursive: true, force: true }))
+
+let serverCount = 0
+
+const nextServer = (): { name: string; version: string } => {
+  serverCount += 1
+
+  return { name: `kit-tools-${serverCount}`, version: '0.0.0' }
+}
+
+const call = async (client: Client, name: string, args: Record<string, unknown> = {}): Promise<unknown> => {
+  const result = await client.callTool({ name, arguments: args })
+  const [block] = result.content as { type: string; text: string }[]
+
+  return JSON.parse(block?.text ?? 'null')
+}
+
+// The Fireflies-style call site: a key pasted into the page, stored once the provider knows it.
+const connectNotes = async (): Promise<{ client: Client; serverName: string }> => {
+  const serverInfo = nextServer()
+
+  const signIn = storedSignIn({
+    serverInfo,
+    prefix: 'notes',
+    slot: 'api-key',
+    label: 'Notes API key',
+    acquire: secretPage({ label: 'Notes API key', issuerPage: 'https://notes.example/keys' }),
+    verify: () => Promise.resolve('ada@example.com'),
+    revoke: 'Revoke the key at https://notes.example/keys.',
+  })
+
+  onTestFinished(() => signIn.close())
+
+  const client = await connectInMemory(() => {
+    const server = new McpServer(serverInfo)
+    registerSignInTools(server, signIn, NO_TARGET)
+
+    return server
+  }, onTestFinished)
+
+  return { client, serverName: serverInfo.name }
+}
+
+describe('[sign-in-tools] registerSignInTools', () => {
+  it('should register login, status, cancel and logout with names every client keeps and truthful annotations', async () => {
+    // Arrange
+    const { client, serverName } = await connectNotes()
+
+    // Act
+    const { tools } = await client.listTools()
+
+    // Assert
+    expect(tools.map(({ name, annotations }) => ({ name, annotations }))).toStrictEqual([
+      {
+        name: 'notes_login',
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      },
+      { name: 'notes_auth_status', annotations: { readOnlyHint: true, openWorldHint: true } },
+      {
+        name: 'notes_login_cancel',
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      },
+      {
+        name: 'notes_logout',
+        annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+      },
+    ])
+
+    expect(tools.map(({ name }) => toolNameProblem(serverName, name))).toStrictEqual([
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    ])
+  })
+
+  it('should sign in from the login tool, report it through status, and forget it with logout', async () => {
+    // Arrange
+    const browser = mockOpeningBrowser(onTestFinished)
+    const { client } = await connectNotes()
+
+    // Act
+    const login = (await call(client, 'notes_login')) as { attempt: { attemptId: string } }
+    const attemptId = login.attempt.attemptId
+    const pending = await call(client, 'notes_auth_status', { attemptId })
+    await submitSecretPage(await readFile(browser.opened[0] ?? '', 'utf8'), 'key-1')
+    let status = (await call(client, 'notes_auth_status', { attemptId })) as { attempt: { phase: string } }
+
+    while (status.attempt.phase === 'pending') {
+      await new Promise((resolve) => setImmediate(resolve))
+      status = (await call(client, 'notes_auth_status', { attemptId })) as { attempt: { phase: string } }
+    }
+
+    const logout = await call(client, 'notes_logout')
+    const after = await call(client, 'notes_auth_status')
+
+    // Assert
+    expect(login).toStrictEqual({
+      outcome: 'started',
+      attempt: {
+        attemptId: expect.any(String),
+        target: '{}',
+        phase: 'pending',
+        approve:
+          'Paste the Notes API key (from https://notes.example/keys) into the page that opened in the browser and ' +
+          'press Send.',
+      },
+      next:
+        `Tell the human what to approve. Then call notes_auth_status with attemptId "${attemptId}" for the result; ` +
+        'notes_login_cancel with it ends the attempt.',
+    })
+
+    expect(pending).toMatchObject({ attempt: { phase: 'pending' }, credential: { state: 'missing' } })
+
+    expect(status).toStrictEqual({
+      attempt: expect.objectContaining({ phase: 'signed_in', identity: 'ada@example.com' }),
+      credential: { state: 'works', identity: 'ada@example.com' },
+    })
+
+    expect(logout).toStrictEqual({ forgotten: true, revoke: 'Revoke the key at https://notes.example/keys.' })
+    expect(after).toMatchObject({ credential: { state: 'missing', detail: 'No Notes API key is stored.' } })
+  })
+
+  it('should cancel an attempt through the cancel tool, and refuse an unknown attempt id as an error result', async () => {
+    // Arrange
+    mockOpeningBrowser(onTestFinished)
+    const { client } = await connectNotes()
+    const login = (await call(client, 'notes_login')) as { attempt: { attemptId: string } }
+
+    // Act
+    const cancelled = await call(client, 'notes_login_cancel', { attemptId: login.attempt.attemptId })
+    const unknown = await client.callTool({ name: 'notes_login_cancel', arguments: { attemptId: 'no-such' } })
+
+    // Assert
+    expect(cancelled).toMatchObject({ phase: 'cancelled', outcome: 'cancelled with notes_login_cancel' })
+    expect(unknown.isError).toBe(true)
+    expect(unknown.content).toStrictEqual([
+      {
+        type: 'text',
+        text: JSON.stringify({ error: { message: 'There is no sign-in attempt no-such.', code: 'NOT_FOUND' } }),
+      },
+    ])
+  })
+
+  it('should answer busy, naming the cancel call, when another target holds the shared claim', async () => {
+    // Arrange - two sites share one fixed callback port, as Atlassian's do
+    const serverInfo = nextServer()
+
+    const signIn = createSignIn<{ site: string }, string>({
+      serverInfo,
+      prefix: 'jira',
+      label: 'Atlassian sign-in',
+      schema: z.string(),
+      slot: ({ site }) => `site-${site}`,
+      claim: () => 'callback-port',
+      acquire: (_target, ctx) =>
+        new Promise((_resolve, reject) => {
+          ctx.pending('Approve the Atlassian app.')
+          ctx.signal.addEventListener('abort', () => reject(new Error('the attempt ended')))
+        }),
+      verify: () => Promise.resolve(null),
+      check: () => Promise.resolve(null),
+    })
+
+    onTestFinished(() => signIn.close())
+
+    const client = await connectInMemory(() => {
+      const server = new McpServer(serverInfo)
+      registerSignInTools(server, signIn, z.object({ site: z.string().describe('The site, for example "acme"') }))
+
+      return server
+    }, onTestFinished)
+
+    const first = (await call(client, 'jira_login', { site: 'acme' })) as { attempt: { attemptId: string } }
+
+    // Act
+    const joined = await call(client, 'jira_login', { site: 'acme' })
+    const busy = await call(client, 'jira_login', { site: 'other' })
+    const { tools } = await client.listTools()
+
+    // Assert
+    expect(joined).toMatchObject({ outcome: 'joined', attempt: { attemptId: first.attempt.attemptId } })
+
+    expect(busy).toMatchObject({
+      outcome: 'busy',
+      attempt: { attemptId: first.attempt.attemptId, target: '{"site":"acme"}' },
+      next:
+        'Another sign-in ({"site":"acme"}) holds what this one needs. Wait for it with jira_auth_status, or end it ' +
+        `with jira_login_cancel and attemptId "${first.attempt.attemptId}", then call jira_login again.`,
+    })
+
+    expect(tools.map(({ name }) => name)).toStrictEqual(['jira_login', 'jira_auth_status', 'jira_login_cancel'])
+  })
+})

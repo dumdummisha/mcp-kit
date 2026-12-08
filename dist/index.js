@@ -9,7 +9,6 @@ export { DEFAULT_IMAGE_PROMPT, IMAGE_MIME_TO_EXTENSION, readImage, readImageByte
 export { parseJsonLines, parseJsonObject } from './json-lines.js';
 export { loadOnce } from './load-once.js';
 export { Logger } from './logger.js';
-export { loginRequiredHint, STOP_LOOKING_FOR_CREDENTIAL } from './login-hint.js';
 export { MarkdownBuilder } from './markdown.js';
 export { firstVideoStream, probeMedia } from './media-probe.js';
 export { CLAUDE_HOOKS_OFF_SETTINGS, CLAUDE_MEMORY_OFF_ENV, isClaudeModel, runModelPrompt, } from './model-prompt.js';
@@ -23,6 +22,7 @@ export { createKeySignIn, loginCommand, } from './key-sign-in.js';
 export { secretPage } from './secret-page.js';
 export { BROWSER_COMMAND, createSignIn, NO_TARGET, SignInRequiredError, storedSignIn, } from './sign-in.js';
 export { runSignInCli } from './sign-in-cli.js';
+export { registerSignInTools } from './sign-in-tools.js';
 export { loadServedSkills, skillsDirectory } from './skills.js';
 export { assertMigrationsNumbered, assertSupportedSchema, migrateSqlite, rollBackOpenTransaction, } from './sqlite-migrations.js';
 export { runSubprocess, stderrDetail } from './subprocess.js';

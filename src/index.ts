@@ -32,7 +32,6 @@ export {
 export { parseJsonLines, parseJsonObject } from './json-lines.js'
 export { type ILoadOnce, loadOnce } from './load-once.js'
 export { Logger } from './logger.js'
-export { type ILoginSteps, loginRequiredHint, STOP_LOOKING_FOR_CREDENTIAL } from './login-hint.js'
 export { MarkdownBuilder } from './markdown.js'
 export { firstVideoStream, type IMediaProbe, probeMedia } from './media-probe.js'
 export {
@@ -115,6 +114,7 @@ export {
   storedSignIn,
 } from './sign-in.js'
 export { type ISignInCliOptions, runSignInCli } from './sign-in-cli.js'
+export { registerSignInTools } from './sign-in-tools.js'
 export { loadServedSkills, skillsDirectory } from './skills.js'
 export {
   assertMigrationsNumbered,
