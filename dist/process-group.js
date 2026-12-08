@@ -48,7 +48,7 @@ export const spawnGroup = ({ program, args, cwd, env, stdio, timeoutMs, killGrac
         triggerFinish();
     };
     const onAbort = () => stop('abort');
-    const timer = setTimeout(() => stop('timeout'), Math.max(timeoutMs, 0));
+    const timer = timeoutMs === null ? undefined : setTimeout(() => stop('timeout'), Math.max(timeoutMs, 0));
     signal.addEventListener('abort', onAbort);
     const exited = new Promise((resolve) => {
         child.once('exit', (code, signalName) => {
