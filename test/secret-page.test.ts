@@ -1,13 +1,13 @@
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { createServer, request } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { afterAll, describe, expect, it, onTestFinished, vi } from 'vitest'
 
-import { ToolError } from '../src/errors.js'
+import { PublicToolError } from '../src/errors.js'
 import { secretPage } from '../src/secret-page.js'
 import { type IStoredSignIn, storedSignIn } from '../src/sign-in.js'
 import { mockOpeningBrowser, readSecretPage, submitSecretPage } from '../src/testing/browsers.js'
@@ -29,24 +29,35 @@ const UNCANCELLED = new AbortController().signal
 const ISSUER = 'https://notes.example/settings/keys'
 let serverCount = 0
 
+const deferred = <T>(): { promise: Promise<T>; resolve: (value: T) => void } => {
+  let resolve = (_value: T): void => undefined
+  const promise = new Promise<T>((settle) => (resolve = settle))
+
+  return { promise, resolve }
+}
+
 const nextServer = (): string => {
   serverCount += 1
 
   return `kit-secret-page-${serverCount}`
 }
 
-// A key sign-in through the page; the provider refuses the key "refused".
-const keySignIn = (server = nextServer()): IStoredSignIn => {
+// A key sign-in through the page, recording each key it verifies; the provider refuses the key "refused" and names
+// the account of any other, never the key.
+const keySignIn = (server = nextServer(), verified: string[] = []): IStoredSignIn => {
   const signIn = storedSignIn({
     serverInfo: { name: server, version: '0.0.0' },
     prefix: 'notes',
     slot: 'api-key',
     label: 'Notes API key',
     acquire: secretPage({ label: 'Notes API key', issuerPage: ISSUER }),
-    verify: (key) =>
-      key === 'refused'
-        ? Promise.reject(new ToolError('Notes refused the key.', 'AUTH_INVALID'))
-        : Promise.resolve(`owner-of-${key}`),
+    verify: (key) => {
+      verified.push(key)
+
+      return key === 'refused'
+        ? Promise.reject(new PublicToolError('Notes refused the key.', 'AUTH_INVALID'))
+        : Promise.resolve('ada@notes.example')
+    },
   })
 
   onTestFinished(() => signIn.close())
@@ -62,15 +73,15 @@ const startPage = async (
   const { attempt } = await signIn.start({}, UNCANCELLED)
   const path = opened.at(-1) ?? ''
 
-  return { attemptId: attempt?.attemptId ?? '', path, html: await readFile(path, 'utf8') }
+  return { attemptId: attempt.attemptId, path, html: await readFile(path, 'utf8') }
 }
 
 const untilSettled = async (signIn: IStoredSignIn, attemptId: string): Promise<string | undefined> => {
-  let phase = (await signIn.status({}, attemptId, UNCANCELLED)).attempt?.phase
+  let phase = (await signIn.status({}, { attemptId }, UNCANCELLED)).attempt?.phase
 
   while (phase === 'pending') {
     await new Promise((resolve) => setImmediate(resolve))
-    phase = (await signIn.status({}, attemptId, UNCANCELLED)).attempt?.phase
+    phase = (await signIn.status({}, { attemptId }, UNCANCELLED)).attempt?.phase
   }
 
   return phase
@@ -116,7 +127,7 @@ describe('[secret-page] secretPage', () => {
     // Assert
     expect({ status: submitted.status, phase }).toStrictEqual({ status: 204, phase: 'signed_in' })
     expect(await signIn.read(UNCANCELLED)).toBe('key-123')
-    expect((await signIn.status({}, attemptId, UNCANCELLED)).attempt?.identity).toBe('owner-of-key-123')
+    expect((await signIn.status({}, { attemptId }, UNCANCELLED)).attempt?.identity).toBe('ada@notes.example')
     expect(existsSync(path)).toBe(false)
   })
 
@@ -134,7 +145,9 @@ describe('[secret-page] secretPage', () => {
     const script = /<script>([\s\S]*)<\/script>/u.exec(html)?.[1] ?? ''
     const port = new URL(readSecretPage(html).url).port
 
-    expect(path).toBe(join(home.path, `.${server}`, 'sign-in', `launch-api-key-${attempt?.attemptId}.html`))
+    expect(path).toBe(
+      join(home.path, `.${server}`, 'sign-in', 'attempts', 'api-key', `launch-${attempt.attemptId}.html`)
+    )
     expect((await stat(path)).mode & 0o777).toBe(0o600)
 
     expect(attempt).toMatchObject({
@@ -149,6 +162,12 @@ describe('[secret-page] secretPage', () => {
 
     expect(html).toContain('<meta name="referrer" content="no-referrer">')
     expect(html).not.toMatch(/<form|<iframe|<img|src=/u)
+    // The page cannot read the answer of its no-cors request, so its advice sends the human back to the agent.
+    expect(script).toContain('if (body.length > Number(config.max))')
+    expect(script).toContain('Sent. Go back to your agent, which checks whether the sign-in worked.')
+    expect(script).toContain(
+      'Sending failed. Ask your agent to check the sign-in, or to cancel it and start a new one.'
+    )
   })
 
   it('should refuse a foreign, replayed or damaged envelope without consuming the attempt, then take the right one', async () => {
@@ -165,7 +184,7 @@ describe('[secret-page] secretPage', () => {
     const replayed = await submitSecretPage(stale.html, 'key-456', url)
     const tampered = await send(url, { body: JSON.stringify({ ...damaged, ciphertext: btoa('not-the-ciphertext') }) })
     const plain = await send(url, { body: JSON.stringify({ secret: 'key-456' }) })
-    const pendingAfter = (await signIn.status({}, current.attemptId, UNCANCELLED)).attempt?.phase
+    const pendingAfter = (await signIn.status({}, { attemptId: current.attemptId }, UNCANCELLED)).attempt?.phase
     const right = await submitSecretPage(current.html, 'key-456')
 
     // Assert
@@ -201,6 +220,60 @@ describe('[secret-page] secretPage', () => {
     expect(Object.keys(envelope)).toStrictEqual(['attempt', 'iv', 'ciphertext'])
   })
 
+  it('should take one of two right envelopes sent at once, answering the other 409, and verify it once', async () => {
+    // Arrange
+    const browser = mockOpeningBrowser(onTestFinished)
+    const verified: string[] = []
+    const signIn = keySignIn(nextServer(), verified)
+    const { attemptId, html } = await startPage(signIn, browser.opened)
+    const { url, seal } = readSecretPage(html)
+    const body = JSON.stringify(await seal('key-789'))
+
+    // Act
+    const statuses = await Promise.all([send(url, { body }), send(url, { body })])
+
+    // Assert
+    expect(statuses.toSorted()).toStrictEqual([204, 409])
+    expect(await untilSettled(signIn, attemptId)).toBe('signed_in')
+    expect(verified).toStrictEqual(['key-789'])
+  })
+
+  it('should refuse a body that takes the bytes held across requests over the budget, keeping the attempt', async () => {
+    // Arrange - one request holds 40 KiB of its body, unfinished
+    const browser = mockOpeningBrowser(onTestFinished)
+    const signIn = keySignIn()
+    const { attemptId, html } = await startPage(signIn, browser.opened)
+    const { url } = readSecretPage(html)
+    const target = new URL(url)
+    const firstStatus = deferred<number>()
+
+    const first = request(
+      {
+        host: '127.0.0.1',
+        port: target.port,
+        method: 'POST',
+        path: target.pathname,
+        headers: { host: target.host, 'content-type': 'text/plain' },
+      },
+      (response) => {
+        response.resume()
+        firstStatus.resolve(response.statusCode ?? 0)
+      }
+    )
+
+    first.write('x'.repeat(40 * 1024))
+    // A request the listener answers after it has read what came in before it.
+    await send(url, { path: '/other' })
+
+    // Act
+    const second = await send(url, { body: 'x'.repeat(40 * 1024) })
+    first.end()
+
+    // Assert
+    expect([second, await firstStatus.promise]).toStrictEqual([413, 400])
+    expect((await signIn.status({}, { attemptId }, UNCANCELLED)).attempt?.phase).toBe('pending')
+  })
+
   it('should refuse a request with another Host, route, method, media type or an oversized body', async () => {
     // Arrange
     const browser = mockOpeningBrowser(onTestFinished)
@@ -218,11 +291,12 @@ describe('[secret-page] secretPage', () => {
       await send(url, { path: '/other' }),
       await send(url, { type: 'application/x-www-form-urlencoded', body: 'secret=key' }),
       await send(url, { body: 'x'.repeat(64 * 1024 + 1) }),
+      await send(url, { path: '//[' }),
     ]
 
     // Assert
-    expect(statuses).toStrictEqual([421, 421, 421, 404, 404, 415, 413])
-    expect((await signIn.status({}, attemptId, UNCANCELLED)).attempt?.phase).toBe('pending')
+    expect(statuses).toStrictEqual([421, 421, 421, 404, 404, 415, 413, 404])
+    expect((await signIn.status({}, { attemptId }, UNCANCELLED)).attempt?.phase).toBe('pending')
   })
 
   it('should end as refused, keeping nothing, when the provider refuses the pasted key', async () => {
@@ -236,17 +310,19 @@ describe('[secret-page] secretPage', () => {
 
     // Assert
     expect(await untilSettled(signIn, attemptId)).toBe('refused')
-    expect((await signIn.status({}, attemptId, UNCANCELLED)).attempt?.outcome).toBe('Notes refused the key.')
+    expect((await signIn.status({}, { attemptId }, UNCANCELLED)).attempt?.outcome).toBe('Notes refused the key.')
     await expect(signIn.read(UNCANCELLED)).rejects.toMatchObject({ code: 'AUTH_MISSING' })
   })
 
-  it('should remove the launch files an earlier process left behind when the slot is next claimed', async () => {
-    // Arrange - a crashed attempt's page, with the state folder in place
+  it('should remove the launch files an earlier process left behind when the claim is next started', async () => {
+    // Arrange - a crashed attempt's page, in the claim's attempt folder
     mockOpeningBrowser(onTestFinished)
     const server = nextServer()
     const signIn = keySignIn(server)
-    await signIn.status({}, undefined, UNCANCELLED)
-    const leftover = join(home.path, `.${server}`, 'sign-in', 'launch-api-key-crashed.html')
+    await signIn.status({}, {}, UNCANCELLED)
+    const folder = join(home.path, `.${server}`, 'sign-in', 'attempts', 'api-key')
+    await mkdir(folder, { mode: 0o700 })
+    const leftover = join(folder, 'launch-crashed.html')
     await writeFile(leftover, 'stale', { mode: 0o600 })
 
     // Act

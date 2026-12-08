@@ -5,5 +5,6 @@ export interface ISignInCliOptions {
     readonly env: NodeJS.ProcessEnv;
     readonly label: string;
     readonly approve: string;
+    readonly killGraceMs: number;
 }
-export declare const runSignInCli: (ctx: IAttemptContext, { command, args, env, label, approve }: ISignInCliOptions) => Promise<void>;
+export declare const runSignInCli: (ctx: IAttemptContext, { command, args, env, label, approve, killGraceMs }: ISignInCliOptions) => Promise<void>;

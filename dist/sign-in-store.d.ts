@@ -1,5 +1,6 @@
 import { type FSWatcher } from 'node:fs';
 import { z } from 'zod';
+export declare const LOCK_RETRY_MS = 10;
 export declare const LIVE_PHASES: readonly ['starting', 'pending'];
 declare const STORED_PHASES: readonly ["starting", "pending", "signed_in", "refused", "cancelled", "interrupted", "failed"];
 export type StoredPhase = (typeof STORED_PHASES)[number];
@@ -25,31 +26,46 @@ declare const AttemptRowSchema: z.ZodObject<{
 export type IAttempt = z.infer<typeof AttemptRowSchema>;
 declare const CredentialRowSchema: z.ZodObject<{
     value: z.ZodString;
+    attempt: z.ZodString;
     version: z.ZodNumber;
 }, z.core.$strip>;
 export type IStoredCredential = z.infer<typeof CredentialRowSchema>;
 export interface ILock {
     readonly release: () => void;
 }
+export type AttemptEnd = {
+    readonly phase: 'signed_in';
+    readonly value: string | null;
+    readonly identity: string | null;
+} | {
+    readonly phase: Exclude<StoredPhase, 'signed_in'>;
+    readonly outcome: string;
+};
+export type Election = {
+    readonly attempt: IAttempt;
+    readonly lock: ILock;
+} | {
+    readonly holder: IAttempt;
+};
 export interface ISignInStore {
-    readonly directory: string;
-    readonly tryLock: (file: string) => ILock | null;
-    readonly publish: (claim: string, slot: string, target: string) => IAttempt;
-    readonly interrupt: (claim: string) => void;
-    readonly find: (id: string) => IAttempt | null;
-    readonly latest: (claim: string, slot?: string) => IAttempt | null;
-    readonly pending: (attempt: IAttempt, approve: string) => boolean;
-    readonly settle: (attempt: IAttempt, phase: StoredPhase, outcome: string) => boolean;
-    readonly commit: (attempt: IAttempt, value: string, identity: string | null) => boolean;
-    readonly cancel: (id: string, outcome: string) => IAttempt | null;
-    readonly logout: (slot: string) => boolean;
-    readonly read: (slot: string) => IStoredCredential | null;
-    readonly replace: (slot: string, version: number, value: string) => boolean;
+    readonly attemptFolder: (claim: string) => Promise<string>;
+    readonly elect: (claim: string, slot: string, target: string, signal: AbortSignal) => Promise<Election>;
+    readonly classify: (claim: string, signal: AbortSignal) => Promise<void>;
+    readonly released: (claim: string, attemptId: string, signal: AbortSignal) => Promise<boolean>;
+    readonly find: (id: string, signal?: AbortSignal) => Promise<IAttempt | null>;
+    readonly latest: (claim: string, slot?: string, signal?: AbortSignal) => Promise<IAttempt | null>;
+    readonly pending: (attempt: IAttempt, approve: string) => Promise<boolean>;
+    readonly settle: (attempt: IAttempt, phase: StoredPhase, outcome: string) => Promise<boolean>;
+    readonly finish: (attempt: IAttempt, end: AttemptEnd, lock: ILock) => Promise<void>;
+    readonly cancel: (id: string, outcome: string, signal: AbortSignal) => Promise<IAttempt | null>;
+    readonly logout: (slot: string, signal: AbortSignal) => Promise<boolean>;
+    readonly read: (slot: string, signal: AbortSignal) => Promise<IStoredCredential | null>;
+    readonly replace: (slot: string, read: IStoredCredential, value: string) => Promise<boolean>;
+    readonly updateLock: (slot: string, signal: AbortSignal) => Promise<ILock>;
     readonly watch: (listener: () => void) => FSWatcher;
-    readonly removeLeftovers: (claim: string) => Promise<void>;
     readonly close: () => void;
 }
 export declare const assertSignInName: (name: string, what: string) => string;
-export declare const openSignInStore: (server: string, signal: AbortSignal) => Promise<ISignInStore>;
-export declare const removeFile: (path: string) => Promise<void>;
+export declare const openSignInStore: (scope: string, signal: AbortSignal) => Promise<ISignInStore>;
+export declare const isLivePhase: (phase: string | undefined) => boolean;
 export {};

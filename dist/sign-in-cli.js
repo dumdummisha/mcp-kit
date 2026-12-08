@@ -1,61 +1,77 @@
 import { chmod, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { delimiter } from 'node:path';
-import { ToolError } from './errors.js';
-import { KILL_GRACE_MS, spawnGroup } from './process-group.js';
-import { BROWSER_COMMAND } from './sign-in.js';
+import { PublicToolError } from './errors.js';
+import { spawnGroup } from './process-group.js';
+import { BROWSER_COMMAND, BROWSER_OPEN_TIMEOUT_MS } from './sign-in.js';
 // A sign-in an external CLI performs (aws sso login), as an attempt's acquire step. The CLI runs with a fixed argv and
 // opens the browser through a private opener script of the attempt, named by BROWSER, which tells the attempt on the
-// CLI's stdout whether the browser opened. The CLI's process group belongs to the attempt: a cancel, or the server
-// shutting down, ends it and waits until it is gone. What the CLI prints is never kept or shown, since it can carry its
-// device code or URL.
+// CLI's stdout whether the browser opened. The CLI's URL reaches the opener and the platform opener as an argument:
+// accepted for a flow whose URL carries a state and a PKCE challenge (the AWS CLI's), not a bearer secret or device code.
+//
+// The CLI runs under a guard script that leads its process group and holds a pipe from the owner process. The pipe
+// closes when the owner dies, however it dies (SIGKILL included), and the guard then kills the whole group, so no CLI
+// outlives its attempt to change a cache behind a newer one. A cancel or shutdown stops the group the same way. What the
+// CLI prints is never kept or shown, since it can carry its device code or URL.
 const OPENED = 'mcp-kit-browser-opened';
 const FAILED = 'mcp-kit-browser-failed';
 // The opener runs as the CLI's BROWSER program, so it needs execute permission: the user's only.
 const OPENER_MODE = 0o700;
-// setTimeout's largest delay (2^31 - 1 ms, Node's documented maximum). The attempt has no kit deadline, so the CLI runs
-// until the attempt is cancelled, its own expiry ends it, or the server stops.
-const NO_DEADLINE_MS = 2 ** 31 - 1;
-export const runSignInCli = async (ctx, { command, args, env, label, approve }) => {
+// The owner's pipe moves to fd 3, since a non-interactive shell gives a background job /dev/null for stdin (POSIX); the
+// CLI runs in the background without it, a watcher holding no other pipe of the owner's kills the whole group once the
+// pipe reaches its end, and the CLI's own status is the guard's.
+const GUARD = 'exec 3<&0\n"$@" 3<&- &\ncli=$!\n(cat <&3; kill -KILL 0) >/dev/null 2>&1 &\nwait "$cli"\n';
+// A marker line is at most the longer marker; a longer line is no marker, so no more of it is kept.
+const MAX_MARKER_LENGTH = Math.max(OPENED.length, FAILED.length);
+export const runSignInCli = async (ctx, { command, args, env, label, approve, killGraceMs }) => {
     const opener = ctx.attemptFile('opener');
     // Python's webbrowser, which the AWS CLI uses, reads BROWSER as programs split on the path delimiter.
     if (opener.includes(delimiter)) {
-        throw new ToolError(`The opener path ${opener} holds "${delimiter}", which BROWSER cannot name`, 'INTERNAL_ERROR');
+        throw new PublicToolError(`The opener path ${opener} holds "${delimiter}", which BROWSER cannot name`, 'INTERNAL_ERROR');
     }
     // BROWSER is unset before the platform opener runs: xdg-open falls back to the program BROWSER names, this opener.
     const script = `#!/bin/sh\nunset BROWSER\nif ${BROWSER_COMMAND} "$1" >/dev/null 2>&1; then echo ${OPENED}; else echo ${FAILED}; fi\n`;
     await writeFile(opener, script, { mode: OPENER_MODE, flag: 'wx' });
     await chmod(opener, OPENER_MODE);
     const group = spawnGroup({
-        program: command,
-        args,
+        program: '/bin/sh',
+        args: ['-c', GUARD, 'mcp-kit-sign-in-guard', command, ...args],
         cwd: homedir(),
         env: { ...env, BROWSER: opener },
-        stdio: ['ignore', 'pipe', 'ignore'],
-        timeoutMs: NO_DEADLINE_MS,
-        killGraceMs: KILL_GRACE_MS,
+        // stdin is the owner's pipe, never written: its end is the owner's death.
+        stdio: ['pipe', 'pipe', 'ignore'],
+        timeoutMs: null,
+        killGraceMs,
     }, ctx.signal);
     let partial = '';
-    let hasBrowserFailed = false;
+    let failure = null;
+    const fail = (error) => {
+        failure ??= error;
+        group.stop('release');
+    };
+    // Only opening the browser is bounded; how long the human takes to approve is not.
+    const opening = setTimeout(() => fail(new PublicToolError(`${label} did not open the browser within ${BROWSER_OPEN_TIMEOUT_MS / 1000} s.`, 'TIMEOUT')), BROWSER_OPEN_TIMEOUT_MS);
     group.child.stdout?.setEncoding('utf8').on('data', (chunk) => {
         const lines = (partial + chunk).split('\n');
-        partial = lines.pop() ?? '';
+        partial = (lines.pop() ?? '').slice(0, MAX_MARKER_LENGTH + 1);
         if (lines.includes(OPENED)) {
-            ctx.pending(approve);
+            clearTimeout(opening);
+            void ctx.pending(approve);
         }
         if (lines.includes(FAILED)) {
-            hasBrowserFailed = true;
-            group.stop('release');
+            clearTimeout(opening);
+            fail(new PublicToolError(`${label} needs a desktop browser on this machine; none could be opened.`, 'INTERNAL_ERROR'));
         }
     });
-    const exit = await group.closed;
+    const exit = await group.closed.finally(() => clearTimeout(opening));
     if (exit.stopReason === 'abort') {
-        throw new ToolError(`${label} was cancelled.`, 'ABORTED');
+        throw new PublicToolError(`${label} was cancelled.`, 'ABORTED');
     }
-    if (hasBrowserFailed) {
-        throw new ToolError(`${label} needs a desktop browser on this machine; none could be opened.`, 'INTERNAL_ERROR');
+    if (failure !== null) {
+        throw failure;
     }
+    // A CLI's exit status does not say whether the provider refused or something else failed, so it is a failure here.
     if (exit.code !== 0) {
-        throw new ToolError(`${label} ended with ${exit.code ?? exit.signalName}; nothing was signed in.`, 'AUTH_INVALID');
+        throw new PublicToolError(`${label} ended with ${exit.code ?? exit.signalName}.`, 'EXTERNAL_API_ERROR');
     }
 };

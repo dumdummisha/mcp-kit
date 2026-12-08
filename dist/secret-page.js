@@ -1,6 +1,6 @@
 import { createHash, webcrypto } from 'node:crypto';
 import { z } from 'zod';
-import { escapeHtml, openAndWait, serveLoopback } from './loopback.js';
+import { escapeHtml, IPV4_LOOPBACK, openAndWait, serveLoopback } from './loopback.js';
 // A page for a secret the human pastes. The page itself is the attempt's private launch file, holding the form and a
 // fresh AES-GCM key: the browser encrypts the secret there and posts only an envelope {attempt id, IV, ciphertext} to
 // the attempt's loopback listener. The envelope is the submission's authentication: a stale page posting to whatever
@@ -13,8 +13,9 @@ const IV_BYTES = 12;
 // Bound to every envelope with the attempt id, so a ciphertext made for anything else never opens here.
 const PURPOSE = 'mcp-kit secret page';
 const ROUTE = '/submit';
-// A resource bound: the listener holds at most one envelope in memory, and 64 KiB is one read of libuv's on Node 24
-// (measured, results.ts). A pasted key or token is far smaller.
+// A resource bound on the bytes the listener holds across all requests at once, and so on one envelope: 64 KiB is one
+// read of libuv's on Node 24 (measured, results.ts). The page refuses to send a larger one, since its no-cors request
+// cannot read the 413 it would get.
 const MAX_ENVELOPE_BYTES = 64 * 1024;
 // The page's encryption, run by the browser and, in the tests, by Node's Web Crypto the same way.
 export const SEAL_SOURCE = `const seal = async (config, secret) => {
@@ -38,8 +39,9 @@ export const secretPage = ({ label, issuerPage }) => {
         const stop = new AbortController();
         const listener = await serveLoopback({
             port: 0,
-            host: (port) => `127.0.0.1:${port}`,
-            maxBodyBytes: MAX_ENVELOPE_BYTES,
+            addresses: [IPV4_LOOPBACK],
+            host: (port) => `${IPV4_LOOPBACK}:${port}`,
+            maxBufferedBytes: MAX_ENVELOPE_BYTES,
             signal: AbortSignal.any([ctx.signal, stop.signal]),
             answer: async (request, body) => {
                 if (request.method !== 'POST' || request.url !== ROUTE) {
@@ -49,16 +51,18 @@ export const secretPage = ({ label, issuerPage }) => {
                     return { status: 415 };
                 }
                 const secret = await openEnvelope(body, ctx.attemptId, key, additionalData);
-                // A foreign, replayed or damaged envelope leaves the attempt waiting for the right one.
+                // A foreign, replayed or damaged envelope leaves the attempt waiting for the right one; of two right ones, the
+                // listener takes the first and answers the other 409.
                 return secret === null || secret === '' ? { status: 400 } : { status: 204, result: secret };
             },
         });
         const raw = Buffer.from(await webcrypto.subtle.exportKey('raw', key)).toString('base64');
-        const origin = `http://127.0.0.1:${listener.port}`;
-        const config = { key: raw, attempt: ctx.attemptId, purpose: PURPOSE, url: `${origin}${ROUTE}` };
+        const origin = `http://${IPV4_LOOPBACK}:${listener.port}`;
+        const max = String(MAX_ENVELOPE_BYTES);
+        const config = { key: raw, attempt: ctx.attemptId, purpose: PURPOSE, url: `${origin}${ROUTE}`, max };
         return openAndWait(listener, stop, async () => {
             await ctx.launch(page(label, issuerPage, origin, config));
-            ctx.pending(`Paste the ${label} (from ${issuerPage}) into the page that opened in the browser and press Send.`);
+            await ctx.pending(`Paste the ${label} (from ${issuerPage}) into the page that opened in the browser and press Send.`);
         });
     };
 };
@@ -88,12 +92,17 @@ document.getElementById('send').addEventListener('click', async () => {
     status.textContent = 'Paste the value first.'
     return
   }
+  const body = JSON.stringify(await seal(config, secret))
+  if (body.length > Number(config.max)) {
+    status.textContent = 'This is too long to be the value asked for; nothing was sent.'
+    return
+  }
   try {
-    await fetch(config.url, { method: 'POST', mode: 'no-cors', body: JSON.stringify(await seal(config, secret)) })
+    await fetch(config.url, { method: 'POST', mode: 'no-cors', body })
     input.value = ''
-    status.textContent = 'Sent. Go back to your agent, which checks the sign-in.'
+    status.textContent = 'Sent. Go back to your agent, which checks whether the sign-in worked.'
   } catch {
-    status.textContent = 'Sending failed: this sign-in has ended. Start a new one from your agent.'
+    status.textContent = 'Sending failed. Ask your agent to check the sign-in, or to cancel it and start a new one.'
   }
 })`;
     const csp = [

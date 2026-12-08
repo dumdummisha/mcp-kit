@@ -253,6 +253,11 @@ describe('built package over stdio, from a staged copy of dist/, skills/ and hoo
       status = await client.callTool({ name: 'fixture_auth_status', arguments: { attemptId } })
     }
 
+    const checked = await client.callTool({
+      name: 'fixture_auth_status',
+      arguments: { attemptId, checkCredential: true },
+    })
+
     const after = await client.callTool({ name: 'fixture_key_length', arguments: {} })
 
     // Assert
@@ -271,6 +276,8 @@ describe('built package over stdio, from a staged copy of dist/, skills/ and hoo
 
     expect(JSON.parse(firstText(status))).toMatchObject({
       attempt: { phase: 'signed_in', identity: 'fixture-account' },
+    })
+    expect(JSON.parse(firstText(checked))).toMatchObject({
       credential: { state: 'works', identity: 'fixture-account' },
     })
 

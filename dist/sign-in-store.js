@@ -1,13 +1,14 @@
 import { randomBytes } from 'node:crypto';
-import { chmodSync, lstatSync, watch } from 'node:fs';
-import { readdir, unlink } from 'node:fs/promises';
+import { closeSync, openSync, watch } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { hasErrorCode, ToolError } from './errors.js';
-import { ensurePrivateDirectory, PRIVATE_FILE_MODE, stateDirectory } from './private-files.js';
+import { sleep } from './format.js';
+import { assertPrivateIfPresent, ensurePrivateDirectory, PRIVATE_FILE_MODE, stateDirectory, } from './private-files.js';
 import { migrateSqlite, rollBackOpenTransaction } from './sqlite-migrations.js';
-// The sign-in state of one server, kept in ~/.<server>/sign-in/. Two kinds of SQLite file share it:
+// The sign-in state of one scope (a server, or a namespace servers share), kept in ~/.<scope>/sign-in/:
 // - one owner lock per claimable slot (<claim>.owner.lock) and one update lock per credential (<slot>.update.lock): a
 //   connection holds the file's writer lock in BEGIN IMMEDIATE for as long as it owns the slot, and the operating
 //   system releases it when the process dies, however it dies. A lock file is never unlinked or renamed, since a second
@@ -15,20 +16,24 @@ import { migrateSqlite, rollBackOpenTransaction } from './sqlite-migrations.js';
 //   other descriptor of the file drops the process's locks on it.
 // - one state database (state.sqlite) holding every attempt and every stored credential, changed only in short
 //   transactions, so a cancel or a logout from another process never waits for an owner that waits for a person.
+// - attempts/<claim>/: the files of the claim's current attempt (launch page, opener), apart from the locks, so clearing
+//   one claim's folder never reaches another claim's files.
+// Owner election and publication happen in one state transaction, and an owner releases its lock in the transaction
+// that records its end, so inside a state transaction the owner lock is held exactly while the newest attempt is live.
+// No transaction waits inside SQLite: a busy database is retried on the event loop, never blocking it.
 // SQLite's result code for a lock another connection holds (https://sqlite.org/rescode.html#busy).
 const SQLITE_BUSY = 5;
-// How long a state transaction waits for another process's. The longest any process holds the state database is one
-// short transaction, measured at 0.52 ms on an Apple M-series laptop; one second is about 2,000 times that, so only a
-// suspended or hung process meets it. It also bounds how long a blocked call stalls this process's event loop.
-const STATE_BUSY_TIMEOUT_MS = 1_000;
+// How often a busy lock or state transaction is tried again. One try of a held lock costs 6.6 µs (measured on an Apple
+// M-series laptop with a second process holding it), so waiting costs under 0.1% of one core, and the wait adds at most
+// this much once the holder's short transaction ends.
+export const LOCK_RETRY_MS = 10;
 // 16 random bytes, a version 4 UUID's worth of randomness (RFC 9562: 122 random bits), so two attempts never share an
 // id. An attempt id is no secret.
 const ATTEMPT_ID_BYTES = 16;
-// An attempt id is its bytes in unpadded base64url: four characters for every three bytes.
-const ATTEMPT_ID_LENGTH = Math.ceil((ATTEMPT_ID_BYTES * 4) / 3);
 // File names on APFS, ext4 and the other local filesystems are at most 255 bytes (NAME_MAX). The longest name the kit
-// derives from a slot or claim is its launch page, "launch-<claim>-<attempt id>.html".
-const MAX_NAME_LENGTH = 255 - 'launch--.html'.length - ATTEMPT_ID_LENGTH;
+// derives from a slot or claim is its lock file's rollback journal, "<name>.update.lock-journal" (SQLite's name for it,
+// https://sqlite.org/tempfiles.html); an attempt's own files have fixed-length names.
+const MAX_NAME_LENGTH = 255 - '.update.lock-journal'.length;
 // Lowercase, so two spellings never name two files on a case-insensitive filesystem, and nothing that leaves the folder.
 const NAME_PATTERN = /^[a-z0-9][a-z0-9@._+-]*$/u;
 export const LIVE_PHASES = ['starting', 'pending'];
@@ -44,7 +49,7 @@ const AttemptRowSchema = z.object({
     outcome: z.string().nullable(),
     identity: z.string().nullable(),
 });
-const CredentialRowSchema = z.object({ value: z.string(), version: z.number() });
+const CredentialRowSchema = z.object({ value: z.string(), attempt: z.string(), version: z.number() });
 const MIGRATIONS = [
     {
         version: 1,
@@ -81,21 +86,48 @@ export const assertSignInName = (name, what) => {
     }
     return name;
 };
-export const openSignInStore = async (server, signal) => {
-    const directory = join(stateDirectory(server), 'sign-in');
-    await ensurePrivateDirectory(directory, {
+export const openSignInStore = async (scope, signal) => {
+    const directory = join(stateDirectory(scope), 'sign-in');
+    const options = {
         signal,
-        recovery: ({ path }) => `Move the folder ${path} aside (if it is a link, rename the link), revoke at each provider any credential it ` +
-            'held, then sign in again.',
-    });
-    const statePath = join(directory, 'state.sqlite');
-    const db = openPrivate(statePath, STATE_BUSY_TIMEOUT_MS);
-    migrateSqlite(db, statePath, MIGRATIONS);
-    const transaction = (run) => {
-        db.exec('BEGIN IMMEDIATE');
+        recovery: ({ path }) => `Move ${path} aside (if it is a link, rename the link), revoke at each provider any credential the folder ` +
+            `${directory} held, then sign in again.`,
+    };
+    // The parent first: a folder another account can replace makes any check of what is inside it worthless.
+    await ensurePrivateDirectory(stateDirectory(scope), options);
+    await ensurePrivateDirectory(directory, options);
+    await ensurePrivateDirectory(join(directory, 'attempts'), options);
+    const prepared = new Set();
+    // Refuses an unsafe file and its journal before SQLite opens them, and creates a missing one private: SQLite would
+    // create it with the umask's mode. Each file once per store, before its first open.
+    const prepare = async (file) => {
+        const path = join(directory, file);
+        if (!prepared.has(file)) {
+            await assertPrivateIfPresent(path, options);
+            await assertPrivateIfPresent(`${path}-journal`, options);
+            createIfMissing(path);
+            prepared.add(file);
+        }
+        return path;
+    };
+    const statePath = await prepare('state.sqlite');
+    const db = new DatabaseSync(statePath, { timeout: 0 });
+    try {
+        await retryBusy(() => migrateSqlite(db, statePath, MIGRATIONS), signal);
+    }
+    catch (error) {
+        db.close();
+        throw error;
+    }
+    // Short transactions, each tried again while another process holds the database. COMMIT alone is retried once the body
+    // ran: SQLite keeps the transaction open when its COMMIT is busy. The connection runs one at a time, queued, since a
+    // retry's wait would otherwise let another call begin inside the open transaction.
+    let queue = Promise.resolve();
+    const runTransaction = async (run, signal) => {
+        await retryBusy(() => db.exec('BEGIN IMMEDIATE'), signal);
         try {
             const result = run();
-            db.exec('COMMIT');
+            await retryBusy(() => db.exec('COMMIT'), signal);
             return result;
         }
         catch (error) {
@@ -103,122 +135,198 @@ export const openSignInStore = async (server, signal) => {
             throw error;
         }
     };
+    const transaction = (run, signal) => {
+        const result = queue.then(() => runTransaction(run, signal));
+        queue = result.catch(() => undefined);
+        return result;
+    };
     const row = (sql, ...values) => {
         const found = db.prepare(sql).get(...values);
         return found === undefined ? null : AttemptRowSchema.parse(found);
     };
-    const find = (id) => row('SELECT * FROM attempts WHERE id = ?', id);
-    const latest = (claim, slot) => slot === undefined
+    const findIn = (id) => row('SELECT * FROM attempts WHERE id = ?', id);
+    const latestIn = (claim, slot) => slot === undefined
         ? row('SELECT * FROM attempts WHERE claim = ? ORDER BY generation DESC LIMIT 1', claim)
         : row('SELECT * FROM attempts WHERE claim = ? AND slot = ? ORDER BY generation DESC LIMIT 1', claim, slot);
     const interruptLive = (claim) => {
-        db.prepare(`UPDATE attempts SET phase = 'interrupted', outcome = 'the server process that owned it ended'
+        db.prepare(`UPDATE attempts SET phase = 'interrupted', outcome = 'The server process that owned it ended.'
         WHERE claim = ? AND phase IN ('starting', 'pending')`).run(claim);
     };
     const fenced = (attempt, set, values) => db.prepare(`UPDATE attempts SET ${set} WHERE ${FENCE}`).run({ ...values, id: attempt.id, claim: attempt.claim })
         .changes === 1;
-    return {
-        directory,
-        tryLock: (file) => {
-            const path = join(directory, file);
-            const lock = openPrivate(path, 0);
-            try {
-                lock.exec('BEGIN IMMEDIATE');
+    // Never waits: null while another connection holds the lock. The file was prepared before.
+    const tryLock = (path) => {
+        const lock = new DatabaseSync(path, { timeout: 0 });
+        try {
+            lock.exec('BEGIN IMMEDIATE');
+        }
+        catch (error) {
+            lock.close();
+            if (isBusy(error)) {
+                return null;
             }
-            catch (error) {
-                lock.close();
-                if (isBusy(error)) {
-                    return null;
-                }
-                throw error;
-            }
-            return {
-                release: () => {
+            throw error;
+        }
+        let isReleased = false;
+        return {
+            release: () => {
+                if (!isReleased) {
+                    isReleased = true;
                     rollBackOpenTransaction(lock);
                     lock.close();
-                },
-            };
+                }
+            },
+        };
+    };
+    return {
+        attemptFolder: async (claim) => {
+            const folder = join(directory, 'attempts', claim);
+            await rm(folder, { recursive: true, force: true });
+            await ensurePrivateDirectory(folder, options);
+            return folder;
         },
-        publish: (claim, slot, target) => transaction(() => {
-            interruptLive(claim);
-            const { next } = z
-                .object({ next: z.number() })
-                .parse(db.prepare('SELECT COALESCE(MAX(generation), 0) + 1 AS next FROM attempts WHERE claim = ?').get(claim));
-            const id = randomBytes(ATTEMPT_ID_BYTES).toString('base64url');
-            db.prepare(`INSERT INTO attempts (id, claim, generation, slot, target, phase) VALUES (?, ?, ?, ?, ?, 'starting')`).run(id, claim, next, slot, target);
-            return AttemptRowSchema.parse(find(id));
-        }),
-        interrupt: (claim) => transaction(() => interruptLive(claim)),
-        find,
-        latest,
+        elect: async (claim, slot, target, signal) => {
+            const path = await prepare(`${claim}.owner.lock`);
+            const held = { lock: null };
+            try {
+                return await transaction(() => {
+                    const lock = tryLock(path);
+                    held.lock = lock;
+                    if (lock === null) {
+                        const holder = latestIn(claim);
+                        if (holder === null || !isLivePhase(holder.phase)) {
+                            throw new ToolError(`The owner lock of ${claim} is held with no live attempt published.`, 'INTERNAL_ERROR');
+                        }
+                        return { holder };
+                    }
+                    interruptLive(claim);
+                    const { next } = z
+                        .object({ next: z.number() })
+                        .parse(db.prepare('SELECT COALESCE(MAX(generation), 0) + 1 AS next FROM attempts WHERE claim = ?').get(claim));
+                    const id = randomBytes(ATTEMPT_ID_BYTES).toString('base64url');
+                    db.prepare(`INSERT INTO attempts (id, claim, generation, slot, target, phase) VALUES (?, ?, ?, ?, ?, 'starting')`).run(id, claim, next, slot, target);
+                    return { attempt: AttemptRowSchema.parse(findIn(id)), lock };
+                }, signal);
+            }
+            catch (error) {
+                held.lock?.release();
+                throw error;
+            }
+        },
+        classify: async (claim, signal) => {
+            const path = await prepare(`${claim}.owner.lock`);
+            await transaction(() => {
+                if (!isLivePhase(latestIn(claim)?.phase)) {
+                    return;
+                }
+                const lock = tryLock(path);
+                if (lock !== null) {
+                    interruptLive(claim);
+                    lock.release();
+                }
+            }, signal);
+        },
+        released: async (claim, attemptId, signal) => {
+            const path = await prepare(`${claim}.owner.lock`);
+            return transaction(() => {
+                if (latestIn(claim)?.id !== attemptId) {
+                    return true;
+                }
+                const lock = tryLock(path);
+                lock?.release();
+                return lock !== null;
+            }, signal);
+        },
+        find: (id, signal) => transaction(() => findIn(id), signal),
+        latest: (claim, slot, signal) => transaction(() => latestIn(claim, slot), signal),
         pending: (attempt, approve) => transaction(() => fenced(attempt, "phase = 'pending', approve = :approve", { approve })),
         settle: (attempt, phase, outcome) => transaction(() => fenced(attempt, 'phase = :phase, outcome = :outcome', { phase, outcome })),
-        commit: (attempt, value, identity) => transaction(() => {
-            if (!fenced(attempt, "phase = 'signed_in', identity = :identity", { identity })) {
-                return false;
+        finish: async (attempt, end, lock) => {
+            try {
+                await transaction(() => {
+                    if (end.phase !== 'signed_in') {
+                        fenced(attempt, 'phase = :phase, outcome = :outcome', { phase: end.phase, outcome: end.outcome });
+                    }
+                    else if (fenced(attempt, "phase = 'signed_in', identity = :identity", { identity: end.identity })) {
+                        if (end.value !== null) {
+                            db.prepare(`INSERT INTO credentials (slot, value, attempt, version) VALUES (?, ?, ?, 1)
+                  ON CONFLICT (slot) DO UPDATE SET value = excluded.value, attempt = excluded.attempt,
+                    version = credentials.version + 1`).run(attempt.slot, end.value, attempt.id);
+                        }
+                    }
+                    lock.release();
+                });
             }
-            db.prepare(`INSERT INTO credentials (slot, value, attempt, version) VALUES (?, ?, ?, 1)
-            ON CONFLICT (slot) DO UPDATE SET value = excluded.value, attempt = excluded.attempt,
-              version = credentials.version + 1`).run(attempt.slot, value, attempt.id);
-            return true;
-        }),
-        cancel: (id, outcome) => transaction(() => {
+            finally {
+                lock.release();
+            }
+        },
+        cancel: (id, outcome, signal) => transaction(() => {
             db.prepare(`UPDATE attempts SET phase = 'cancelled', outcome = ? WHERE id = ? AND phase IN ('starting', 'pending')`).run(outcome, id);
-            return find(id);
-        }),
-        logout: (slot) => transaction(() => {
-            db.prepare(`UPDATE attempts SET phase = 'cancelled', outcome = 'logged out'
+            return findIn(id);
+        }, signal),
+        logout: (slot, signal) => transaction(() => {
+            db.prepare(`UPDATE attempts SET phase = 'cancelled', outcome = 'Logged out.'
             WHERE slot = ? AND phase IN ('starting', 'pending')`).run(slot);
             return db.prepare('DELETE FROM credentials WHERE slot = ?').run(slot).changes === 1;
-        }),
-        read: (slot) => {
-            const found = db.prepare('SELECT value, version FROM credentials WHERE slot = ?').get(slot);
+        }, signal),
+        read: (slot, signal) => transaction(() => {
+            const found = db.prepare('SELECT value, attempt, version FROM credentials WHERE slot = ?').get(slot);
             return found === undefined ? null : CredentialRowSchema.parse(found);
+        }, signal),
+        replace: (slot, read, value) => transaction(() => db
+            .prepare('UPDATE credentials SET value = ?, version = version + 1 WHERE slot = ? AND attempt = ? AND version = ?')
+            .run(value, slot, read.attempt, read.version).changes === 1),
+        updateLock: async (slot, signal) => {
+            const path = await prepare(`${slot}.update.lock`);
+            let lock = tryLock(path);
+            while (lock === null) {
+                await pause(signal);
+                lock = tryLock(path);
+            }
+            return lock;
         },
-        replace: (slot, version, value) => transaction(() => db
-            .prepare('UPDATE credentials SET value = ?, version = version + 1 WHERE slot = ? AND version = ?')
-            .run(value, slot, version).changes === 1),
         watch: (listener) => watch(statePath, listener),
-        removeLeftovers: async (claim) => {
-            const names = await readdir(directory);
-            const prefixes = [`launch-${claim}-`, `opener-${claim}-`];
-            await Promise.all(names
-                .filter((name) => prefixes.some((prefix) => name.startsWith(prefix)))
-                .map((name) => removeFile(join(directory, name))));
-        },
         close: () => db.close(),
     };
 };
-export const removeFile = (path) => unlink(path).catch((error) => {
-    if (!hasErrorCode(error, 'ENOENT')) {
-        throw error;
+export const isLivePhase = (phase) => LIVE_PHASES.includes(phase);
+// Runs `run`, trying again while SQLite answers busy, until it succeeds or the signal aborts; without a signal, until
+// the other process's short transaction ends.
+const retryBusy = async (run, signal) => {
+    for (;;) {
+        try {
+            return run();
+        }
+        catch (error) {
+            if (!isBusy(error)) {
+                throw error;
+            }
+        }
+        await pause(signal);
     }
-});
-// Opens a SQLite file in the private folder, refusing a link in its place, and keeps it readable by the user only:
-// SQLite creates a database with the umask's mode and gives its journal the database's mode. Only path calls touch the
-// file besides SQLite (lstat, chmod), never a descriptor of its own.
-const openPrivate = (path, busyTimeoutMs) => {
-    if (lstatOrNull(path)?.isSymbolicLink() === true) {
-        throw new ToolError(`${path} is a symbolic link; move it aside and sign in again.`, 'AUTH_INVALID');
-    }
-    const db = new DatabaseSync(path, { timeout: busyTimeoutMs });
-    chmodSync(path, PRIVATE_FILE_MODE);
-    const stats = lstatSync(path);
-    if (!stats.isFile() || stats.uid !== process.getuid?.()) {
-        db.close();
-        throw new ToolError(`${path} is not a regular file of this account; move it aside and sign in again.`, 'AUTH_INVALID');
-    }
-    return db;
 };
-const lstatOrNull = (path) => {
+const pause = async (signal) => {
+    if (signal?.aborted === true) {
+        throw new ToolError('Waiting for the sign-in state was aborted.', 'ABORTED');
+    }
+    await sleep(LOCK_RETRY_MS);
+};
+// Created private and empty, before any SQLite handle of this process can hold it: the exclusive open fails on a file
+// that exists, which then keeps the mode its own check accepted.
+const createIfMissing = (path) => {
     try {
-        return lstatSync(path);
+        closeSync(openSync(path, 'wx', PRIVATE_FILE_MODE));
     }
     catch (error) {
-        if (hasErrorCode(error, 'ENOENT')) {
-            return null;
+        if (!hasErrorCode(error, 'EEXIST')) {
+            throw error;
         }
-        throw error;
     }
 };
-const isBusy = (error) => typeof error === 'object' && error !== null && 'errcode' in error && error.errcode === SQLITE_BUSY;
+// The primary result code is the low byte of an extended one (https://sqlite.org/rescode.html#pve).
+const isBusy = (error) => typeof error === 'object' &&
+    error !== null &&
+    'errcode' in error &&
+    typeof error.errcode === 'number' &&
+    (error.errcode & 0xff) === SQLITE_BUSY;

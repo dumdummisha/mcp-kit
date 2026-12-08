@@ -1,12 +1,20 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { chmod, link, mkdir, mkdtemp, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { z } from 'zod'
 import { afterAll, describe, expect, it, onTestFinished, vi } from 'vitest'
 
-import { ToolError } from '../src/errors.js'
-import { createSignIn, type IAttemptContext, type ISignIn, type NoTarget, storedSignIn } from '../src/sign-in.js'
+import { PublicToolError, ToolError } from '../src/errors.js'
+import {
+  createSignIn,
+  type IAttemptContext,
+  type ISignIn,
+  type ISignInOptions,
+  type NoTarget,
+  storedSignIn,
+} from '../src/sign-in.js'
 import { openSignInStore } from '../src/sign-in-store.js'
 
 // The module reads the home folder through node:os; this file's home is a private temporary folder, so no test touches
@@ -24,6 +32,8 @@ home.path = await mkdtemp(join(tmpdir(), 'mcp-kit-sign-in-'))
 afterAll(() => rm(home.path, { recursive: true, force: true }))
 
 const UNCANCELLED = new AbortController().signal
+// Text that must never reach an outcome, a result or the state: it stands for a pasted value a provider quoted back.
+const MARKER = 'MARKER-6f1c2a'
 let serverCount = 0
 
 interface IDeferred<T> {
@@ -38,54 +48,91 @@ const deferred = <T>(): IDeferred<T> => {
   return { promise, resolve }
 }
 
+// An acquire step that publishes what to approve and ends only when its attempt does, as the kit's own steps do.
+const untilEnded = (_target: unknown, ctx: IAttemptContext): Promise<string> =>
+  new Promise((_resolve, reject) => {
+    void ctx.pending('approve in the test')
+    ctx.signal.addEventListener('abort', () => reject(new Error('the attempt ended')))
+  })
+
 const nextServer = (): string => {
   serverCount += 1
 
   return `kit-sign-in-${serverCount}`
 }
 
-// A sign-in whose candidate arrives when the test says. With a verify gate set, verifying the candidate waits for it
-// without heeding a cancel, as a provider call already sent does, so its commit can arrive after the attempt ended.
-const lateSignIn = (server = nextServer()) => {
-  const candidates: IDeferred<string>[] = []
-  const contexts: IAttemptContext[] = []
-  const verifying = deferred<void>()
-  let verifyGate: Promise<void> | null = null
-
-  const signIn: ISignIn<NoTarget, string> = createSignIn<NoTarget, string>({
+const testSignIn = <TTarget = NoTarget>(
+  overrides: Partial<ISignInOptions<TTarget, string>>,
+  server = nextServer()
+): ISignIn<TTarget, string> => {
+  const signIn = createSignIn<TTarget, string>({
     serverInfo: { name: server, version: '0.0.0' },
     prefix: 'test',
     label: 'test key',
     schema: z.string(),
     slot: () => 'test',
-    // Like the kit's acquire steps, it ends when the attempt is cancelled.
-    acquire: (_target, ctx) => {
-      const candidate = deferred<string>()
-      candidates.push(candidate)
-      contexts.push(ctx)
-      ctx.pending('approve in the test')
-
-      return new Promise((resolve, reject) => {
-        void candidate.promise.then(resolve)
-        ctx.signal.addEventListener('abort', () => reject(new Error('the attempt ended')))
-      })
-    },
-    verify: async (candidate) => {
-      verifying.resolve()
-      await verifyGate
-
-      return `identity-${candidate}`
-    },
-    check: async (target, signal) => `checked-${await signIn.credential(target, signal)}`,
-    revoke: () => 'Revoke it at the test provider.',
+    acquire: () => Promise.resolve('value'),
+    verify: () => Promise.resolve(null),
+    check: () => Promise.resolve(null),
+    ...overrides,
   })
 
   onTestFinished(() => signIn.close())
 
-  const holdVerify = (gate: Promise<void>): Promise<void> => {
-    verifyGate = gate
+  return signIn
+}
 
-    return verifying.promise
+// A sign-in whose candidate arrives when the test says, and whose next verify can be held at a barrier of its own,
+// heedless of a cancel, as a provider call already sent is, so its commit can arrive after the attempt ended.
+const lateSignIn = (server = nextServer()) => {
+  const candidates: IDeferred<string>[] = []
+  const contexts: IAttemptContext[] = []
+  let held: { gate: Promise<void>; reached: IDeferred<void> } | null = null
+
+  const signIn: ISignIn<NoTarget, string> = testSignIn(
+    {
+      // Like the kit's acquire steps, it ends when the attempt is cancelled.
+      acquire: (_target, ctx) => {
+        const candidate = deferred<string>()
+        candidates.push(candidate)
+        contexts.push(ctx)
+
+        return new Promise((resolve, reject) => {
+          void candidate.promise.then(resolve)
+          ctx.signal.addEventListener('abort', () => reject(new Error('the attempt ended')))
+          void ctx.pending('approve in the test')
+        })
+      },
+      verify: async (candidate) => {
+        const barrier = held
+        held = null
+        barrier?.reached.resolve()
+        await barrier?.gate
+
+        return `identity-${candidate}`
+      },
+      check: async (target, signal) => `checked-${await signIn.credential(target, signal)}`,
+      revoke: () => 'Revoke it at the test provider.',
+    },
+    server
+  )
+
+  // The next verify stops at `gate`; the returned promise resolves once it has reached it.
+  const holdVerify = (gate: Promise<void>): Promise<void> => {
+    const reached = deferred<void>()
+    held = { gate, reached }
+
+    return reached.promise
+  }
+
+  const settled = async (index: number): Promise<void> => {
+    const attemptId = contexts[index]?.attemptId
+
+    while (
+      ['starting', 'pending'].includes((await signIn.status({}, { attemptId }, UNCANCELLED)).attempt?.phase ?? '')
+    ) {
+      await new Promise((resolve) => setImmediate(resolve))
+    }
   }
 
   // Signs in with `value`, start to commit.
@@ -93,15 +140,6 @@ const lateSignIn = (server = nextServer()) => {
     await signIn.start({}, UNCANCELLED)
     candidates.at(-1)?.resolve(value)
     await settled(contexts.length - 1)
-  }
-
-  // Resolves once the attempt numbered `index` has ended: its state shows no live phase.
-  const settled = async (index: number): Promise<void> => {
-    const id = contexts[index]?.attemptId
-
-    while ((await signIn.status({}, id, UNCANCELLED)).attempt?.phase === 'pending') {
-      await new Promise((resolve) => setImmediate(resolve))
-    }
   }
 
   return { signIn, candidates, contexts, signInWith, settled, holdVerify }
@@ -116,23 +154,28 @@ describe('[sign-in] createSignIn - attempts', () => {
     const started = await signIn.start({}, UNCANCELLED)
     candidates[0]?.resolve('first')
     await settled(0)
+    const local = await signIn.status({}, {}, UNCANCELLED)
+    const checked = await signIn.status({}, { checkCredential: true }, UNCANCELLED)
 
     // Assert
+    const attemptId = contexts[0]?.attemptId
+
     expect(started).toStrictEqual({
       outcome: 'started',
-      attempt: { attemptId: contexts[0]?.attemptId, target: '{}', phase: 'pending', approve: 'approve in the test' },
+      attempt: { attemptId, target: '{}', phase: 'pending', approve: 'approve in the test' },
     })
 
-    expect(await signIn.status({}, undefined, UNCANCELLED)).toStrictEqual({
+    expect(local).toStrictEqual({
       attempt: {
-        attemptId: contexts[0]?.attemptId,
+        attemptId,
         target: '{}',
         phase: 'signed_in',
         approve: 'approve in the test',
         identity: 'identity-first',
       },
-      credential: { state: 'works', identity: 'checked-first' },
     })
+
+    expect(checked.credential).toStrictEqual({ state: 'works', identity: 'checked-first' })
   })
 
   it('should join the attempt in flight instead of starting another', async () => {
@@ -148,15 +191,15 @@ describe('[sign-in] createSignIn - attempts', () => {
   })
 
   it.for(['cancel', 'logout'] as const)('should refuse a commit that arrives after a %s', async (ending) => {
-    // Arrange - the second attempt's candidate is being verified
+    // Arrange - the second attempt's candidate is being verified, held at its own barrier
     const { signIn, candidates, contexts, signInWith, settled, holdVerify } = lateSignIn()
     await signInWith('old')
     await signIn.start({}, UNCANCELLED)
     const attemptId = contexts[1]?.attemptId ?? ''
     const gate = deferred<void>()
-    const verifying = holdVerify(gate.promise)
+    const reached = holdVerify(gate.promise)
     candidates[1]?.resolve('late')
-    await verifying
+    await reached
 
     // Act - the verified candidate arrives after the attempt ended
     const ended = ending === 'cancel' ? signIn.cancel(attemptId, UNCANCELLED) : signIn.logout?.({}, UNCANCELLED)
@@ -166,7 +209,7 @@ describe('[sign-in] createSignIn - attempts', () => {
     await settled(1)
 
     // Assert
-    const status = await signIn.status({}, attemptId, UNCANCELLED)
+    const status = await signIn.status({}, { attemptId, checkCredential: true }, UNCANCELLED)
     expect(status.attempt?.phase).toBe('cancelled')
 
     expect(status.credential).toStrictEqual(
@@ -176,42 +219,113 @@ describe('[sign-in] createSignIn - attempts', () => {
     )
   })
 
-  it('should refuse a commit of an attempt a newer attempt of the claim replaced', async () => {
+  it('should refuse the commit of an attempt a newer attempt of the claim replaced', async () => {
     // Arrange - the old owner lost its lock, and a new claimant published after it
     const store = await openSignInStore(nextServer(), UNCANCELLED)
     onTestFinished(() => store.close())
-    const old = store.publish('test', 'test', '{}')
-    const newer = store.publish('test', 'test', '{}')
+    const old = await store.elect('test', 'test', '{}', UNCANCELLED)
+    if (!('lock' in old)) throw new Error('the first claimant was not elected')
+    old.lock.release()
+    const newer = await store.elect('test', 'test', '{}', UNCANCELLED)
+    onTestFinished(() => ('lock' in newer ? newer.lock.release() : undefined))
 
     // Act
-    const isCommitted = store.commit(old, '"late"', null)
+    await store.finish(old.attempt, { phase: 'signed_in', value: '"late"', identity: null }, old.lock)
 
     // Assert
-    expect(isCommitted).toBe(false)
-    expect(store.read('test')).toBeNull()
-    expect(store.find(old.id)?.phase).toBe('interrupted')
-    expect(store.find(newer.id)?.phase).toBe('starting')
+    expect(await store.read('test', UNCANCELLED)).toBeNull()
+    expect((await store.find(old.attempt.id))?.phase).toBe('interrupted')
+    expect('attempt' in newer ? (await store.find(newer.attempt.id))?.phase : null).toBe('starting')
   })
 
-  it('should show an older attempt of the target as superseded and an unknown id as not found', async () => {
+  it('should show an older attempt as superseded, an unknown id as not found, and refuse another target’s id', async () => {
     // Arrange
-    const { signIn, contexts, signInWith } = lateSignIn()
-    await signInWith('one')
-    await signInWith('two')
+    const sites = testSignIn<{ site: string }>({ slot: ({ site }) => `site-${site}` })
+    const { attempt: acme } = await sites.start({ site: 'acme' }, UNCANCELLED)
+    const { attempt: newer } = await sites.start({ site: 'acme' }, UNCANCELLED)
 
     // Act
-    const older = await signIn.status({}, contexts[0]?.attemptId, UNCANCELLED)
-    const unknown = signIn.status({}, 'no-such-attempt', UNCANCELLED)
+    const older = await sites.status({ site: 'acme' }, { attemptId: acme.attemptId }, UNCANCELLED)
+    const unknown = sites.status({ site: 'acme' }, { attemptId: 'no-such-attempt' }, UNCANCELLED)
+    const foreign = sites.status({ site: 'other' }, { attemptId: acme.attemptId }, UNCANCELLED)
 
     // Assert
-    expect(older.attempt).toMatchObject({
-      phase: 'superseded',
-      outcome: `replaced by attempt ${contexts[1]?.attemptId}`,
-    })
+    expect(older.attempt).toMatchObject({ phase: 'superseded', outcome: `Replaced by attempt ${newer.attemptId}.` })
     await expect(unknown).rejects.toMatchObject({ code: 'NOT_FOUND' })
+
+    await expect(foreign).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+      message: `The attempt ${acme.attemptId} is for {"site":"acme"}, not this target.`,
+    })
   })
 
-  it('should end an attempt it owns as interrupted when it closes', async () => {
+  it.for([
+    [
+      'a public refusal',
+      new PublicToolError('Notes refused the key.', 'AUTH_INVALID'),
+      'refused',
+      'Notes refused the key.',
+    ],
+    [
+      'a refusal quoting a value',
+      new ToolError(`Notes said: invalid key ${MARKER}`, 'AUTH_INVALID'),
+      'refused',
+      'The provider or the human refused the sign-in (AUTH_INVALID).',
+    ],
+    [
+      'a local failure quoting a value',
+      new Error(`parse error near ${MARKER}`),
+      'failed',
+      'The sign-in failed (INTERNAL_ERROR).',
+    ],
+  ] as const)(
+    'should end an attempt whose verify meets %s with a public outcome',
+    async ([, error, phase, outcome]) => {
+      // Arrange
+      const signIn = testSignIn({ verify: () => Promise.reject(error) })
+
+      // Act
+      const { attempt } = await signIn.start({}, UNCANCELLED)
+
+      // Assert
+      expect(attempt).toMatchObject({ phase, outcome })
+      expect(JSON.stringify(attempt)).not.toContain(MARKER)
+    }
+  )
+
+  it('should report a check that quotes a value by its code alone', async () => {
+    // Arrange
+    const signIn = testSignIn({ check: () => Promise.reject(new ToolError(`timed out reading ${MARKER}`, 'TIMEOUT')) })
+    await signIn.start({}, UNCANCELLED)
+
+    // Act
+    const status = await signIn.status({}, { checkCredential: true }, UNCANCELLED)
+
+    // Assert
+    expect(status.credential).toStrictEqual({ state: 'unknown', detail: 'The check failed (TIMEOUT).' })
+  })
+
+  it('should keep another claim’s lock when a claim whose name prefixes it starts', async () => {
+    // Arrange - "launch-c-x" starts with "launch-c-", the prefix claim c's launch files once had
+    const server = nextServer()
+    const named = testSignIn<{ slot: string }>({ slot: ({ slot }) => slot, acquire: untilEnded }, server)
+    const other = await named.start({ slot: 'launch-c-x' }, UNCANCELLED)
+
+    // Act
+    await named.start({ slot: 'c' }, UNCANCELLED)
+    const again = await testSignIn<{ slot: string }>({ slot: ({ slot }) => slot }, server).start(
+      { slot: 'launch-c-x' },
+      UNCANCELLED
+    )
+
+    // Assert
+    expect(existsSync(join(home.path, `.${server}`, 'sign-in', 'launch-c-x.owner.lock'))).toBe(true)
+    expect(again).toStrictEqual({ outcome: 'joined', attempt: other.attempt })
+  })
+})
+
+describe('[sign-in] createSignIn - close', () => {
+  it('should end an attempt it owns as interrupted, and admit no more work', async () => {
     // Arrange
     const server = nextServer()
     const { signIn, contexts } = lateSignIn(server)
@@ -220,36 +334,88 @@ describe('[sign-in] createSignIn - attempts', () => {
 
     // Act
     await signIn.close()
-    const status = await observer.status({}, contexts[0]?.attemptId, UNCANCELLED)
+    const status = await observer.status({}, { attemptId: contexts[0]?.attemptId }, UNCANCELLED)
+    const after = signIn.start({}, UNCANCELLED)
 
     // Assert
     expect(contexts[0]?.signal.aborted).toBe(true)
-    expect(status.attempt).toMatchObject({ phase: 'interrupted' })
+    expect(status.attempt).toMatchObject({
+      phase: 'interrupted',
+      outcome: 'The server process that owned it shut down.',
+    })
+    await expect(after).rejects.toMatchObject({ code: 'ABORTED', message: 'The test key is shutting down.' })
   })
 
-  it.for([
-    ['a refusal', new ToolError('the provider said no', 'AUTH_INVALID'), 'refused'],
-    ['a local failure', new Error('the disk is full'), 'failed'],
-  ] as const)('should end an attempt whose acquire step meets %s as %s', async ([, error, phase]) => {
+  it('should fence a verify that succeeds during close, so nothing is committed', async () => {
     // Arrange
-    const signIn = createSignIn<NoTarget, string>({
-      serverInfo: { name: nextServer(), version: '0.0.0' },
-      prefix: 'test',
-      label: 'test key',
-      schema: z.string(),
-      slot: () => 'test',
-      acquire: () => Promise.reject(error),
-      verify: () => Promise.resolve(null),
-      check: () => Promise.resolve(null),
-    })
-
-    onTestFinished(() => signIn.close())
+    const server = nextServer()
+    const { signIn, candidates, contexts, holdVerify } = lateSignIn(server)
+    await signIn.start({}, UNCANCELLED)
+    const gate = deferred<void>()
+    const reached = holdVerify(gate.promise)
+    candidates[0]?.resolve('during-close')
+    await reached
 
     // Act
-    const started = await signIn.start({}, UNCANCELLED)
+    const closing = signIn.close()
+    await new Promise((resolve) => setImmediate(resolve))
+    gate.resolve()
+    await closing
+    const observer = lateSignIn(server).signIn
 
     // Assert
-    expect(started.attempt).toMatchObject({ phase, outcome: error.message })
+    expect((await observer.status({}, { attemptId: contexts[0]?.attemptId }, UNCANCELLED)).attempt?.phase).toBe(
+      'interrupted'
+    )
+
+    await expect(observer.credential({}, UNCANCELLED)).rejects.toMatchObject({ code: 'AUTH_MISSING' })
+  })
+
+  it('should wait for a start still setting up its attempt, and leave the claim free', async () => {
+    // Arrange - the start is admitted, its state not open yet
+    const server = nextServer()
+    const signIn = testSignIn({ acquire: untilEnded }, server)
+    const starting = signIn.start({}, UNCANCELLED)
+
+    // Act
+    const closing = signIn.close()
+    const [started] = await Promise.all([starting, closing])
+    const next = await testSignIn({}, server).start({}, UNCANCELLED)
+
+    // Assert
+    expect(started.attempt).toMatchObject({ phase: 'interrupted' })
+    expect(next).toMatchObject({ outcome: 'started', attempt: { phase: 'signed_in' } })
+  })
+
+  it('should wait for a refresh between its exchange and its save, so the rotated credential is kept', async () => {
+    // Arrange
+    const server = nextServer()
+    const { signIn, signInWith } = lateSignIn(server)
+    await signInWith('old')
+    const gate = deferred<void>()
+    const exchanged = deferred<void>()
+
+    const updating = signIn.update(
+      {},
+      async () => {
+        exchanged.resolve()
+        await gate.promise
+
+        return 'rotated'
+      },
+      UNCANCELLED
+    )
+
+    await exchanged.promise
+
+    // Act
+    const closing = signIn.close()
+    gate.resolve()
+    await closing
+
+    // Assert
+    expect(await updating).toBe('rotated')
+    expect(await lateSignIn(server).signIn.credential({}, UNCANCELLED)).toBe('rotated')
   })
 })
 
@@ -284,51 +450,205 @@ describe('[sign-in] createSignIn - update', () => {
     // Arrange
     const { signIn, signInWith } = lateSignIn()
     await signInWith('old')
-    const gate = deferred<void>()
     const caller = new AbortController()
 
     // Act - the caller gives up while the refresh is under way
     const updating = signIn.update(
       {},
-      async () => {
+      () => {
         caller.abort()
-        await gate.promise
 
-        return 'rotated'
+        return Promise.resolve('rotated')
       },
       caller.signal
     )
-
-    gate.resolve()
 
     // Assert
     expect(await updating).toBe('rotated')
     expect(await signIn.credential({}, UNCANCELLED)).toBe('rotated')
   })
 
-  it('should not let an update undo a logout that came first', async () => {
-    // Arrange
+  it.for(['refreshed', 'unchanged'] as const)(
+    'should not let a %s update undo a logout that came first',
+    async (result) => {
+      // Arrange
+      const { signIn, signInWith } = lateSignIn()
+      await signInWith('old')
+      const gate = deferred<void>()
+      const exchanged = deferred<void>()
+
+      const updating = signIn.update(
+        {},
+        async (current) => {
+          exchanged.resolve()
+          await gate.promise
+
+          return result === 'unchanged' ? current : 'refreshed'
+        },
+        UNCANCELLED
+      )
+
+      // Act
+      await exchanged.promise
+      await signIn.logout?.({}, UNCANCELLED)
+      gate.resolve()
+
+      // Assert
+      await expect(updating).rejects.toMatchObject({ code: 'AUTH_MISSING' })
+    }
+  )
+
+  it('should not let an update overwrite the login that followed a logout during it', async () => {
+    // Arrange - both credentials are at version 1 of their own attempt
     const { signIn, signInWith } = lateSignIn()
-    await signInWith('old')
+    await signInWith('first-login')
     const gate = deferred<void>()
+    const exchanged = deferred<void>()
 
     const updating = signIn.update(
       {},
       async () => {
+        exchanged.resolve()
         await gate.promise
 
-        return 'refreshed'
+        return 'refresh-of-first'
       },
       UNCANCELLED
     )
 
     // Act
-    await new Promise((resolve) => setTimeout(resolve))
+    await exchanged.promise
     await signIn.logout?.({}, UNCANCELLED)
+    await signInWith('second-login')
     gate.resolve()
 
     // Assert
-    await expect(updating).rejects.toMatchObject({ code: 'AUTH_MISSING' })
+    expect(await updating).toBe('second-login')
+    expect(await signIn.credential({}, UNCANCELLED)).toBe('second-login')
+  })
+})
+
+describe('[sign-in] createSignIn - shared scope and external credentials', () => {
+  it('should coordinate one approval between two servers that name the same scope and slot', async () => {
+    // Arrange - two servers, one AWS SSO cache identity
+    const scope = nextServer()
+    const aws = testSignIn({ prefix: 'aws_session', scope, slot: () => 'sso-portal', acquire: untilEnded }, 'kit-aws')
+    const database = testSignIn({ prefix: 'db_sso', scope, slot: () => 'sso-portal', acquire: untilEnded }, 'kit-db')
+
+    // Act
+    const first = await aws.start({}, UNCANCELLED)
+    const second = await database.start({}, UNCANCELLED)
+    const status = await database.status({}, { attemptId: first.attempt.attemptId }, UNCANCELLED)
+
+    // Assert
+    expect(second).toStrictEqual({ outcome: 'joined', attempt: first.attempt })
+    expect(status).toStrictEqual({ attempt: first.attempt, scope })
+    expect(existsSync(join(home.path, `.${scope}`, 'sign-in', 'state.sqlite'))).toBe(true)
+  })
+
+  it('should sign in a CLI-owned credential without storing one', async () => {
+    // Arrange
+    const signIn = createSignIn<NoTarget, undefined>({
+      serverInfo: { name: nextServer(), version: '0.0.0' },
+      prefix: 'db_sso',
+      label: 'AWS SSO sign-in',
+      schema: null,
+      slot: () => 'sso-portal',
+      acquire: () => Promise.resolve(undefined),
+      verify: () => Promise.resolve('dev-profile'),
+      check: () => Promise.resolve('dev-profile'),
+    })
+
+    onTestFinished(() => signIn.close())
+
+    // Act
+    const { attempt } = await signIn.start({}, UNCANCELLED)
+    const reading = signIn.credential({}, UNCANCELLED)
+
+    // Assert
+    expect(attempt).toMatchObject({ phase: 'signed_in', identity: 'dev-profile' })
+    await expect(reading).rejects.toMatchObject({ code: 'INTERNAL_ERROR' })
+  })
+})
+
+describe('[sign-in] createSignIn - state files', () => {
+  it('should create its folders and files readable by the user only', async () => {
+    // Arrange
+    const server = nextServer()
+    const signIn = testSignIn({}, server)
+
+    // Act
+    await signIn.start({}, UNCANCELLED)
+
+    // Assert
+    const modes = await Promise.all(
+      ['', 'sign-in', 'sign-in/state.sqlite', 'sign-in/test.owner.lock'].map(
+        async (path) => (await stat(join(home.path, `.${server}`, path))).mode & 0o777
+      )
+    )
+
+    expect(modes).toStrictEqual([0o700, 0o700, 0o600, 0o600])
+  })
+
+  it.for([
+    ['a state database open to other accounts', 'mode'],
+    ['a state database with a second name', 'link'],
+    ['a state journal open to other accounts', 'journal'],
+    ['a server folder open to other accounts', 'parent'],
+    ['an owner lock that is a symbolic link', 'symlink'],
+  ] as const)('should refuse %s, repairing nothing', async ([, unsafe]) => {
+    // Arrange
+    const server = nextServer()
+    const folder = join(home.path, `.${server}`)
+    await mkdir(join(folder, 'sign-in'), { recursive: true, mode: 0o700 })
+    const database = join(folder, 'sign-in', 'state.sqlite')
+    const exposed = join(home.path, `exposed-${server}`)
+    const mode = unsafe === 'mode' ? 0o644 : 0o600
+    await writeFile(database, '', { mode })
+    await chmod(database, mode)
+
+    if (unsafe === 'link') {
+      await link(database, exposed)
+    }
+
+    if (unsafe === 'journal') {
+      await writeFile(`${database}-journal`, '', { mode: 0o644 })
+      await chmod(`${database}-journal`, 0o644)
+    }
+
+    if (unsafe === 'parent') {
+      await chmod(folder, 0o750)
+    }
+
+    if (unsafe === 'symlink') {
+      await rm(database)
+      await writeFile(exposed, '', { mode: 0o600 })
+      await symlink(exposed, join(folder, 'sign-in', 'test.owner.lock'))
+    }
+
+    // Act
+    const attempt = testSignIn({}, server).start({}, UNCANCELLED)
+
+    // Assert
+    await expect(attempt).rejects.toMatchObject({ code: 'AUTH_INVALID', message: expect.stringContaining('STOP') })
+
+    if (unsafe !== 'symlink') {
+      expect((await stat(database)).mode & 0o777).toBe(mode)
+    }
+  })
+
+  it('should take a slot name up to the longest its lock file name allows, and refuse a longer one', async () => {
+    // Arrange - NAME_MAX is 255 bytes and the longest derived name is "<slot>.update.lock-journal"
+    const signIn = testSignIn<{ slot: string }>({ slot: ({ slot }) => slot })
+    const longest = 'a'.repeat(255 - '.update.lock-journal'.length)
+
+    // Act
+    const taken = await signIn.start({ slot: longest }, UNCANCELLED)
+    const refused = signIn.start({ slot: `${longest}a` }, UNCANCELLED)
+
+    // Assert
+    expect(taken.attempt.phase).toBe('signed_in')
+    await expect(refused).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
   })
 })
 
@@ -362,16 +682,7 @@ describe('[sign-in] storedSignIn and the sign-in error', () => {
 
   it('should name the target in the login call of a sign-in with targets', () => {
     // Arrange
-    const signIn = createSignIn<{ site: string }, string>({
-      serverInfo: { name: nextServer(), version: '0.0.0' },
-      prefix: 'jira',
-      label: 'Atlassian sign-in',
-      schema: z.string(),
-      slot: ({ site }) => `site-${site}`,
-      acquire: () => Promise.resolve(''),
-      verify: () => Promise.resolve(null),
-      check: () => Promise.resolve(null),
-    })
+    const signIn = testSignIn<{ site: string }>({ prefix: 'jira', slot: ({ site }) => `site-${site}` })
 
     // Act
     const error = signIn.required('AUTH_EXPIRED', { site: 'acme' }, 'The Atlassian login expired.')
@@ -382,48 +693,9 @@ describe('[sign-in] storedSignIn and the sign-in error', () => {
     expect(error.message).toContain('BLOCKED: The Atlassian login expired. The human signs in with jira_login with')
   })
 
-  it('should report an unreachable provider as unknown, apart from the attempt', async () => {
-    // Arrange - the provider answers the sign-in, then stops answering
-    let isReachable = true
-
-    const signIn = storedSignIn({
-      serverInfo: { name: nextServer(), version: '0.0.0' },
-      prefix: 'notes',
-      slot: 'api-key',
-      label: 'Notes API key',
-      acquire: () => Promise.resolve('key-1'),
-      verify: () =>
-        isReachable
-          ? Promise.resolve('ada')
-          : Promise.reject(new ToolError('Notes API timed out after 30s.', 'TIMEOUT')),
-    })
-
-    onTestFinished(() => signIn.close())
-    await signIn.start({}, UNCANCELLED)
-    isReachable = false
-
-    // Act
-    const status = await signIn.status({}, undefined, UNCANCELLED)
-
-    // Assert
-    expect(status.attempt).toMatchObject({ phase: 'signed_in', identity: 'ada' })
-    expect(status.credential).toStrictEqual({ state: 'unknown', detail: 'Notes API timed out after 30s.' })
-  })
-
   it('should refuse a slot that is not a safe file name', async () => {
     // Arrange
-    const signIn = createSignIn<{ site: string }, string>({
-      serverInfo: { name: nextServer(), version: '0.0.0' },
-      prefix: 'jira',
-      label: 'Atlassian sign-in',
-      schema: z.string(),
-      slot: ({ site }) => `site-${site}`,
-      acquire: () => Promise.resolve(''),
-      verify: () => Promise.resolve(null),
-      check: () => Promise.resolve(null),
-    })
-
-    onTestFinished(() => signIn.close())
+    const signIn = testSignIn<{ site: string }>({ slot: ({ site }) => `site-${site}` })
 
     // Act
     const attempt = signIn.start({ site: '../escape' }, UNCANCELLED)

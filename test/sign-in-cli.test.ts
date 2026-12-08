@@ -4,10 +4,10 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { z } from 'zod'
 import { afterAll, describe, expect, it, onTestFinished, vi } from 'vitest'
 
-import { createSignIn, type ISignIn, type NoTarget } from '../src/sign-in.js'
+import { BROWSER_OPEN_TIMEOUT_MS, createSignIn, type ISignIn, type NoTarget } from '../src/sign-in.js'
+import { KILL_GRACE_MS } from '../src/process-group.js'
 import { runSignInCli } from '../src/sign-in-cli.js'
 import { isProcessRunning } from '../src/testing/process-fixture.js'
 
@@ -25,13 +25,13 @@ afterAll(() => rm(home.path, { recursive: true, force: true }))
 
 const UNCANCELLED = new AbortController().signal
 
-// A CLI that records its pid and argv, prints a device code, opens the browser through BROWSER and exits with the
-// status the test writes into its FIFO.
+// A CLI that records its pid and argv, prints a device code, opens the browser through BROWSER (unless SKIP_BROWSER
+// is set) and exits with the status the test writes into its FIFO.
 const FAKE_CLI = `#!/bin/sh
 printf '%s\\n' "$$" > "$WORK/pid"
 printf '%s\\n' "$@" > "$WORK/argv"
 echo "Your code is SECRET-CODE"
-"$BROWSER" "https://device.example/authorize?user_code=SECRET-CODE"
+[ -n "$SKIP_BROWSER" ] || "$BROWSER" "https://device.example/authorize?user_code=SECRET-CODE"
 read answer < "$WORK/fifo"
 exit "$answer"
 `
@@ -44,8 +44,10 @@ exit "\${OPEN_EXIT:-0}"
 
 let serverCount = 0
 
-const cliSignIn = async (openExit = '0'): Promise<{ signIn: ISignIn<NoTarget, string>; work: string }> => {
+// A sign-in whose credential the CLI keeps in its own cache: the kit stores none.
+const cliSignIn = async ({ openExit = '0', skipBrowser = '' } = {}) => {
   serverCount += 1
+  const server = `kit-cli-${serverCount}`
   const work = join(home.path, `work-${serverCount}`)
   await mkdir(join(work, 'bin'), { recursive: true })
   await writeFile(join(work, 'cli'), FAKE_CLI, { mode: 0o700 })
@@ -56,22 +58,24 @@ const cliSignIn = async (openExit = '0'): Promise<{ signIn: ISignIn<NoTarget, st
 
   execFileSync('mkfifo', [join(work, 'fifo')])
 
-  const signIn = createSignIn<NoTarget, string>({
-    serverInfo: { name: `kit-cli-${serverCount}`, version: '0.0.0' },
+  const signIn = createSignIn<NoTarget, undefined>({
+    serverInfo: { name: server, version: '0.0.0' },
     prefix: 'aws_session',
     label: 'AWS SSO sign-in',
-    schema: z.string(),
+    schema: null,
     slot: () => 'portal',
     acquire: async (_target, ctx) => {
       await runSignInCli(ctx, {
         command: join(work, 'cli'),
         args: ['sso', 'login', '--sso-session', 'portal one'],
-        env: { PATH: `${join(work, 'bin')}:/usr/bin:/bin`, WORK: work, OPEN_EXIT: openExit },
+        env: { PATH: `${join(work, 'bin')}:/usr/bin:/bin`, WORK: work, OPEN_EXIT: openExit, SKIP_BROWSER: skipBrowser },
         label: 'fake-cli login',
         approve: 'Approve the device in the browser.',
+        // The kit's own grace for the groups it ends; it also bounds the wait for the group to be gone after SIGKILL.
+        killGraceMs: KILL_GRACE_MS,
       })
 
-      return 'approved'
+      return undefined
     },
     verify: () => Promise.resolve('dev-profile'),
     check: () => Promise.resolve(null),
@@ -79,34 +83,35 @@ const cliSignIn = async (openExit = '0'): Promise<{ signIn: ISignIn<NoTarget, st
 
   onTestFinished(() => signIn.close())
 
-  return { signIn, work }
+  return { signIn, work, server }
 }
 
-const untilSettled = async (signIn: ISignIn<NoTarget, string>, attemptId: string) => {
-  let status = await signIn.status({}, attemptId, UNCANCELLED)
+const untilSettled = async (signIn: ISignIn<NoTarget, undefined>, attemptId: string) => {
+  let status = await signIn.status({}, { attemptId }, UNCANCELLED)
 
   while (status.attempt?.phase === 'pending') {
     await new Promise((resolve) => setImmediate(resolve))
-    status = await signIn.status({}, attemptId, UNCANCELLED)
+    status = await signIn.status({}, { attemptId }, UNCANCELLED)
   }
 
   return status.attempt
 }
 
 describe('[sign-in-cli] runSignInCli', () => {
-  it('should run the fixed argv, say pending once the browser opened, and sign in when the CLI succeeds', async () => {
+  it('should run the fixed argv, say pending once the browser opened, and sign in with no stored credential', async () => {
     // Arrange
     const { signIn, work } = await cliSignIn()
 
     // Act
     const { attempt } = await signIn.start({}, UNCANCELLED)
     await writeFile(join(work, 'fifo'), '0\n')
-    const ended = await untilSettled(signIn, attempt?.attemptId ?? '')
+    const ended = await untilSettled(signIn, attempt.attemptId)
 
     // Assert
     expect(attempt).toMatchObject({ phase: 'pending', approve: 'Approve the device in the browser.' })
     expect(ended).toMatchObject({ phase: 'signed_in', identity: 'dev-profile' })
     expect(await readFile(join(work, 'argv'), 'utf8')).toBe('sso\nlogin\n--sso-session\nportal one\n')
+
     expect(await readFile(join(work, 'opened'), 'utf8')).toBe(
       'https://device.example/authorize?user_code=SECRET-CODE\n'
     )
@@ -114,17 +119,18 @@ describe('[sign-in-cli] runSignInCli', () => {
 
   it('should end the CLI and remove its opener when the attempt is cancelled', async () => {
     // Arrange
-    const { signIn, work } = await cliSignIn()
+    const { signIn, work, server } = await cliSignIn()
     const { attempt } = await signIn.start({}, UNCANCELLED)
     const pid = Number(await readFile(join(work, 'pid'), 'utf8'))
-    const opener = join(home.path, `.kit-cli-${serverCount}`, 'sign-in', `opener-portal-${attempt?.attemptId}`)
+    const opener = join(home.path, `.${server}`, 'sign-in', 'attempts', 'portal', `opener-${attempt.attemptId}`)
     const hadOpener = existsSync(opener)
 
     // Act
-    const cancelled = await signIn.cancel(attempt?.attemptId ?? '', UNCANCELLED)
+    const cancelled = await signIn.cancel(attempt.attemptId, UNCANCELLED)
 
     // Assert
     expect(cancelled.phase).toBe('cancelled')
+
     expect({ hadOpener, hasOpener: existsSync(opener), isRunning: isProcessRunning(pid) }).toStrictEqual({
       hadOpener: true,
       hasOpener: false,
@@ -132,22 +138,22 @@ describe('[sign-in-cli] runSignInCli', () => {
     })
   })
 
-  it('should end as refused, showing nothing the CLI printed, when it exits with a failure', async () => {
+  it('should end as failed with its exit status alone, showing nothing the CLI printed, when it exits nonzero', async () => {
     // Arrange
     const { signIn, work } = await cliSignIn()
     const { attempt } = await signIn.start({}, UNCANCELLED)
 
     // Act
     await writeFile(join(work, 'fifo'), '3\n')
-    const ended = await untilSettled(signIn, attempt?.attemptId ?? '')
+    const ended = await untilSettled(signIn, attempt.attemptId)
 
     // Assert
-    expect(ended).toMatchObject({ phase: 'refused', outcome: 'fake-cli login ended with 3; nothing was signed in.' })
+    expect(ended).toMatchObject({ phase: 'failed', outcome: 'fake-cli login ended with 3.' })
   })
 
   it('should fail, naming the missing browser, when the opener cannot open one', async () => {
     // Arrange
-    const { signIn } = await cliSignIn('1')
+    const { signIn } = await cliSignIn({ openExit: '1' })
 
     // Act
     const { attempt } = await signIn.start({}, UNCANCELLED)
@@ -157,5 +163,27 @@ describe('[sign-in-cli] runSignInCli', () => {
       phase: 'failed',
       outcome: 'fake-cli login needs a desktop browser on this machine; none could be opened.',
     })
+  })
+
+  it('should fail, ending the CLI, when it does not open the browser within the opening bound', async () => {
+    // Arrange - time runs on, and the test jumps it past the bound once the CLI runs
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'], shouldAdvanceTime: true })
+    onTestFinished(() => void vi.useRealTimers())
+    const { signIn, work } = await cliSignIn({ skipBrowser: '1' })
+    const starting = signIn.start({}, UNCANCELLED)
+
+    while (!existsSync(join(work, 'pid'))) {
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+
+    const pid = Number(await readFile(join(work, 'pid'), 'utf8'))
+
+    // Act
+    await vi.advanceTimersByTimeAsync(BROWSER_OPEN_TIMEOUT_MS)
+    const { attempt } = await starting
+
+    // Assert
+    expect(attempt).toMatchObject({ phase: 'failed', outcome: 'fake-cli login did not open the browser within 180 s.' })
+    expect(isProcessRunning(pid)).toBe(false)
   })
 })

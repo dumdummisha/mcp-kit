@@ -8,7 +8,15 @@ const ATTEMPT_ID = z
   .string()
   .min(1)
   .describe('The attempt id the login tool returned, for example "u9Vq3b0s-2kq1y8XlTq0Ag"')
-const STATUS_ATTEMPT = z.object({ attemptId: ATTEMPT_ID.optional() })
+const STATUS_QUERY = z.object({
+  attemptId: ATTEMPT_ID.optional(),
+  checkCredential: z
+    .boolean()
+    .optional()
+    .describe(
+      'true also checks the stored credential with the provider (a network call); leave it out to read the attempt only'
+    ),
+})
 
 // Registers the sign-in's tools, with the package's own target fields (a site, an account, or none: NO_TARGET):
 // <prefix>_login, <prefix>_auth_status, <prefix>_login_cancel, and <prefix>_logout when the sign-in keeps a local grant.
@@ -18,6 +26,7 @@ export const registerSignInTools = <TShape extends z.ZodRawShape, TCredential>(
   signIn: ISignIn<z.infer<z.ZodObject<TShape>>, TCredential>,
   target: z.ZodObject<TShape>
 ): void => {
+  type Target = z.infer<z.ZodObject<TShape>>
   const { prefix, label, serverInfo, logout } = signIn
   const status = `${prefix}_auth_status`
   const cancel = `${prefix}_login_cancel`
@@ -25,21 +34,26 @@ export const registerSignInTools = <TShape extends z.ZodRawShape, TCredential>(
   const tooLarge = (): string => 'The sign-in result is too large to send.'
 
   const next = ({ outcome, attempt }: IStartResult): string => {
-    if (attempt === null) {
-      return `Another process is starting this sign-in now; call ${status} in a moment.`
-    }
+    const observe = `call ${status} with attemptId "${attempt.attemptId}"`
 
     if (outcome === 'busy') {
       return (
-        `Another sign-in (${attempt.target}) holds what this one needs. Wait for it with ${status}, or end it with ` +
-        `${cancel} and attemptId "${attempt.attemptId}", then call ${prefix}_login again.`
+        `Another sign-in (${attempt.target}) holds what this one needs. Wait for it (${observe}), or end it with ` +
+        `${cancel} and that attemptId, then call ${prefix}_login again.`
       )
     }
 
-    return (
-      `Tell the human what to approve. Then call ${status} with attemptId "${attempt.attemptId}" for the result; ` +
-      `${cancel} with it ends the attempt.`
-    )
+    if (attempt.phase === 'pending') {
+      return `Tell the human what to approve. Then ${observe} for the result; ${cancel} with it ends the attempt.`
+    }
+
+    if (attempt.phase === 'starting') {
+      return `It is opening the browser now; ${observe} for what the human approves.`
+    }
+
+    return attempt.phase === 'signed_in'
+      ? 'It is already signed in; nothing is left to approve.'
+      : `It already ended as ${attempt.phase}; call ${prefix}_login again for a new attempt.`
   }
 
   server.registerTool(
@@ -55,7 +69,7 @@ export const registerSignInTools = <TShape extends z.ZodRawShape, TCredential>(
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     fitted(serverInfo, tooLarge, async (args, ctx) => {
-      const started = await signIn.start(target.parse(args), ctx.mcpReq.signal)
+      const started = await signIn.start(args, ctx.mcpReq.signal)
 
       return textResult({ ...started, next: next(started) })
     })
@@ -66,15 +80,20 @@ export const registerSignInTools = <TShape extends z.ZodRawShape, TCredential>(
     {
       title: `Sign-in status: ${label}`,
       description:
-        `Report the ${label}: the requested attempt (or the target's latest) as pending, signed_in, refused, ` +
-        'cancelled, interrupted, failed or superseded, and, apart from it, whether the stored credential works now ' +
-        '(works, missing, expired, refused, or unknown when the provider cannot be reached). Opens no browser.',
-      inputSchema: target.extend(STATUS_ATTEMPT.shape),
+        `Report the ${label} attempt (the one asked for, or the target's latest) as starting, pending, signed_in, ` +
+        'refused, cancelled, interrupted, failed or superseded, from local state alone. With checkCredential it also ' +
+        'checks with the provider whether the stored credential works now (works, missing, expired, refused, or ' +
+        'unknown when the provider cannot be reached). Opens no browser.',
+      inputSchema: target.extend(STATUS_QUERY.shape),
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
-    fitted(serverInfo, tooLarge, async (args, ctx) =>
-      textResult(await signIn.status(target.parse(args), STATUS_ATTEMPT.parse(args).attemptId, ctx.mcpReq.signal))
-    )
+    fitted(serverInfo, tooLarge, async (args, ctx) => {
+      // The SDK parsed the input once with the extended schema: the target's fields, as it parsed them, and the query.
+      // TypeScript cannot follow an extension of a generic shape, hence the one assertion.
+      const { attemptId, checkCredential, ...fields } = args as Target & z.infer<typeof STATUS_QUERY>
+
+      return textResult(await signIn.status(fields as Target, { attemptId, checkCredential }, ctx.mcpReq.signal))
+    })
   )
 
   server.registerTool(
@@ -103,7 +122,7 @@ export const registerSignInTools = <TShape extends z.ZodRawShape, TCredential>(
         inputSchema: target,
         annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
       },
-      fitted(serverInfo, tooLarge, async (args, ctx) => textResult(await logout(target.parse(args), ctx.mcpReq.signal)))
+      fitted(serverInfo, tooLarge, async (args, ctx) => textResult(await logout(args, ctx.mcpReq.signal)))
     )
   }
 }

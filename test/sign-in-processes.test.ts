@@ -1,6 +1,7 @@
-import { type ChildProcess, spawn } from 'node:child_process'
+import { type ChildProcess, execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -10,7 +11,11 @@ import { build } from 'esbuild'
 import { z } from 'zod'
 import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest'
 
+import { sleep } from '../src/format.js'
+import { GROUP_POLL_MS } from '../src/process-group.js'
 import { createSignIn, type IStartResult, type NoTarget } from '../src/sign-in.js'
+import { boundPort } from '../src/testing/listeners.js'
+import { isProcessRunning } from '../src/testing/process-fixture.js'
 
 // The owner lock and the state database between real processes: each child bundles the kit's sources
 // (fixtures/sign-in-child.ts) and shares this file's private HOME.
@@ -26,6 +31,16 @@ home.path = await mkdtemp(join(tmpdir(), 'mcp-kit-sign-in-processes-'))
 
 const CHILD_SOURCE = fileURLToPath(new URL('fixtures/sign-in-child.ts', import.meta.url))
 const UNCANCELLED = new AbortController().signal
+
+// A CLI that records its pid, opens the browser through BROWSER and waits on its FIFO, which no test writes.
+const FAKE_CLI = `#!/bin/sh
+printf '%s' "$$" > "$WORK/pid"
+"$BROWSER" "https://device.example/authorize"
+read answer < "$WORK/fifo"
+exit "$answer"
+`
+
+const FAKE_OPEN = '#!/bin/sh\nexit 0\n'
 let bundle = ''
 let serverCount = 0
 
@@ -47,9 +62,13 @@ interface IChild {
 
 // A child of the test, killed and waited for when the test ends however it ends; the teardown is registered before the
 // first wait.
-const spawnChild = (mode: 'hold' | 'start', server: string): IChild => {
+const spawnChild = (
+  mode: 'hold' | 'start' | 'port' | 'cli',
+  server: string,
+  env: Record<string, string> = {}
+): IChild => {
   const child: ChildProcess = spawn(process.execPath, [bundle, mode, server], {
-    env: { ...process.env, HOME: home.path },
+    env: { ...process.env, ...env, HOME: home.path },
     stdio: ['pipe', 'pipe', 'inherit'],
   })
 
@@ -112,10 +131,10 @@ const parentFor = (server: string) => {
 
   onTestFinished(() => signIn.close())
 
-  const store = async (stored: string): Promise<IStartResult> => {
+  const store = async (stored: string, signal = UNCANCELLED): Promise<IStartResult> => {
     value = stored
 
-    return signIn.start({}, UNCANCELLED)
+    return signIn.start({}, signal)
   }
 
   return { signIn, store }
@@ -130,8 +149,39 @@ const nextServer = (): string => {
 const started = async (child: IChild): Promise<IStartResult> =>
   (await child.next((event) => 'started' in event)).started as IStartResult
 
+// A fake CLI and platform opener in a work folder, for a child's CLI sign-in.
+const cliWork = async (): Promise<{ env: Record<string, string>; pid: () => Promise<number> }> => {
+  const work = await mkdtemp(join(home.path, 'cli-'))
+  await mkdir(join(work, 'bin'))
+  await writeFile(join(work, 'cli'), FAKE_CLI, { mode: 0o700 })
+
+  for (const opener of ['open', 'xdg-open']) {
+    await writeFile(join(work, 'bin', opener), FAKE_OPEN, { mode: 0o700 })
+  }
+
+  execFileSync('mkfifo', [join(work, 'fifo')])
+
+  return {
+    env: { CHILD_CLI: join(work, 'cli'), CHILD_PATH: `${join(work, 'bin')}:/usr/bin:/bin`, CHILD_WORK: work },
+    pid: async () => Number(await readFile(join(work, 'pid'), 'utf8')),
+  }
+}
+
+const groupOf = (pid: number): number =>
+  Number(execFileSync('ps', ['-o', 'pgid=', '-p', String(pid)], { encoding: 'utf8' }))
+
+const isGroupAlive = (group: number): boolean => {
+  try {
+    process.kill(-group, 0)
+
+    return true
+  } catch {
+    return false
+  }
+}
+
 describe('[sign-in] Attempts - across processes', () => {
-  it('should give the attempt to one of two contenders and the other the same attempt or the starting window', async () => {
+  it('should give the attempt to one of two contenders and the same attempt to the other', async () => {
     // Arrange
     const server = nextServer()
 
@@ -140,33 +190,54 @@ describe('[sign-in] Attempts - across processes', () => {
 
     // Assert
     const owner = results.find(({ outcome }) => outcome === 'started')
-    const other = results.find((result) => result !== owner)
 
-    expect(results.filter(({ outcome }) => outcome === 'started')).toHaveLength(1)
-    expect(['joined', 'starting']).toContain(other?.outcome)
-    expect(other?.attempt ?? owner?.attempt).toStrictEqual(owner?.attempt)
+    expect(results.map(({ outcome }) => outcome).sort()).toStrictEqual(['joined', 'started'])
+    expect(results.map(({ attempt }) => attempt)).toStrictEqual([owner?.attempt, owner?.attempt])
     expect(owner?.attempt).toMatchObject({ phase: 'pending', approve: 'approve in the test' })
   })
 
-  it('should answer starting while a claimant holds the lock unpublished, and claim it once that process is killed', async () => {
+  it('should attribute a contended claim to the new owner, never to the dead owner’s stale attempt', async () => {
+    // Arrange - the first owner dies with its attempt still pending
+    const server = nextServer()
+    const parent = parentFor(server)
+    const dead = spawnChild('start', server)
+    const { attempt: stale } = await started(dead)
+    await dead.kill()
+
+    // Act - a second process and this one race for the claim
+    const [childResult, parentResult] = await Promise.all([started(spawnChild('start', server)), parent.store('mine')])
+
+    // Assert
+    const results = [childResult, parentResult]
+
+    expect(results.map(({ attempt }) => attempt.attemptId)).not.toContain(stale.attemptId)
+    expect((await parent.signIn.status({}, { attemptId: stale.attemptId }, UNCANCELLED)).attempt?.phase).toBe(
+      'superseded'
+    )
+  })
+
+  it('should wait, attributing nothing, while a claimant holds the claim unpublished, and claim it once killed', async () => {
     // Arrange - the state folder exists once this process has opened it
     const server = nextServer()
     const parent = parentFor(server)
-    await parent.signIn.status({}, undefined, UNCANCELLED)
+    await parent.signIn.status({}, {}, UNCANCELLED)
     const holder = spawnChild('hold', server)
     await holder.next((event) => event.held === true)
+    let settled = false
 
     // Act
-    const during = await parent.store('new')
+    const starting = parent.store('new').finally(() => (settled = true))
+    await sleep(GROUP_POLL_MS)
+    const settledWhileHeld = settled
     await holder.kill()
-    const after = await parent.store('new')
+    const after = await starting
 
     // Assert
-    expect(during).toStrictEqual({ outcome: 'starting', attempt: null })
+    expect(settledWhileHeld).toBe(false)
     expect(after).toMatchObject({ outcome: 'started', attempt: { phase: 'signed_in', identity: 'identity-new' } })
   })
 
-  it('should report an owner killed during its commit as interrupted and keep the stored credential', async () => {
+  it('should report an owner killed inside an uncommitted commit transaction as interrupted, keeping the credential', async () => {
     // Arrange
     const server = nextServer()
     const parent = parentFor(server)
@@ -178,10 +249,10 @@ describe('[sign-in] Attempts - across processes', () => {
 
     // Act
     await owner.kill()
-    const status = await parent.signIn.status({}, attempt?.attemptId, UNCANCELLED)
+    const status = await parent.signIn.status({}, { attemptId: attempt.attemptId }, UNCANCELLED)
 
     // Assert
-    expect(status.attempt).toMatchObject({ phase: 'interrupted', outcome: 'the server process that owned it ended' })
+    expect(status.attempt).toMatchObject({ phase: 'interrupted', outcome: 'The server process that owned it ended.' })
     expect(await parent.signIn.credential({}, UNCANCELLED)).toBe('old')
   })
 
@@ -197,33 +268,67 @@ describe('[sign-in] Attempts - across processes', () => {
 
     // Act
     await owner.kill()
-    const status = await parent.signIn.status({}, attempt?.attemptId, UNCANCELLED)
+    const status = await parent.signIn.status({}, { attemptId: attempt.attemptId }, UNCANCELLED)
 
     // Assert
     expect(status.attempt).toMatchObject({ phase: 'signed_in', identity: 'identity-new' })
     expect(await parent.signIn.credential({}, UNCANCELLED)).toBe('new')
   })
 
-  it('should end the owner’s attempt when another process cancels it, keep the credential and free the slot', async () => {
+  it('should return from a cancel by another process only once the owner freed its fixed port', async () => {
     // Arrange
     const server = nextServer()
     const parent = parentFor(server)
     await parent.store('old')
-    const owner = spawnChild('start', server)
-    const { attempt } = await started(owner)
-    const attemptId = attempt?.attemptId ?? ''
+    const probe = createServer().listen(0, '127.0.0.1')
+    const port = await boundPort(probe)
+    await new Promise<void>((resolve) => probe.close(() => resolve()))
+    const { attempt } = await started(spawnChild('port', server, { CHILD_PORT: String(port) }))
 
     // Act
-    const cancelled = await parent.signIn.cancel(attemptId, UNCANCELLED)
-    await owner.next((event) => event.aborted === attemptId)
-    await owner.next((event) => event.released === true)
-    const kept = await parent.signIn.credential({}, UNCANCELLED)
-    const next = await parent.store('newer')
+    const cancelled = await parent.signIn.cancel(attempt.attemptId, UNCANCELLED)
+    const reuse = createServer().listen(port, '127.0.0.1')
+    onTestFinished(() => new Promise<void>((resolve) => reuse.close(() => resolve())))
 
     // Assert
-    expect(cancelled).toMatchObject({ attemptId, phase: 'cancelled', outcome: 'cancelled with test_login_cancel' })
-    expect(kept).toBe('old')
-    expect(next).toMatchObject({ outcome: 'started', attempt: { phase: 'signed_in' } })
+    expect(await boundPort(reuse)).toBe(port)
+    expect(cancelled).toMatchObject({ phase: 'cancelled', outcome: 'Cancelled with test_login_cancel.' })
+    expect(await parent.signIn.credential({}, UNCANCELLED)).toBe('old')
+    expect(await parent.store('newer')).toMatchObject({ outcome: 'started', attempt: { phase: 'signed_in' } })
+  })
+
+  it('should return from a cancel by another process only once the owner’s CLI is gone', async () => {
+    // Arrange
+    const server = nextServer()
+    const parent = parentFor(server)
+    const cli = await cliWork()
+    const { attempt } = await started(spawnChild('cli', server, cli.env))
+    const pid = await cli.pid()
+
+    // Act
+    await parent.signIn.cancel(attempt.attemptId, UNCANCELLED)
+
+    // Assert
+    expect(isProcessRunning(pid)).toBe(false)
+  })
+
+  it('should end the CLI’s whole process group when its owner is killed with SIGKILL mid-approval', async () => {
+    // Arrange
+    const server = nextServer()
+    const cli = await cliWork()
+    const owner = spawnChild('cli', server, cli.env)
+    await started(owner)
+    const group = groupOf(await cli.pid())
+
+    // Act
+    await owner.kill()
+
+    while (isGroupAlive(group)) {
+      await sleep(GROUP_POLL_MS)
+    }
+
+    // Assert - reaching here means the group is gone; the test's timeout is the bound
+    expect(isGroupAlive(group)).toBe(false)
   })
 
   it('should never let a commit undo a logout that races it', async () => {
@@ -238,7 +343,7 @@ describe('[sign-in] Attempts - across processes', () => {
     owner.send('approve new')
     const logout = await parent.signIn.logout?.({}, UNCANCELLED)
     await owner.next((event) => 'ended' in event)
-    const status = await parent.signIn.status({}, attempt?.attemptId, UNCANCELLED)
+    const status = await parent.signIn.status({}, { attemptId: attempt.attemptId }, UNCANCELLED)
 
     // Assert - whichever came first, the logout stands
     expect(logout).toStrictEqual({ forgotten: true, revoke: 'Revoke it at the test provider.' })

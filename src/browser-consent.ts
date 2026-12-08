@@ -1,13 +1,14 @@
 import { createHash, randomBytes } from 'node:crypto'
 
-import { ToolError } from './errors.js'
-import { escapeHtml, openAndWait, serveLoopback } from './loopback.js'
+import { PublicToolError } from './errors.js'
+import { escapeHtml, IPV4_LOOPBACK, IPV6_LOOPBACK, openAndWait, serveLoopback } from './loopback.js'
 import { type IAttemptContext } from './sign-in.js'
 
 // An OAuth consent in the browser with a loopback redirect, as an attempt's acquire step: the provider's exchange of
 // the code stays the caller's own function. The browser opens on the attempt's launch file, which forwards to the
 // consent screen, so the state never appears in a process argument. The callback is taken only with the attempt's
-// state, a refusal included, and with exactly one code; anything else leaves the attempt waiting.
+// state, a refusal included, and with exactly one code; anything else leaves the attempt waiting. A "localhost" redirect
+// holds its port on both loopback families, since the browser may resolve it to either; a 127.0.0.1 redirect only there.
 
 // 32 random bytes in base64url, 43 characters: the PKCE verifier length of RFC 7636's own example (43 to 128 allowed),
 // used for the state too.
@@ -44,32 +45,41 @@ export const browserConsent = async (
   const verifier = randomBytes(RANDOM_BYTES).toString('base64url')
   const challenge = createHash('sha256').update(verifier).digest('base64url')
   const stop = new AbortController()
-  let redirect = new URL('http://127.0.0.1/')
+  const { hostname, pathname } = new URL(redirectFor(port))
+
+  if (hostname !== 'localhost' && hostname !== IPV4_LOOPBACK) {
+    throw new PublicToolError(`The redirect host ${hostname} is not localhost or ${IPV4_LOOPBACK}.`, 'INTERNAL_ERROR')
+  }
 
   const listener = await serveLoopback<string>({
     port,
+    addresses: hostname === 'localhost' ? [IPV4_LOOPBACK, IPV6_LOOPBACK] : [IPV4_LOOPBACK],
     host: (bound) => new URL(redirectFor(bound)).host,
-    maxBodyBytes: 0,
+    maxBufferedBytes: 0,
     signal: AbortSignal.any([ctx.signal, stop.signal]),
     answer: (request) => {
-      const url = new URL(request.url ?? '/', redirect)
+      // The raw target, compared as sent: no URL parsing that could throw or normalize the path.
+      const target = request.url ?? ''
+      const queryAt = target.indexOf('?')
+      const path = queryAt === -1 ? target : target.slice(0, queryAt)
+      const query = new URLSearchParams(queryAt === -1 ? '' : target.slice(queryAt + 1))
 
-      if (request.method !== 'GET' || url.pathname !== redirect.pathname) {
+      if (request.method !== 'GET' || path !== pathname) {
         return { status: 404 }
       }
 
-      const states = url.searchParams.getAll('state')
-      const codes = url.searchParams.getAll('code')
+      const states = query.getAll('state')
+      const codes = query.getAll('code')
 
       if (states.length !== 1 || states[0] !== state) {
         return { status: 400, text: 'This is not the sign-in this listener waits for.' }
       }
 
-      if (url.searchParams.has('error') || codes.length !== 1 || codes[0] === '') {
+      if (query.has('error') || codes.length !== 1 || codes[0] === '') {
         return {
           status: 400,
           text: 'The sign-in was refused. Return to your agent.',
-          error: new ToolError('The sign-in was refused in the browser.', 'AUTH_INVALID'),
+          error: new PublicToolError('The sign-in was refused in the browser.', 'AUTH_INVALID'),
         }
       }
 
@@ -77,14 +87,14 @@ export const browserConsent = async (
     },
   })
 
-  redirect = new URL(redirectFor(listener.port))
+  const redirect = new URL(redirectFor(listener.port)).href
 
   const code = await openAndWait(listener, stop, async () => {
-    await ctx.launch(forwardingPage(authorizationUrl({ redirectUri: redirect.href, state, challenge })))
-    ctx.pending(approve)
+    await ctx.launch(forwardingPage(authorizationUrl({ redirectUri: redirect, state, challenge })))
+    await ctx.pending(approve)
   })
 
-  return { code, redirectUri: redirect.href, verifier }
+  return { code, redirectUri: redirect, verifier }
 }
 
 const forwardingPage = (url: string): string => `<!doctype html>

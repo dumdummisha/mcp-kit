@@ -1,9 +1,13 @@
 // A process taking part in a sign-in, for test/sign-in-processes.test.ts, which bundles it with the kit's sources and
 // runs it with a private HOME. It writes one JSON line per event on stdout and takes commands as lines on stdin.
-//   hold <server>: holds the owner lock of the slot "test" the way a claimant does before it publishes, and nothing more
+//   hold <server>: takes the state database's write lock and the owner lock of the slot "test", as a claimant does
+//     inside the transaction that publishes its attempt, and stops there
 //   start <server>: starts a sign-in of the slot "test" whose acquire step waits for the commands
 //     approve <value>: the candidate arrives; it is verified and committed
-//     hang <value>: commits by hand and stops inside the transaction, as a process killed during a commit
+//     hang <value>: writes a commit by hand and stops inside that transaction, as a process killed mid-commit leaves
+//       the database (the production commit cannot be paused from outside)
+//   port <server>: starts a sign-in whose acquire step holds the loopback port CHILD_PORT until the attempt ends
+//   cli <server>: starts a sign-in whose acquire step runs the CLI CHILD_CLI through runSignInCli, with CHILD_PATH
 import { watch } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -12,12 +16,62 @@ import { DatabaseSync } from 'node:sqlite'
 
 import { z } from 'zod'
 
-import { createSignIn, type NoTarget } from '../../src/sign-in.js'
+import { IPV4_LOOPBACK, serveLoopback } from '../../src/loopback.js'
+import { KILL_GRACE_MS } from '../../src/process-group.js'
+import { createSignIn, type IAttemptContext, type NoTarget } from '../../src/sign-in.js'
+import { runSignInCli } from '../../src/sign-in-cli.js'
 
 const [mode = '', server = ''] = process.argv.slice(2)
 const folder = join(homedir(), `.${server}`, 'sign-in')
 const say = (event: Record<string, unknown>): void => void process.stdout.write(`${JSON.stringify(event)}\n`)
 let approve = (_value: string): void => undefined
+
+const waitForCommand = (ctx: IAttemptContext): Promise<string> =>
+  new Promise((resolve, reject) => {
+    approve = resolve
+
+    ctx.signal.addEventListener('abort', () => {
+      say({ aborted: ctx.attemptId })
+      reject(new Error('the attempt was cancelled'))
+    })
+
+    void ctx.pending('approve in the test')
+  })
+
+const holdPort = async (ctx: IAttemptContext): Promise<string> => {
+  const listener = await serveLoopback<string>({
+    port: Number(process.env.CHILD_PORT),
+    addresses: [IPV4_LOOPBACK],
+    host: (port) => `${IPV4_LOOPBACK}:${port}`,
+    maxBufferedBytes: 0,
+    signal: ctx.signal,
+    answer: () => ({ status: 404 }),
+  })
+
+  await ctx.pending('approve in the test')
+
+  return listener.result
+}
+
+const runCli = async (ctx: IAttemptContext): Promise<string> => {
+  await runSignInCli(ctx, {
+    command: process.env.CHILD_CLI ?? '',
+    args: ['sso', 'login'],
+    env: { PATH: process.env.CHILD_PATH ?? '', WORK: process.env.CHILD_WORK ?? '' },
+    label: 'fake-cli login',
+    approve: 'approve in the test',
+    // The kit's own grace for the groups it ends; it also bounds the wait for the group to be gone after SIGKILL.
+    killGraceMs: KILL_GRACE_MS,
+  })
+
+  return 'approved'
+}
+
+const acquires: Record<string, (ctx: IAttemptContext) => Promise<string>> = {
+  start: waitForCommand,
+  port: holdPort,
+  cli: runCli,
+}
 
 const signIn = createSignIn<NoTarget, string>({
   serverInfo: { name: server, version: '0.0.0' },
@@ -25,19 +79,7 @@ const signIn = createSignIn<NoTarget, string>({
   label: 'test key',
   schema: z.string(),
   slot: () => 'test',
-  acquire: (_target, ctx) =>
-    new Promise((resolve, reject) => {
-      approve = resolve
-
-      // Once the attempt has ended, close() returns: its listener, files and owner lock are released by then.
-      ctx.signal.addEventListener('abort', () => {
-        say({ aborted: ctx.attemptId })
-        reject(new Error('the attempt was cancelled'))
-        void signIn.close().then(() => say({ released: true }))
-      })
-
-      ctx.pending('approve in the test')
-    }),
+  acquire: (_target, ctx) => (acquires[mode] ?? waitForCommand)(ctx),
   verify: (value) => Promise.resolve(`identity-${value}`),
   check: () => Promise.resolve(null),
 })
@@ -61,12 +103,12 @@ createInterface({ input: process.stdin }).on('line', (line) => {
 })
 
 if (mode === 'hold') {
+  const state = new DatabaseSync(join(folder, 'state.sqlite'), { timeout: 0 })
+  state.exec('BEGIN IMMEDIATE')
   const lock = new DatabaseSync(join(folder, 'test.owner.lock'), { timeout: 0 })
   lock.exec('BEGIN IMMEDIATE')
   say({ held: true })
-}
-
-if (mode === 'start') {
+} else {
   const started = await signIn.start({}, new AbortController().signal)
   say({ started })
 
@@ -74,14 +116,13 @@ if (mode === 'start') {
   if (started.outcome === 'started') {
     const watcher = watch(join(folder, 'state.sqlite'), () => {
       void signIn
-        .status({}, started.attempt?.attemptId, new AbortController().signal)
+        .status({}, { attemptId: started.attempt.attemptId }, new AbortController().signal)
         .then(({ attempt }) => {
           if (attempt?.phase !== 'pending') {
             watcher.close()
             say({ ended: attempt?.phase })
           }
         })
-        // After a cancel the sign-in is closed, and this check has nothing left to see.
         .catch(() => undefined)
     })
   }

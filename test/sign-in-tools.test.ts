@@ -7,6 +7,7 @@ import { McpServer } from '@modelcontextprotocol/server'
 import { z } from 'zod'
 import { afterAll, describe, expect, it, onTestFinished, vi } from 'vitest'
 
+import { ToolError } from '../src/errors.js'
 import { secretPage } from '../src/secret-page.js'
 import { createSignIn, NO_TARGET, storedSignIn } from '../src/sign-in.js'
 import { registerSignInTools } from '../src/sign-in-tools.js'
@@ -26,6 +27,8 @@ home.path = await mkdtemp(join(tmpdir(), 'mcp-kit-sign-in-tools-'))
 
 afterAll(() => rm(home.path, { recursive: true, force: true }))
 
+// Text that must never reach a result: it stands for a pasted value a provider quoted back.
+const MARKER = 'MARKER-31d7c0'
 let serverCount = 0
 
 const nextServer = (): { name: string; version: string } => {
@@ -117,8 +120,9 @@ describe('[sign-in-tools] registerSignInTools', () => {
       status = (await call(client, 'notes_auth_status', { attemptId })) as { attempt: { phase: string } }
     }
 
+    const checked = await call(client, 'notes_auth_status', { attemptId, checkCredential: true })
     const logout = await call(client, 'notes_logout')
-    const after = await call(client, 'notes_auth_status')
+    const after = await call(client, 'notes_auth_status', { checkCredential: true })
 
     // Assert
     expect(login).toStrictEqual({
@@ -136,12 +140,11 @@ describe('[sign-in-tools] registerSignInTools', () => {
         'notes_login_cancel with it ends the attempt.',
     })
 
-    expect(pending).toMatchObject({ attempt: { phase: 'pending' }, credential: { state: 'missing' } })
-
+    expect(pending).toStrictEqual({ attempt: expect.objectContaining({ phase: 'pending' }) })
     expect(status).toStrictEqual({
       attempt: expect.objectContaining({ phase: 'signed_in', identity: 'ada@example.com' }),
-      credential: { state: 'works', identity: 'ada@example.com' },
     })
+    expect(checked).toMatchObject({ credential: { state: 'works', identity: 'ada@example.com' } })
 
     expect(logout).toStrictEqual({ forgotten: true, revoke: 'Revoke the key at https://notes.example/keys.' })
     expect(after).toMatchObject({ credential: { state: 'missing', detail: 'No Notes API key is stored.' } })
@@ -158,7 +161,7 @@ describe('[sign-in-tools] registerSignInTools', () => {
     const unknown = await client.callTool({ name: 'notes_login_cancel', arguments: { attemptId: 'no-such' } })
 
     // Assert
-    expect(cancelled).toMatchObject({ phase: 'cancelled', outcome: 'cancelled with notes_login_cancel' })
+    expect(cancelled).toMatchObject({ phase: 'cancelled', outcome: 'Cancelled with notes_login_cancel.' })
     expect(unknown.isError).toBe(true)
     expect(unknown.content).toStrictEqual([
       {
@@ -181,7 +184,7 @@ describe('[sign-in-tools] registerSignInTools', () => {
       claim: () => 'callback-port',
       acquire: (_target, ctx) =>
         new Promise((_resolve, reject) => {
-          ctx.pending('Approve the Atlassian app.')
+          void ctx.pending('Approve the Atlassian app.')
           ctx.signal.addEventListener('abort', () => reject(new Error('the attempt ended')))
         }),
       verify: () => Promise.resolve(null),
@@ -205,16 +208,111 @@ describe('[sign-in-tools] registerSignInTools', () => {
     const { tools } = await client.listTools()
 
     // Assert
-    expect(joined).toMatchObject({ outcome: 'joined', attempt: { attemptId: first.attempt.attemptId } })
+    const id = first.attempt.attemptId
+
+    expect(joined).toMatchObject({
+      outcome: 'joined',
+      attempt: { attemptId: id },
+      next:
+        `Tell the human what to approve. Then call jira_auth_status with attemptId "${id}" for the result; ` +
+        'jira_login_cancel with it ends the attempt.',
+    })
 
     expect(busy).toMatchObject({
       outcome: 'busy',
-      attempt: { attemptId: first.attempt.attemptId, target: '{"site":"acme"}' },
+      attempt: { attemptId: id, target: '{"site":"acme"}' },
       next:
-        'Another sign-in ({"site":"acme"}) holds what this one needs. Wait for it with jira_auth_status, or end it ' +
-        `with jira_login_cancel and attemptId "${first.attempt.attemptId}", then call jira_login again.`,
+        `Another sign-in ({"site":"acme"}) holds what this one needs. Wait for it (call jira_auth_status with ` +
+        `attemptId "${id}"), or end it with jira_login_cancel and that attemptId, then call jira_login again.`,
     })
 
     expect(tools.map(({ name }) => name)).toStrictEqual(['jira_login', 'jira_auth_status', 'jira_login_cancel'])
+  })
+
+  it('should parse the target once, so a strict target and a transform reach the sign-in as the SDK parsed them', async () => {
+    // Arrange - a transform that parsing twice would apply twice, on a target that refuses unknown keys
+    const serverInfo = nextServer()
+    const targets: string[] = []
+
+    const signIn = createSignIn<{ site: string }, string>({
+      serverInfo,
+      prefix: 'wiki',
+      label: 'wiki sign-in',
+      schema: z.string(),
+      slot: ({ site }) => {
+        targets.push(site)
+
+        return `site-${site}`
+      },
+      acquire: () => Promise.resolve('token'),
+      verify: () => Promise.resolve(null),
+      check: () => Promise.resolve(null),
+    })
+
+    onTestFinished(() => signIn.close())
+
+    const client = await connectInMemory(() => {
+      const server = new McpServer(serverInfo)
+      registerSignInTools(server, signIn, z.strictObject({ site: z.string().transform((site) => `${site}-x`) }))
+
+      return server
+    }, onTestFinished)
+
+    // Act
+    const login = (await call(client, 'wiki_login', { site: 'acme' })) as { attempt: { attemptId: string } }
+    const status = await call(client, 'wiki_auth_status', { site: 'acme', attemptId: login.attempt.attemptId })
+
+    // Assert
+    expect(login).toMatchObject({
+      attempt: { target: '{"site":"acme-x"}', phase: 'signed_in' },
+      next: 'It is already signed in; nothing is left to approve.',
+    })
+
+    expect(status).toMatchObject({ attempt: { attemptId: login.attempt.attemptId, phase: 'signed_in' } })
+    expect(new Set(targets)).toStrictEqual(new Set(['acme-x']))
+  })
+
+  it('should keep a provider’s text out of every result, the attempt’s and the check’s', async () => {
+    // Arrange - a refusal and a failing check that quote what the provider sent
+    const serverInfo = nextServer()
+
+    const signIn = createSignIn<Record<string, never>, string>({
+      serverInfo,
+      prefix: 'crm',
+      label: 'CRM key',
+      schema: z.string(),
+      slot: () => 'key',
+      acquire: () => Promise.resolve('pasted'),
+      verify: () => Promise.reject(new ToolError(`The CRM said: unknown key ${MARKER}`, 'AUTH_INVALID')),
+      check: () => Promise.reject(new ToolError(`upstream error ${MARKER}`, 'EXTERNAL_API_ERROR')),
+    })
+
+    onTestFinished(() => signIn.close())
+
+    const client = await connectInMemory(() => {
+      const server = new McpServer(serverInfo)
+      registerSignInTools(server, signIn, NO_TARGET)
+
+      return server
+    }, onTestFinished)
+
+    // Act
+    const login = await client.callTool({ name: 'crm_login', arguments: {} })
+    const status = await client.callTool({ name: 'crm_auth_status', arguments: { checkCredential: true } })
+
+    // Assert
+    expect(JSON.stringify([login, status])).not.toContain(MARKER)
+
+    expect(JSON.parse((status.content as { text: string }[])[0]?.text ?? '')).toStrictEqual({
+      attempt: expect.objectContaining({
+        phase: 'refused',
+        outcome: 'The provider or the human refused the sign-in (AUTH_INVALID).',
+      }),
+      credential: { state: 'unknown', detail: 'The check failed (EXTERNAL_API_ERROR).' },
+    })
+
+    expect(JSON.parse((login.content as { text: string }[])[0]?.text ?? '')).toMatchObject({
+      next: 'It already ended as refused; call crm_login again for a new attempt.',
+    })
   })
 })

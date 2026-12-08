@@ -2,6 +2,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+import { z } from 'zod'
 import { afterAll, afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import {
@@ -34,6 +35,11 @@ const SCOPES = ['openid', 'email']
 const UNCANCELLED = new AbortController().signal
 // A validity longer than the 3,600 s the fake Google issues, so a stored grant always needs a refresh.
 const LONGER_THAN_ISSUED_MS = 7_200_000
+// The fake Google answers at once; a token request's deadline only has to be one a real request could meet.
+const TOKEN_TIMEOUT_MS = 10_000
+const USERINFO_URL = 'https://openidconnect.googleapis.com/v1/userinfo'
+// Text that must never reach an error: it stands for a token or a reply Google sent.
+const MARKER = 'MARKER-9b2e47'
 let serverCount = 0
 
 const idToken = (claims: string): string => `header.${Buffer.from(claims).toString('base64url')}.signature`
@@ -51,7 +57,8 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-// A Google sign-in as a package wires it: signInWithGoogle as the acquire step, the refresh as the live check.
+// A Google sign-in as a package wires it: signInWithGoogle as the acquire step, and as the live check a call Google
+// answers only for a token it still honours (a refresh alone proves nothing while the stored token has not expired).
 const googleSignIn = (address?: string): ISignIn<NoTarget, IGoogleGrant> => {
   serverCount += 1
 
@@ -61,9 +68,30 @@ const googleSignIn = (address?: string): ISignIn<NoTarget, IGoogleGrant> => {
     label: 'Google sign-in',
     schema: GoogleGrantSchema,
     slot: () => 'google',
-    acquire: (_target, ctx) => signInWithGoogle(ctx, CLIENT, SCOPES, address),
+    acquire: (_target, ctx) =>
+      signInWithGoogle(ctx, {
+        client: CLIENT,
+        scopes: SCOPES,
+        timeoutMs: TOKEN_TIMEOUT_MS,
+        ...(address === undefined ? {} : { address }),
+      }),
     verify: (grant) => Promise.resolve(grant.email),
-    check: async (target, signal) => (await refreshGoogleToken(signIn, target, CLIENT, 0, signal)).email,
+    check: async (target, signal) => {
+      const { access } = await refreshGoogleToken(
+        signIn,
+        target,
+        { client: CLIENT, validForMs: TOKEN_TIMEOUT_MS, timeoutMs: TOKEN_TIMEOUT_MS },
+        signal
+      )
+
+      const response = await fetch(USERINFO_URL, { headers: { authorization: `Bearer ${access}` }, signal })
+
+      if (response.status === 401) {
+        throw signIn.required('AUTH_INVALID', target, 'Google no longer honours the stored sign-in.')
+      }
+
+      return z.object({ email: z.email() }).parse(await response.json()).email
+    },
     revoke: () => 'Remove the app at https://myaccount.google.com/permissions.',
   })
 
@@ -73,15 +101,17 @@ const googleSignIn = (address?: string): ISignIn<NoTarget, IGoogleGrant> => {
 }
 
 const untilSettled = async (signIn: ISignIn<NoTarget, IGoogleGrant>, attemptId: string) => {
-  let status = await signIn.status({}, attemptId, UNCANCELLED)
+  let status = await signIn.status({}, { attemptId }, UNCANCELLED)
 
   while (status.attempt?.phase === 'pending' || status.attempt?.phase === 'starting') {
     await new Promise((resolve) => setImmediate(resolve))
-    status = await signIn.status({}, attemptId, UNCANCELLED)
+    status = await signIn.status({}, { attemptId }, UNCANCELLED)
   }
 
   return status
 }
+
+const refreshing = (validForMs: number) => ({ client: CLIENT, validForMs, timeoutMs: TOKEN_TIMEOUT_MS })
 
 const signedIn = async (claims = '{"email":"ada@example.com"}'): Promise<ISignIn<NoTarget, IGoogleGrant>> => {
   const browser = mockGoogleBrowser(onTestFinished)
@@ -89,7 +119,7 @@ const signedIn = async (claims = '{"email":"ada@example.com"}'): Promise<ISignIn
   const signIn = googleSignIn()
   const { attempt } = await signIn.start({}, UNCANCELLED)
   await browser.finished
-  await untilSettled(signIn, attempt?.attemptId ?? '')
+  await untilSettled(signIn, attempt.attemptId)
 
   return signIn
 }
@@ -104,7 +134,7 @@ describe('[google-oauth] signInWithGoogle', () => {
     // Act
     const { attempt } = await signIn.start({}, UNCANCELLED)
     const page = await browser.finished
-    const status = await untilSettled(signIn, attempt?.attemptId ?? '')
+    const status = await untilSettled(signIn, attempt.attemptId)
 
     // Assert
     expect(page).toStrictEqual({ status: 200, body: 'Approved. Return to your agent, which finishes the sign-in.' })
@@ -129,7 +159,7 @@ describe('[google-oauth] signInWithGoogle', () => {
     })
 
     expect(body.get('code_verifier')).toMatch(/^[\w-]{43}$/u)
-    expect(browser.opened[0]).toMatch(/launch-google-[\w-]+\.html$/u)
+    expect(browser.opened[0]).toMatch(/\/attempts\/google\/launch-[\w-]+\.html$/u)
   })
 
   it('should end as refused when Google answers access_denied with the attempt’s state', async () => {
@@ -141,7 +171,7 @@ describe('[google-oauth] signInWithGoogle', () => {
     // Act
     const { attempt } = await signIn.start({}, UNCANCELLED)
     const page = await browser.finished
-    const status = await untilSettled(signIn, attempt?.attemptId ?? '')
+    const status = await untilSettled(signIn, attempt.attemptId)
 
     // Assert
     expect(page).toStrictEqual({ status: 400, body: 'The sign-in was refused. Return to your agent.' })
@@ -158,7 +188,7 @@ describe('[google-oauth] signInWithGoogle', () => {
     // Act
     const { attempt } = await signIn.start({}, UNCANCELLED)
     const page = await browser.finished
-    const status = await signIn.status({}, attempt?.attemptId, UNCANCELLED)
+    const status = await signIn.status({}, { attemptId: attempt.attemptId }, UNCANCELLED)
 
     // Assert
     expect(page).toStrictEqual({ status: 400, body: 'This is not the sign-in this listener waits for.' })
@@ -175,7 +205,7 @@ describe('[google-oauth] signInWithGoogle', () => {
     // Act
     const { attempt } = await signIn.start({}, UNCANCELLED)
     await browser.finished
-    const status = await untilSettled(signIn, attempt?.attemptId ?? '')
+    const status = await untilSettled(signIn, attempt.attemptId)
 
     // Assert
     expect(status.attempt).toMatchObject({
@@ -193,7 +223,7 @@ describe('[google-oauth] refreshGoogleToken', () => {
     fetched.mockClear()
 
     // Act
-    const grant = await refreshGoogleToken(signIn, {}, CLIENT, 0, UNCANCELLED)
+    const grant = await refreshGoogleToken(signIn, {}, refreshing(0), UNCANCELLED)
 
     // Assert
     expect(grant.access).toBe('test-access')
@@ -206,11 +236,11 @@ describe('[google-oauth] refreshGoogleToken', () => {
     const fetched = vi.spyOn(globalThis, 'fetch')
     fetched.mockClear()
     fetched.mockResolvedValueOnce(
-      Response.json({ access_token: 'new-access', expires_in: 7200, scope: 'openid  email' })
+      Response.json({ access_token: 'new-access', expires_in: 10_800, scope: 'openid  email' })
     )
 
     // Act
-    const grant = await refreshGoogleToken(signIn, {}, CLIENT, LONGER_THAN_ISSUED_MS, UNCANCELLED)
+    const grant = await refreshGoogleToken(signIn, {}, refreshing(LONGER_THAN_ISSUED_MS), UNCANCELLED)
 
     // Assert
     expect(grant).toMatchObject({ access: 'new-access', refresh: 'test-refresh', scopes: SCOPES })
@@ -227,9 +257,9 @@ describe('[google-oauth] refreshGoogleToken', () => {
       .mockResolvedValueOnce(Response.json({ error: 'invalid_grant' }, { status: 503 }))
 
     // Act
-    const revoked = refreshGoogleToken(signIn, {}, CLIENT, LONGER_THAN_ISSUED_MS, UNCANCELLED)
+    const revoked = refreshGoogleToken(signIn, {}, refreshing(LONGER_THAN_ISSUED_MS), UNCANCELLED)
     await expect(revoked).rejects.toMatchObject({ code: 'AUTH_INVALID' })
-    const outage = refreshGoogleToken(signIn, {}, CLIENT, LONGER_THAN_ISSUED_MS, UNCANCELLED)
+    const outage = refreshGoogleToken(signIn, {}, refreshing(LONGER_THAN_ISSUED_MS), UNCANCELLED)
 
     // Assert
     await expect(revoked).rejects.toThrow(/^Google authorization expired or was revoked \(invalid_grant\)\. STOP/u)
@@ -252,7 +282,7 @@ describe('[google-oauth] refreshGoogleToken', () => {
       )
 
       // Act
-      const attempt = refreshGoogleToken(signIn, {}, CLIENT, LONGER_THAN_ISSUED_MS, UNCANCELLED)
+      const attempt = refreshGoogleToken(signIn, {}, refreshing(LONGER_THAN_ISSUED_MS), UNCANCELLED)
 
       // Assert
       await expect(attempt).rejects.toMatchObject({
@@ -267,11 +297,93 @@ describe('[google-oauth] refreshGoogleToken', () => {
     const signIn = await signedIn()
 
     // Act
-    const attempt = refreshGoogleToken(signIn, {}, { ...CLIENT, clientId: 'replaced-client' }, 0, UNCANCELLED)
+    const attempt = refreshGoogleToken(
+      signIn,
+      {},
+      { ...refreshing(0), client: { ...CLIENT, clientId: 'replaced-client' } },
+      UNCANCELLED
+    )
 
     // Assert
     await expect(attempt).rejects.toMatchObject({ code: 'AUTH_INVALID' })
     await expect(attempt).rejects.toThrow(/^The Google sign-in was made with another OAuth client\. STOP/u)
+  })
+
+  it('should refuse a grant another OAuth client made while the refresh waited for the slot, refreshing nothing', async () => {
+    // Arrange - an update holds the slot and will store client B's grant
+    const signIn = await signedIn()
+    const fetched = vi.spyOn(globalThis, 'fetch')
+    fetched.mockClear()
+    let open = (): void => undefined
+    const gate = { promise: new Promise<void>((resolve) => (open = resolve)) }
+
+    const relogin = signIn.update(
+      {},
+      async (grant) => {
+        await gate.promise
+
+        return { ...grant, clientId: 'client-b' }
+      },
+      UNCANCELLED
+    )
+
+    const refreshed = refreshGoogleToken(signIn, {}, refreshing(LONGER_THAN_ISSUED_MS), UNCANCELLED)
+    await new Promise((resolve) => setTimeout(resolve))
+
+    // Act
+    open()
+    await relogin
+
+    // Assert
+    await expect(refreshed).rejects.toThrow(/^The Google sign-in was made with another OAuth client\. STOP/u)
+    expect(fetched).not.toHaveBeenCalled()
+  })
+
+  it('should keep a refreshed token that lasts less than asked, and fail the request', async () => {
+    // Arrange
+    const signIn = await signedIn()
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({ access_token: 'short-access', expires_in: 60 }))
+
+    // Act
+    const refreshed = refreshGoogleToken(signIn, {}, refreshing(LONGER_THAN_ISSUED_MS), UNCANCELLED)
+
+    // Assert
+    await expect(refreshed).rejects.toMatchObject({
+      code: 'EXTERNAL_API_ERROR',
+      message: 'Google issued an access token that lasts less than the 7200 s this request needs.',
+    })
+
+    expect((await signIn.credential({}, UNCANCELLED)).access).toBe('short-access')
+  })
+
+  it.for([
+    ['not JSON', `{"access_token":"${MARKER}"`, 'Google returned a token response that is not JSON.'],
+    ['not a token response', JSON.stringify({ access_token: MARKER }), 'Google returned an invalid token response.'],
+  ])('should refuse a refresh response that is %s without quoting it', async ([, body, message]) => {
+    // Arrange
+    const signIn = await signedIn()
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(body, { status: 200 }))
+
+    // Act
+    const refreshed = refreshGoogleToken(signIn, {}, refreshing(LONGER_THAN_ISSUED_MS), UNCANCELLED)
+
+    // Assert
+    await expect(refreshed).rejects.toMatchObject({ code: 'EXTERNAL_API_ERROR', message })
+  })
+
+  it('should report a token Google no longer honours through the probe, though it has not expired', async () => {
+    // Arrange
+    const signIn = await signedIn()
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response('', { status: 401 }))
+
+    // Act
+    const status = await signIn.status({}, { checkCredential: true }, UNCANCELLED)
+
+    // Assert
+    expect(status.credential).toStrictEqual({
+      state: 'refused',
+      detail: 'Google no longer honours the stored sign-in.',
+    })
   })
 })
 
@@ -283,7 +395,9 @@ describe('[google-oauth] exchangeGoogleCode', () => {
       vi.spyOn(globalThis, 'fetch').mockResolvedValue(issuedTokens(claims))
 
       // Act
-      const attempt = exchangeGoogleCode('test-code', CLIENT, CALLBACK, 'test-verifier')
+      const attempt = exchangeGoogleCode('test-code', CLIENT, CALLBACK, 'test-verifier', {
+        timeoutMs: TOKEN_TIMEOUT_MS,
+      })
 
       // Assert
       await expect(attempt).rejects.toMatchObject({
@@ -294,9 +408,30 @@ describe('[google-oauth] exchangeGoogleCode', () => {
   )
 })
 
+describe('[google-oauth] exchangeGoogleCode - malformed responses', () => {
+  it('should refuse a token response that is not JSON without quoting it', async () => {
+    // Arrange
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(`{"id_token":"${MARKER}"`, { status: 200 }))
+
+    // Act
+    const attempt = exchangeGoogleCode('test-code', CLIENT, CALLBACK, 'test-verifier', { timeoutMs: TOKEN_TIMEOUT_MS })
+
+    // Assert
+    await expect(attempt).rejects.toMatchObject({
+      code: 'EXTERNAL_API_ERROR',
+      message: 'Google returned a token response that is not JSON.',
+    })
+  })
+})
+
 describe('[google-oauth] requireGoogleClient', () => {
   it.for([
-    ['missing', undefined, 'AUTH_MISSING', /^Google OAuth client not found\. STOP - ask the user to create /u],
+    [
+      'missing',
+      undefined,
+      'AUTH_MISSING',
+      /^Google OAuth client not found: the human creates .*client\.json with .* then signs in\. STOP - do not look for the credential elsewhere\. .*call workspace_login;/u,
+    ],
     [
       'not a client',
       JSON.stringify({ clientId: 'private-invalid-value' }),
@@ -316,7 +451,7 @@ describe('[google-oauth] requireGoogleClient', () => {
       }
 
       // Act
-      const attempt = requireGoogleClient(path)
+      const attempt = requireGoogleClient(path, googleSignIn(), {})
 
       // Assert
       await expect(attempt).rejects.toMatchObject({ code, message })
@@ -332,7 +467,7 @@ describe('[google-oauth] requireGoogleClient', () => {
     await writeFile(path, JSON.stringify(CLIENT))
 
     // Act
-    const client = await requireGoogleClient(path)
+    const client = await requireGoogleClient(path, googleSignIn(), {})
 
     // Assert
     expect(client).toStrictEqual(CLIENT)

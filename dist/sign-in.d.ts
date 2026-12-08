@@ -1,8 +1,9 @@
 import { z } from 'zod';
-import { ToolError } from './errors.js';
+import { PublicToolError } from './errors.js';
 import { type IServerInfo } from './results.js';
 import { type StoredPhase } from './sign-in-store.js';
 export declare const BROWSER_COMMAND: string;
+export declare const BROWSER_OPEN_TIMEOUT_MS = 180000;
 export declare const NO_TARGET: z.ZodObject<{}, z.core.$strip>;
 export type NoTarget = z.infer<typeof NO_TARGET>;
 export type AttemptPhase = StoredPhase | 'superseded';
@@ -16,8 +17,8 @@ export interface IAttemptView {
     readonly identity?: string;
 }
 export interface IStartResult {
-    readonly outcome: 'started' | 'joined' | 'busy' | 'starting';
-    readonly attempt: IAttemptView | null;
+    readonly outcome: 'started' | 'joined' | 'busy';
+    readonly attempt: IAttemptView;
 }
 export interface ICredentialCheck {
     readonly state: 'works' | 'missing' | 'expired' | 'refused' | 'unknown';
@@ -26,20 +27,26 @@ export interface ICredentialCheck {
 }
 export interface ISignInStatus {
     readonly attempt: IAttemptView | null;
-    readonly credential: ICredentialCheck;
+    readonly scope?: string;
+    readonly credential?: ICredentialCheck;
+}
+export interface IStatusQuery {
+    readonly attemptId?: string;
+    readonly checkCredential?: boolean;
 }
 export interface IAttemptContext {
     readonly attemptId: string;
     readonly signal: AbortSignal;
     readonly launch: (html: string) => Promise<void>;
     readonly attemptFile: (kind: 'opener') => string;
-    readonly pending: (approve: string) => void;
+    readonly pending: (approve: string) => Promise<void>;
 }
 export interface ISignInOptions<TTarget, TCredential> {
     readonly serverInfo: IServerInfo;
     readonly prefix: string;
     readonly label: string;
-    readonly schema: z.ZodType<TCredential>;
+    readonly scope?: string;
+    readonly schema: z.ZodType<TCredential> | null;
     readonly slot: (target: TTarget) => string;
     readonly claim?: (target: TTarget) => string;
     readonly acquire: (target: TTarget, ctx: IAttemptContext) => Promise<TCredential>;
@@ -52,7 +59,7 @@ export interface ISignIn<TTarget, TCredential> {
     readonly prefix: string;
     readonly label: string;
     readonly start: (target: TTarget, signal: AbortSignal) => Promise<IStartResult>;
-    readonly status: (target: TTarget, attemptId: string | undefined, signal: AbortSignal) => Promise<ISignInStatus>;
+    readonly status: (target: TTarget, query: IStatusQuery, signal: AbortSignal) => Promise<ISignInStatus>;
     readonly cancel: (attemptId: string, signal: AbortSignal) => Promise<IAttemptView>;
     readonly logout: ((target: TTarget, signal: AbortSignal) => Promise<{
         readonly forgotten: boolean;
@@ -63,11 +70,11 @@ export interface ISignIn<TTarget, TCredential> {
     readonly required: (code: AuthErrorCode, target: TTarget, problem: string) => SignInRequiredError;
     readonly close: () => Promise<void>;
 }
-export declare class SignInRequiredError extends ToolError {
+export declare class SignInRequiredError extends PublicToolError {
     readonly problem: string;
     constructor(code: AuthErrorCode, problem: string, login: string, status: string);
 }
-export declare const createSignIn: <TTarget, TCredential>({ serverInfo, prefix, label, schema, slot: slotOf, claim: claimOf, acquire, verify, check, revoke, }: ISignInOptions<TTarget, TCredential>) => ISignIn<TTarget, TCredential>;
+export declare const createSignIn: <TTarget, TCredential>({ serverInfo, prefix, label, scope, schema, slot: slotOf, claim: claimOf, acquire, verify, check, revoke, }: ISignInOptions<TTarget, TCredential>) => ISignIn<TTarget, TCredential>;
 export interface IStoredSignInOptions {
     readonly serverInfo: IServerInfo;
     readonly prefix: string;

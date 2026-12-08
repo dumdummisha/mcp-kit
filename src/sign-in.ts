@@ -1,41 +1,42 @@
 import { type FSWatcher } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
 
 import { z } from 'zod'
 
-import { errorMessage, ToolError } from './errors.js'
-import { sleep } from './format.js'
+import { PublicToolError, ToolError } from './errors.js'
 import { loadOnce } from './load-once.js'
 import { Logger } from './logger.js'
-import { writePrivateFile } from './private-files.js'
+import { UnsafePrivateFileError, writePrivateFile } from './private-files.js'
 import { type IServerInfo } from './results.js'
 import {
+  type AttemptEnd,
   assertSignInName,
   type IAttempt,
+  isLivePhase,
   type ISignInStore,
-  LIVE_PHASES,
+  LOCK_RETRY_MS,
   openSignInStore,
-  removeFile,
   type StoredPhase,
 } from './sign-in-store.js'
+import { sleep } from './format.js'
 import { runSubprocess } from './subprocess.js'
 
 // A sign-in runs as an attempt, owned by the process that started it and seen by every other: `start` claims the
 // target's slot, publishes the attempt and returns once the browser is open, while the attempt goes on until the human
 // finishes in the browser, someone cancels it or logs out, or its process ends. There is no kit deadline on it: nothing
 // measured or documented gives one, and `cancel` is the way out of an abandoned attempt.
+//
+// What an attempt records and shows is public by construction: an outcome is the message of a PublicToolError or a
+// fixed text for its phase and code, never another error's message, which can quote a pasted value or a provider's
+// reply. Identity and approval texts are public outputs of the package's own steps.
 
 export const BROWSER_COMMAND = process.platform === 'darwin' ? 'open' : 'xdg-open'
 
-// How long the browser command has to hand a page to the browser. The login call waits for it before it returns, and
-// the shortest tool-call limit measured among the clients is Antigravity's 180 s (develop-mcp-servers, clients.md), so a
-// hung opener fails the attempt no later than the client stops waiting for the login.
-const BROWSER_OPEN_TIMEOUT_MS = 180_000
-
-// How often a refresh waiting for another's update lock tries it again. One try costs 6.6 µs (measured on an Apple
-// M-series laptop with a second process holding the lock), so waiting costs under 0.1% of one core, and the wait adds at
-// most this much to a refresh that is itself a provider round trip.
-const UPDATE_RETRY_MS = 10
+// How long opening the browser may take, for the kit's opener and a CLI's alike. The login call waits for it before it
+// returns, and the shortest tool-call limit measured among the clients is Antigravity's 180 s (develop-mcp-servers,
+// clients.md): an outer bound, so a hung opener fails the attempt no later than the client stops waiting.
+export const BROWSER_OPEN_TIMEOUT_MS = 180_000
 
 const logger = new Logger('SignIn')
 
@@ -59,10 +60,10 @@ export interface IAttemptView {
 }
 
 export interface IStartResult {
-  // started: this call started it; joined: the attempt already in flight for the same target; busy: another target's
-  // attempt holds what this one needs; starting: another process claimed it this moment and has not published it yet.
-  readonly outcome: 'started' | 'joined' | 'busy' | 'starting'
-  readonly attempt: IAttemptView | null
+  // started: this call started it; joined: the attempt in flight for the same target; busy: another target's attempt
+  // holds what this one needs.
+  readonly outcome: 'started' | 'joined' | 'busy'
+  readonly attempt: IAttemptView
 }
 
 // Whether the stored credential works now, apart from any attempt: unknown when the check could not reach a verdict,
@@ -75,10 +76,21 @@ export interface ICredentialCheck {
 
 export interface ISignInStatus {
   readonly attempt: IAttemptView | null
-  readonly credential: ICredentialCheck
+  // The shared approval namespace, for a sign-in that declares one.
+  readonly scope?: string
+  // Present only when asked for: it calls the provider.
+  readonly credential?: ICredentialCheck
 }
 
-// What an attempt's acquire step gets from the lifecycle.
+export interface IStatusQuery {
+  // An attempt of the target; the target's latest without it.
+  readonly attemptId?: string
+  // Runs the provider check of the stored credential; without it status reads only local state.
+  readonly checkCredential?: boolean
+}
+
+// What an attempt's acquire step gets from the lifecycle. An acquire step ends when `signal` aborts (its listener
+// closed, its child ended): a cancel returns once it has.
 export interface IAttemptContext {
   readonly attemptId: string
   // Aborts when the attempt is cancelled (from any process), logged out, or its process shuts down.
@@ -88,8 +100,8 @@ export interface IAttemptContext {
   readonly launch: (html: string) => Promise<void>
   // A private path for a helper file of the attempt, removed when the attempt ends and at the claim's next start.
   readonly attemptFile: (kind: 'opener') => string
-  // Publishes what the human approves; the login call returns with it.
-  readonly pending: (approve: string) => void
+  // Publishes what the human approves (public text); the login call returns with it.
+  readonly pending: (approve: string) => Promise<void>
 }
 
 export interface ISignInOptions<TTarget, TCredential> {
@@ -98,18 +110,22 @@ export interface ISignInOptions<TTarget, TCredential> {
   readonly prefix: string
   // What is signed in, as the human knows it, for example "Fireflies API key" or "Atlassian sign-in".
   readonly label: string
-  // The stored credential's shape, checked on every read.
-  readonly schema: z.ZodType<TCredential>
+  // The namespace whose folder ~/.<scope>/ holds the attempts and credentials, for an approval two servers share (two
+  // servers on one AWS SSO cache identity name the same scope and slot); the server's name without it.
+  readonly scope?: string
+  // The stored credential's shape, checked on every read; null when the credential lives outside the kit (an external
+  // CLI's cache), and the attempt records its phase only.
+  readonly schema: z.ZodType<TCredential> | null
   // The credential's slot for a target, for example "site-acme".
   readonly slot: (target: TTarget) => string
   // What an attempt for the target claims, when targets share it (a fixed callback port); the slot otherwise.
   readonly claim?: (target: TTarget) => string
   // Gets a candidate credential with the human in the browser.
   readonly acquire: (target: TTarget, ctx: IAttemptContext) => Promise<TCredential>
-  // Checks a candidate before it replaces the stored credential: the identity it signs in, or null when the check proves
-  // access without one. Throws a ToolError with an AUTH_ code to refuse it.
+  // Checks a candidate before it replaces the stored credential: the public identity it signs in (an account, never the
+  // credential), or null when the check proves access without one. Throws a ToolError with an AUTH_ code to refuse it.
   readonly verify: (candidate: TCredential, target: TTarget, signal: AbortSignal) => Promise<string | null>
-  // Checks the stored credential now, for status, in the same terms.
+  // Checks the stored credential now with the provider, for status, in the same terms.
   readonly check: (target: TTarget, signal: AbortSignal) => Promise<string | null>
   // Where the human revokes the grant at the provider. A sign-in with a local grant to forget gets a logout.
   readonly revoke?: (target: TTarget) => string
@@ -120,7 +136,8 @@ export interface ISignIn<TTarget, TCredential> {
   readonly prefix: string
   readonly label: string
   readonly start: (target: TTarget, signal: AbortSignal) => Promise<IStartResult>
-  readonly status: (target: TTarget, attemptId: string | undefined, signal: AbortSignal) => Promise<ISignInStatus>
+  readonly status: (target: TTarget, query: IStatusQuery, signal: AbortSignal) => Promise<ISignInStatus>
+  // Returns once the owner has ended the attempt: its listener closed and its child gone, or the owner dead.
   readonly cancel: (attemptId: string, signal: AbortSignal) => Promise<IAttemptView>
   readonly logout:
     | ((target: TTarget, signal: AbortSignal) => Promise<{ readonly forgotten: boolean; readonly revoke: string }>)
@@ -138,12 +155,15 @@ export interface ISignIn<TTarget, TCredential> {
   ) => Promise<TCredential>
   // The sign-in error for the target, naming its login tool.
   readonly required: (code: AuthErrorCode, target: TTarget, problem: string) => SignInRequiredError
-  // Ends the attempts this process owns, as interrupted, and closes the state. For serveOverStdio's close.
+  // Graceful shutdown, for serveOverStdio's close: admits no more work, records the attempts this process owns as
+  // interrupted before ending them (so a late commit is fenced), and waits for every call in flight, a refresh between
+  // its exchange and its save included. A process killed outright gets none of this: its locks go with it, its attempts
+  // read as interrupted, and a refresh it had exchanged but not saved is lost.
   readonly close: () => Promise<void>
 }
 
-// The one sign-in error: a problem, then what an interactive session and a non-interactive worker each do.
-export class SignInRequiredError extends ToolError {
+// The one sign-in error: a problem (public), then what an interactive session and a non-interactive worker each do.
+export class SignInRequiredError extends PublicToolError {
   constructor(
     code: AuthErrorCode,
     public readonly problem: string,
@@ -161,7 +181,17 @@ export class SignInRequiredError extends ToolError {
   }
 }
 
+// Why the lifecycle ended an attempt it owns.
+type EndReason = 'cancelled' | 'closed' | 'unwatched'
+
+const OUTCOMES: Record<EndReason, string> = {
+  cancelled: 'The attempt was cancelled.',
+  closed: 'The server process that owned it shut down.',
+  unwatched: 'Watching for a cancel from another client failed, so the attempt ended. Start a new login.',
+}
+
 interface IOwned {
+  readonly attempt: IAttempt
   readonly controller: AbortController
   readonly done: Promise<void>
 }
@@ -170,6 +200,7 @@ export const createSignIn = <TTarget, TCredential>({
   serverInfo,
   prefix,
   label,
+  scope,
   schema,
   slot: slotOf,
   claim: claimOf = slotOf,
@@ -178,9 +209,12 @@ export const createSignIn = <TTarget, TCredential>({
   check,
   revoke,
 }: ISignInOptions<TTarget, TCredential>): ISignIn<TTarget, TCredential> => {
+  const folder = assertSignInName(scope ?? serverInfo.name, 'scope')
   // Opened once, whichever caller comes first; a caller's signal only stops its own wait.
-  const store = loadOnce(() => openSignInStore(serverInfo.name, new AbortController().signal))
+  const store = loadOnce(() => openSignInStore(folder, new AbortController().signal))
   const owned = new Map<string, IOwned>()
+  const inFlight = new Set<Promise<unknown>>()
+  let isClosing = false
   let watcher: FSWatcher | null = null
 
   const names = (target: TTarget): { slot: string; claim: string } => ({
@@ -188,81 +222,141 @@ export const createSignIn = <TTarget, TCredential>({
     claim: assertSignInName(claimOf(target), 'claim'),
   })
 
-  const loginCall = (target: TTarget): string => {
-    const shown = JSON.stringify(target)
+  const loginCall = (target: TTarget | undefined): string => {
+    const shown = JSON.stringify(target ?? {})
 
     return shown === '{}' ? `${prefix}_login` : `${prefix}_login with ${shown}`
   }
 
-  const required = (code: AuthErrorCode, target: TTarget, problem: string): SignInRequiredError =>
+  const required = (code: AuthErrorCode, target: TTarget | undefined, problem: string): SignInRequiredError =>
     new SignInRequiredError(code, problem, loginCall(target), `${prefix}_auth_status`)
 
-  const view = (state: ISignInStore, attempt: IAttempt): IAttemptView => {
-    const newest = state.latest(attempt.claim, attempt.slot)
+  // Every call that uses the state, tracked from its entry so close waits for it; none is admitted once closing.
+  const admit = <T>(
+    target: TTarget | undefined,
+    signal: AbortSignal,
+    work: (state: ISignInStore) => Promise<T>
+  ): Promise<T> => {
+    if (isClosing) {
+      return Promise.reject(new ToolError(`The ${label} is shutting down.`, 'ABORTED'))
+    }
+
+    // A state file found unsafe, at open or at a lock's first use, is the sign-in error with the file's recovery.
+    const running = (async () => work(await untilAborted(store.load(), signal)))().catch((error: unknown) => {
+      throw error instanceof UnsafePrivateFileError ? required('AUTH_INVALID', target, error.message) : error
+    })
+
+    const forget = (): void => void inFlight.delete(running)
+    inFlight.add(running)
+    running.then(forget, forget)
+
+    return running
+  }
+
+  const view = async (state: ISignInStore, attempt: IAttempt): Promise<IAttemptView> => {
+    const newest = await state.latest(attempt.claim, attempt.slot)
     const isSuperseded = newest !== null && newest.id !== attempt.id
 
     return {
       attemptId: attempt.id,
       target: attempt.target,
       phase: isSuperseded ? 'superseded' : attempt.phase,
-      ...(attempt.approve === null ? {} : { approve: attempt.approve }),
-      ...(isSuperseded ? { outcome: `replaced by attempt ${newest.id}` } : optional('outcome', attempt.outcome)),
+      ...optional('approve', attempt.approve),
+      ...(isSuperseded ? { outcome: `Replaced by attempt ${newest.id}.` } : optional('outcome', attempt.outcome)),
       ...optional('identity', attempt.identity),
     }
   }
 
-  // An attempt this process owns ends once the state says it is no longer live: another process cancelled it or logged
-  // its slot out.
-  const checkOwned = (state: ISignInStore): void => {
-    for (const [id, { controller }] of owned) {
-      if (!isLive(state.find(id))) {
-        controller.abort('cancelled')
-      }
+  const endAll = (reason: EndReason): void => {
+    for (const { controller } of owned.values()) {
+      controller.abort(reason)
     }
   }
 
-  const parse = (target: TTarget, value: string): TCredential => {
+  // An attempt this process owns ends once the state says it is no longer live: another process cancelled it or logged
+  // its slot out. Losing this watch loses the only way another client can end an attempt, so it ends them all.
+  const checkOwned = (state: ISignInStore): void => {
+    void (async () => {
+      for (const [id, { controller }] of owned) {
+        if (!isLivePhase((await state.find(id))?.phase)) {
+          controller.abort('cancelled')
+        }
+      }
+    })().catch(() => endAll('unwatched'))
+  }
+
+  const parse = (target: TTarget, value: string, shape: z.ZodType<TCredential>): TCredential => {
     try {
-      return schema.parse(JSON.parse(value))
+      return shape.parse(JSON.parse(value))
     } catch {
       throw required('AUTH_INVALID', target, `The stored ${label} is unreadable.`)
     }
   }
 
-  // Run with the claim's owner lock held: the attempt keeps it until it ends.
-  const begin = async (
-    state: ISignInStore,
-    target: TTarget,
-    { slot, claim }: { slot: string; claim: string },
-    release: () => void
-  ): Promise<IAttemptView> => {
-    let attempt: IAttempt
+  const storedShape = (): z.ZodType<TCredential> => {
+    if (schema === null) {
+      throw new ToolError(
+        `The ${label} keeps no credential of its own; its provider's tools hold it.`,
+        'INTERNAL_ERROR'
+      )
+    }
 
-    try {
-      await state.removeLeftovers(claim)
-      attempt = state.publish(claim, slot, JSON.stringify(target))
-    } catch (error) {
-      release()
+    return schema
+  }
+
+  const credentialIn = async (state: ISignInStore, target: TTarget, signal: AbortSignal): Promise<TCredential> => {
+    const shape = storedShape()
+    const stored = await state.read(names(target).slot, signal)
+
+    if (stored === null) {
+      throw required('AUTH_MISSING', target, `No ${label} is stored.`)
+    }
+
+    return parse(target, stored.value, shape)
+  }
+
+  const begin = async (state: ISignInStore, target: TTarget, signal: AbortSignal): Promise<IStartResult> => {
+    const { slot, claim } = names(target)
+
+    // Subscribed before the attempt exists, so no cancel of it goes unseen; a failure here leaves no attempt behind.
+    watcher ??= state.watch(() => checkOwned(state)).on('error', () => endAll('unwatched'))
+
+    const elected = await state.elect(claim, slot, JSON.stringify(target), signal).catch((error: unknown) => {
+      closeIdleWatcher()
       throw error
+    })
+
+    if ('holder' in elected) {
+      closeIdleWatcher()
+
+      return { outcome: elected.holder.slot === slot ? 'joined' : 'busy', attempt: await view(state, elected.holder) }
+    }
+
+    const { attempt, lock } = elected
+
+    // Published after close began, so close never saw it: it ends at once. From here to owned.set nothing awaits.
+    if (isClosing) {
+      await state.finish(attempt, { phase: 'interrupted', outcome: OUTCOMES.closed }, lock)
+      closeIdleWatcher()
+
+      return { outcome: 'started', attempt: await view(state, (await state.find(attempt.id)) ?? attempt) }
     }
 
     const controller = new AbortController()
-    const files: string[] = []
+    let attemptFolder = ''
     let report = (_view: IAttemptView): void => undefined
-    const reported = new Promise<IAttemptView>((resolve) => (report = resolve))
+    let fail = (_error: unknown): void => undefined
 
-    const attemptFile = (kind: string, extension = ''): string => {
-      const path = join(state.directory, `${kind}-${claim}-${attempt.id}${extension}`)
-      files.push(path)
-
-      return path
-    }
+    const reported = new Promise<IAttemptView>((resolve, reject) => {
+      report = resolve
+      fail = reject
+    })
 
     const ctx: IAttemptContext = {
       attemptId: attempt.id,
       signal: controller.signal,
       launch: async (html) => {
-        const path = attemptFile('launch', '.html')
+        const path = join(attemptFolder, `launch-${attempt.id}.html`)
         await writePrivateFile(path, html, { signal: controller.signal })
 
         const { exitCode } = await runSubprocess({
@@ -274,200 +368,184 @@ export const createSignIn = <TTarget, TCredential>({
         })
 
         if (exitCode !== 0) {
-          throw new ToolError(
+          throw new PublicToolError(
             `The ${label} needs a desktop browser on this machine; ${BROWSER_COMMAND} exited with code ${exitCode}.`,
             'INTERNAL_ERROR'
           )
         }
       },
-      attemptFile: (kind) => attemptFile(kind),
-      pending: (approve) => {
-        if (state.pending(attempt, approve)) {
-          report(view(state, state.find(attempt.id) ?? attempt))
+      attemptFile: (kind) => join(attemptFolder, `${kind}-${attempt.id}`),
+      pending: async (approve) => {
+        // A fence that refuses means the attempt was cancelled first: it ends now, whether or not a watch event came.
+        if (await state.pending(attempt, approve)) {
+          report(await view(state, (await state.find(attempt.id)) ?? attempt))
+        } else {
+          controller.abort('cancelled')
         }
       },
     }
 
     const done = (async () => {
+      let end: AttemptEnd
+
       try {
-        // An acquire step ends on ctx.signal (its listener closed, its CLI reaped), so a cancel returns once it has.
+        attemptFolder = await state.attemptFolder(claim)
         const candidate = await acquire(target, ctx)
         const identity = await verify(candidate, target, controller.signal)
-        // A commit after a cancel, a logout or a newer attempt changes nothing: the fence refuses it.
-        state.commit(attempt, JSON.stringify(candidate), identity)
+        end = { phase: 'signed_in', value: schema === null ? null : JSON.stringify(candidate), identity }
       } catch (error) {
-        state.settle(attempt, endPhase(error, controller.signal), errorMessage(error))
-      } finally {
-        await Promise.all(files.map(removeFile)).catch((error: unknown) =>
+        end = ending(error, controller.signal)
+      }
+
+      if (attemptFolder !== '') {
+        await rm(attemptFolder, { recursive: true, force: true }).catch((error: unknown) =>
           logger.warn('Removing the files of a sign-in attempt failed', error)
         )
-
-        // After an await, so the entry set below is always there to delete.
-        owned.delete(attempt.id)
-
-        if (owned.size === 0) {
-          watcher?.close()
-          watcher = null
-        }
-
-        release()
-        report(view(state, state.find(attempt.id) ?? attempt))
       }
-    })().catch((error: unknown) => logger.error('Recording the end of a sign-in attempt failed', error))
 
-    owned.set(attempt.id, { controller, done })
+      // A commit after a cancel, a logout, a shutdown or a newer attempt changes nothing: the fence refuses it.
+      await state.finish(attempt, end, lock)
+      owned.delete(attempt.id)
+      closeIdleWatcher()
+      report(await view(state, (await state.find(attempt.id)) ?? attempt))
+    })().catch((error: unknown) => {
+      lock.release()
+      owned.delete(attempt.id)
+      closeIdleWatcher()
+      logger.error('Recording the end of a sign-in attempt failed', error)
+      fail(error)
+    })
 
-    watcher ??= state
-      .watch(() => checkOwned(state))
-      .on('error', (error) => {
-        logger.error('Watching the sign-in state failed; a cancel from another process is not seen', error)
-      })
+    owned.set(attempt.id, { attempt, controller, done })
+    // Read again once subscribed: a cancel that landed between publication and here ends the attempt now.
+    checkOwned(state)
 
-    return reported
+    return { outcome: 'started', attempt: await reported }
   }
 
-  // Only the holder of the owner lock decides that a live attempt lost its owner: a contender's BEGIN IMMEDIATE fails
-  // while the owner lives, however long it waits for the human.
-  const classify = (state: ISignInStore, claim: string): void => {
-    const newest = state.latest(claim)
-
-    if (newest === null || !isLive(newest) || owned.has(newest.id)) {
-      return
+  const closeIdleWatcher = (): void => {
+    if (owned.size === 0) {
+      watcher?.close()
+      watcher = null
     }
-
-    const lock = state.tryLock(ownerLock(claim))
-
-    if (lock !== null) {
-      try {
-        state.interrupt(claim)
-      } finally {
-        lock.release()
-      }
-    }
-  }
-
-  const credential = async (target: TTarget, signal: AbortSignal): Promise<TCredential> => {
-    const state = await openWith(store, signal)
-    const stored = state.read(names(target).slot)
-
-    if (stored === null) {
-      throw required('AUTH_MISSING', target, `No ${label} is stored.`)
-    }
-
-    return parse(target, stored.value)
   }
 
   return {
     serverInfo,
     prefix,
     label,
-    start: async (target, signal) => {
-      const state = await openWith(store, signal)
-      const slots = names(target)
-      const lock = state.tryLock(ownerLock(slots.claim))
+    // The caller stops waiting when its signal aborts; the attempt goes on and close still waits for its start.
+    start: (target, signal) =>
+      untilAborted(
+        admit(target, signal, (state) => begin(state, target, signal)),
+        signal
+      ),
+    status: (target, { attemptId, checkCredential = false }, signal) =>
+      admit(target, signal, async (state) => {
+        const { slot, claim } = names(target)
 
-      if (lock === null) {
-        const holder = state.latest(slots.claim)
+        if (attemptId !== undefined) {
+          const found = await state.find(attemptId, signal)
 
-        if (!isLive(holder)) {
-          return { outcome: 'starting', attempt: null }
+          if (found === null) {
+            throw new ToolError(`There is no sign-in attempt ${attemptId}.`, 'NOT_FOUND')
+          }
+
+          if (found.slot !== slot || found.claim !== claim) {
+            throw new ToolError(`The attempt ${attemptId} is for ${found.target}, not this target.`, 'VALIDATION_ERROR')
+          }
         }
 
-        return { outcome: holder.slot === slots.slot ? 'joined' : 'busy', attempt: view(state, holder) }
-      }
+        await state.classify(claim, signal)
+        const attempt = attemptId === undefined ? await state.latest(claim, slot, signal) : await state.find(attemptId)
 
-      return { outcome: 'started', attempt: await untilAborted(begin(state, target, slots, lock.release), signal) }
-    },
-    status: async (target, attemptId, signal) => {
-      const state = await openWith(store, signal)
-      const slots = names(target)
-      const found = attemptId === undefined ? state.latest(slots.claim, slots.slot) : state.find(attemptId)
+        return {
+          attempt: attempt === null ? null : await view(state, attempt),
+          ...(scope === undefined ? {} : { scope }),
+          ...(checkCredential ? { credential: await liveCheck(check, target, signal) } : {}),
+        }
+      }),
+    cancel: (attemptId, signal) =>
+      admit(undefined, signal, async (state) => {
+        const cancelled = await state.cancel(attemptId, `Cancelled with ${prefix}_login_cancel.`, signal)
 
-      if (attemptId !== undefined && found === null) {
-        throw new ToolError(`There is no sign-in attempt ${attemptId}.`, 'NOT_FOUND')
-      }
+        if (cancelled === null) {
+          throw new ToolError(`There is no sign-in attempt ${attemptId}.`, 'NOT_FOUND')
+        }
 
-      if (found !== null) {
-        classify(state, found.claim)
-      }
+        const local = owned.get(attemptId)
 
-      const attempt = found === null ? null : state.find(found.id)
+        if (local !== undefined) {
+          local.controller.abort('cancelled')
+          await local.done
+        }
 
-      return {
-        attempt: attempt === null ? null : view(state, attempt),
-        credential: await liveCheck(check, target, signal),
-      }
-    },
-    cancel: async (attemptId, signal) => {
-      const state = await openWith(store, signal)
-      const cancelled = state.cancel(attemptId, `cancelled with ${prefix}_login_cancel`)
+        // Another process owns it: done once that process let go of the claim, by ending the attempt or by dying.
+        while (!(await state.released(cancelled.claim, attemptId, signal))) {
+          if (signal.aborted) {
+            throw new PublicToolError(
+              `The attempt ${attemptId} is cancelled, but the process that owns it has not ended it yet; check it ` +
+                `with ${prefix}_auth_status.`,
+              'ABORTED'
+            )
+          }
 
-      if (cancelled === null) {
-        throw new ToolError(`There is no sign-in attempt ${attemptId}.`, 'NOT_FOUND')
-      }
+          await sleep(LOCK_RETRY_MS)
+        }
 
-      checkOwned(state)
-      // An attempt this process owns has closed its listener and ended its child once this returns.
-      await owned.get(attemptId)?.done
-
-      return view(state, state.find(attemptId) ?? cancelled)
-    },
+        return view(state, (await state.find(attemptId)) ?? cancelled)
+      }),
     logout:
       revoke === undefined
         ? undefined
-        : async (target, signal) => {
-            const state = await openWith(store, signal)
-            const forgotten = state.logout(names(target).slot)
-            checkOwned(state)
+        : (target, signal) =>
+            admit(target, signal, async (state) => {
+              storedShape()
+              const forgotten = await state.logout(names(target).slot, signal)
+              checkOwned(state)
 
-            return { forgotten, revoke: revoke(target) }
-          },
-    credential,
-    update: async (target, refresh, signal) => {
-      const state = await openWith(store, signal)
-      const { slot } = names(target)
-      let lock = state.tryLock(`${slot}.update.lock`)
+              return { forgotten, revoke: revoke(target) }
+            }),
+    credential: (target, signal) => admit(target, signal, (state) => credentialIn(state, target, signal)),
+    update: (target, refresh, signal) =>
+      admit(target, signal, async (state) => {
+        const shape = storedShape()
+        const { slot } = names(target)
+        const lock = await state.updateLock(slot, signal)
 
-      while (lock === null) {
-        if (signal.aborted) {
-          throw new ToolError(`Waiting to refresh the ${label} was aborted.`, 'ABORTED')
+        try {
+          const stored = await state.read(slot, signal)
+
+          if (stored === null) {
+            throw required('AUTH_MISSING', target, `No ${label} is stored.`)
+          }
+
+          const next = await refresh(parse(target, stored.value, shape))
+
+          // Written even when unchanged: the fence is what tells a refresh from one a logout or a new login overtook.
+          if (await state.replace(slot, stored, JSON.stringify(next))) {
+            return next
+          }
+
+          return await credentialIn(state, target, signal)
+        } finally {
+          lock.release()
         }
-
-        await sleep(UPDATE_RETRY_MS)
-        lock = state.tryLock(`${slot}.update.lock`)
-      }
-
-      try {
-        const stored = state.read(slot)
-
-        if (stored === null) {
-          throw required('AUTH_MISSING', target, `No ${label} is stored.`)
-        }
-
-        const current = parse(target, stored.value)
-        const next = await refresh(current)
-
-        if (next === current || state.replace(slot, stored.version, JSON.stringify(next))) {
-          return next
-        }
-
-        // A commit or a logout came first: what it left stands.
-        return await credential(target, signal)
-      } finally {
-        lock.release()
-      }
-    },
+      }),
     required,
     close: async () => {
-      for (const { controller } of owned.values()) {
-        controller.abort('closed')
+      isClosing = true
+      const state = await store.current?.catch(() => null)
+
+      // Fenced first, so an attempt whose verify resolves despite the abort cannot commit.
+      for (const { attempt } of owned.values()) {
+        await state?.settle(attempt, 'interrupted', OUTCOMES.closed)
       }
 
-      await Promise.all([...owned.values()].map(({ done }) => done))
+      endAll('closed')
+      await Promise.allSettled([...[...owned.values()].map(({ done }) => done), ...inFlight])
       watcher?.close()
       watcher = null
-      const state = await store.current?.catch(() => null)
-      // Forgotten once closed, so a second close does nothing and a later call opens the state again.
       store.reset()
       state?.close()
     },
@@ -481,7 +559,8 @@ export interface IStoredSignInOptions {
   readonly slot: string
   readonly label: string
   readonly acquire: (ctx: IAttemptContext) => Promise<string>
-  // Checks a secret with the cheapest call it authorizes: the identity it signs in, or null for proof of access alone.
+  // Checks a secret with the cheapest call it authorizes: the public identity it signs in, or null for proof of access
+  // alone.
   readonly verify: (secret: string, signal: AbortSignal) => Promise<string | null>
   readonly revoke?: string
 }
@@ -516,24 +595,28 @@ export const storedSignIn = ({
   return { ...signIn, read: (signal) => signIn.credential({}, signal) }
 }
 
-const ownerLock = (claim: string): string => `${claim}.owner.lock`
-
-const isLive = (attempt: IAttempt | null): attempt is IAttempt =>
-  attempt !== null && (LIVE_PHASES as readonly string[]).includes(attempt.phase)
-
 const optional = <TKey extends string>(key: TKey, value: string | null): { [key in TKey]?: string } =>
   (value === null ? {} : { [key]: value }) as { [key in TKey]?: string }
 
-const openWith = (store: { load: () => Promise<ISignInStore> }, signal: AbortSignal): Promise<ISignInStore> =>
-  untilAborted(store.load(), signal)
-
-// How an attempt that threw ends: a refusal by the provider or the human, or a failure here.
-const endPhase = (error: unknown, signal: AbortSignal): StoredPhase => {
+// How an attempt that threw ends, with an outcome safe to record and show.
+const ending = (error: unknown, signal: AbortSignal): AttemptEnd => {
   if (signal.aborted) {
-    return signal.reason === 'closed' ? 'interrupted' : 'cancelled'
+    const reason = signal.reason as EndReason
+    const phase = { cancelled: 'cancelled', closed: 'interrupted', unwatched: 'failed' } as const
+
+    return { phase: phase[reason], outcome: OUTCOMES[reason] }
   }
 
-  return error instanceof ToolError && error.code.startsWith('AUTH_') ? 'refused' : 'failed'
+  const code = error instanceof ToolError ? error.code : 'INTERNAL_ERROR'
+  const isRefusal = code.startsWith('AUTH_')
+
+  if (error instanceof PublicToolError) {
+    return { phase: isRefusal ? 'refused' : 'failed', outcome: error.message }
+  }
+
+  return isRefusal
+    ? { phase: 'refused', outcome: `The provider or the human refused the sign-in (${code}).` }
+    : { phase: 'failed', outcome: `The sign-in failed (${code}).` }
 }
 
 const liveCheck = async <TTarget>(
@@ -546,12 +629,15 @@ const liveCheck = async <TTarget>(
 
     return { state: 'works', ...optional('identity', identity) }
   } catch (error) {
-    const detail = error instanceof SignInRequiredError ? error.problem : errorMessage(error)
+    const code = error instanceof ToolError ? error.code : 'INTERNAL_ERROR'
     const states = { AUTH_MISSING: 'missing', AUTH_EXPIRED: 'expired', AUTH_INVALID: 'refused' } as const
-    const state =
-      error instanceof ToolError && Object.hasOwn(states, error.code) ? states[error.code as AuthErrorCode] : 'unknown'
+    const state = Object.hasOwn(states, code) ? states[code as AuthErrorCode] : 'unknown'
 
-    return { state, detail }
+    if (error instanceof SignInRequiredError) {
+      return { state, detail: error.problem }
+    }
+
+    return { state, detail: error instanceof PublicToolError ? error.message : `The check failed (${code}).` }
   }
 }
 
