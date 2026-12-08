@@ -18,10 +18,12 @@ const IV_BYTES = 12
 // Bound to every envelope with the attempt id, so a ciphertext made for anything else never opens here.
 const PURPOSE = 'mcp-kit secret page'
 const ROUTE = '/submit'
-// A resource bound on the bytes the listener holds across all requests at once, and so on one envelope: 64 KiB is one
-// read of libuv's on Node 24 (measured, results.ts). The page refuses to send a larger one, since its no-cors request
-// cannot read the 413 it would get.
+// A resource bound on the request-body bytes the listener accepts across all requests at once, and so on one envelope:
+// 64 KiB is one read of libuv's on Node 24 (measured, results.ts). The page refuses a value whose envelope would be
+// larger before it seals it, since its no-cors request cannot read the 413 it would get.
 const MAX_ENVELOPE_BYTES = 64 * 1024
+// AES-GCM's tag, which the ciphertext carries after the plaintext: 128 bits, Web Crypto's default.
+const TAG_BYTES = 16
 
 // The page's encryption, run by the browser and, in the tests, by Node's Web Crypto the same way.
 export const SEAL_SOURCE = `const seal = async (config, secret) => {
@@ -79,8 +81,13 @@ export const secretPage = ({ label, issuerPage }: ISecretPageOptions): ((ctx: IA
 
     const raw = Buffer.from(await webcrypto.subtle.exportKey('raw', key)).toString('base64')
     const origin = `http://${IPV4_LOOPBACK}:${listener.port}`
-    const max = String(MAX_ENVELOPE_BYTES)
-    const config = { key: raw, attempt: ctx.attemptId, purpose: PURPOSE, url: `${origin}${ROUTE}`, max }
+    const config = {
+      key: raw,
+      attempt: ctx.attemptId,
+      purpose: PURPOSE,
+      url: `${origin}${ROUTE}`,
+      maxSecretBytes: String(maxSecretBytes(ctx.attemptId)),
+    }
 
     return openAndWait(listener, stop, async () => {
       await ctx.launch(page(label, issuerPage, origin, config))
@@ -89,6 +96,15 @@ export const secretPage = ({ label, issuerPage }: ISecretPageOptions): ((ctx: IA
       )
     })
   }
+}
+
+// The longest UTF-8 secret whose envelope fits MAX_ENVELOPE_BYTES: the base64 ciphertext gets what the rest of the
+// envelope leaves, and holds the secret and the tag.
+export const maxSecretBytes = (attemptId: string): number => {
+  const ivLength = Math.ceil(IV_BYTES / 3) * 4
+  const frame = JSON.stringify({ attempt: attemptId, iv: 'x'.repeat(ivLength), ciphertext: '' }).length
+
+  return Math.floor((MAX_ENVELOPE_BYTES - frame) / 4) * 3 - TAG_BYTES
 }
 
 const openEnvelope = async (
@@ -129,9 +145,15 @@ document.getElementById('send').addEventListener('click', async () => {
     status.textContent = 'Paste the value first.'
     return
   }
-  const body = JSON.stringify(await seal(config, secret))
-  if (body.length > Number(config.max)) {
+  if (new TextEncoder().encode(secret).length > Number(config.maxSecretBytes)) {
     status.textContent = 'This is too long to be the value asked for; nothing was sent.'
+    return
+  }
+  let body
+  try {
+    body = JSON.stringify(await seal(config, secret))
+  } catch {
+    status.textContent = 'This page could not encrypt the value; nothing was sent. Ask your agent to cancel the sign-in and start a new one.'
     return
   }
   try {

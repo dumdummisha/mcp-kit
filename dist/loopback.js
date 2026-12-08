@@ -2,26 +2,35 @@ import { createServer } from 'node:http';
 import { hasErrorCode, PublicToolError, ToolError } from './errors.js';
 // The browser side of a sign-in: listeners on loopback for one attempt, one per address, all on the same port. They
 // answer only requests whose Host is the authority the attempt gave out, port included, in origin form (a path, never
-// an absolute URL), within a budget of bytes buffered across every request at once; everything else is refused without
-// ending the attempt, and nothing a request carried is shown or logged. Every answer forbids caching and referrers.
-// Reading a request is bounded by Node's documented server defaults (headersTimeout 60 s, requestTimeout 300 s).
+// an absolute URL), within a budget of request-body bytes accepted at once across requests (a body is held twice for a
+// moment while it is joined); everything else is refused without ending the attempt, and nothing a request carried is
+// shown or logged. Every answer forbids caching and referrers and closes its connection. Reading a request is bounded by
+// Node's documented server defaults (headersTimeout 60 s, requestTimeout 300 s) while the attempt waits; once it has its
+// result, a request still being read is cut off, and one already read gets 409 without being answered.
 export const IPV4_LOOPBACK = '127.0.0.1';
 export const IPV6_LOOPBACK = '::1';
 // Resolves once every address listens. A port another program holds on any of them fails it: an unknown listener is a
 // conflict, never another sign-in. A family the machine does not have (no IPv6) is one the browser cannot use either.
 export const serveLoopback = async ({ port, addresses, host, maxBufferedBytes, signal, answer, }) => {
     const servers = [];
+    const reading = new Set();
     let buffered = 0;
     let isSettled = false;
     let settle = (_error, _result, _isCancelled) => undefined;
-    // A cancel drops every connection; a final answer lets the requests in flight get theirs (409), each on a connection
-    // that closes once answered.
+    // A cancel drops every connection. A final answer cuts off the requests still being read and the idle connections,
+    // and lets a request already read get its 409.
     const closeAll = (isCancelled) => {
         for (const server of servers) {
             server.close();
             if (isCancelled) {
                 server.closeAllConnections();
             }
+            else {
+                server.closeIdleConnections();
+            }
+        }
+        for (const request of reading) {
+            request.socket.destroy();
         }
     };
     const result = new Promise((resolve, reject) => {
@@ -59,14 +68,24 @@ export const serveLoopback = async ({ port, addresses, host, maxBufferedBytes, s
         let size = 0;
         const chunks = [];
         try {
-            for await (const chunk of request) {
-                size += chunk.length;
-                buffered += chunk.length;
-                if (buffered > maxBufferedBytes) {
-                    respond({ status: 413 });
-                    return;
+            reading.add(request);
+            try {
+                for await (const chunk of request) {
+                    size += chunk.length;
+                    buffered += chunk.length;
+                    if (buffered > maxBufferedBytes) {
+                        respond({ status: 413 });
+                        return;
+                    }
+                    chunks.push(chunk);
                 }
-                chunks.push(chunk);
+            }
+            finally {
+                reading.delete(request);
+            }
+            if (isSettled) {
+                respond({ status: 409 });
+                return;
             }
             const answered = await answer(request, Buffer.concat(chunks));
             const isFinal = answered.result !== undefined || answered.error !== undefined;
@@ -106,6 +125,14 @@ export const serveLoopback = async ({ port, addresses, host, maxBufferedBytes, s
     catch (error) {
         closeAll(true);
         throw error;
+    }
+    if (servers.length === 0) {
+        throw new PublicToolError(`None of the loopback addresses ${addresses.join(', ')} is available on this machine.`, 'CONNECTION_ERROR');
+    }
+    // An abort during the binds fired before anyone listened for it.
+    if (signal.aborted) {
+        closeAll(true);
+        throw new ToolError('The sign-in was cancelled.', 'ABORTED');
     }
     signal.addEventListener('abort', onAbort, { once: true });
     return { port: bound, result };

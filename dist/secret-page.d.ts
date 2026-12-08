@@ -5,3 +5,4 @@ export interface ISecretPageOptions {
     readonly issuerPage: string;
 }
 export declare const secretPage: ({ label, issuerPage }: ISecretPageOptions) => ((ctx: IAttemptContext) => Promise<string>);
+export declare const maxSecretBytes: (attemptId: string) => number;

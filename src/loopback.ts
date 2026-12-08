@@ -5,9 +5,11 @@ import { hasErrorCode, PublicToolError, ToolError } from './errors.js'
 
 // The browser side of a sign-in: listeners on loopback for one attempt, one per address, all on the same port. They
 // answer only requests whose Host is the authority the attempt gave out, port included, in origin form (a path, never
-// an absolute URL), within a budget of bytes buffered across every request at once; everything else is refused without
-// ending the attempt, and nothing a request carried is shown or logged. Every answer forbids caching and referrers.
-// Reading a request is bounded by Node's documented server defaults (headersTimeout 60 s, requestTimeout 300 s).
+// an absolute URL), within a budget of request-body bytes accepted at once across requests (a body is held twice for a
+// moment while it is joined); everything else is refused without ending the attempt, and nothing a request carried is
+// shown or logged. Every answer forbids caching and referrers and closes its connection. Reading a request is bounded by
+// Node's documented server defaults (headersTimeout 60 s, requestTimeout 300 s) while the attempt waits; once it has its
+// result, a request still being read is cut off, and one already read gets 409 without being answered.
 
 export const IPV4_LOOPBACK = '127.0.0.1'
 export const IPV6_LOOPBACK = '::1'
@@ -30,7 +32,7 @@ export interface ILoopbackOptions<TResult> {
   readonly addresses: readonly string[]
   // The Host header the attempt's page or redirect sends, for the bound port.
   readonly host: (port: number) => string
-  // The most bytes of request bodies held at once, across all requests.
+  // The most request-body bytes accepted at once, across all requests.
   readonly maxBufferedBytes: number
   readonly signal: AbortSignal
   readonly answer: (
@@ -56,19 +58,26 @@ export const serveLoopback = async <TResult>({
   answer,
 }: ILoopbackOptions<TResult>): Promise<ILoopback<TResult>> => {
   const servers: Server[] = []
+  const reading = new Set<IncomingMessage>()
   let buffered = 0
   let isSettled = false
   let settle = (_error: unknown, _result?: TResult, _isCancelled?: boolean): void => undefined
 
-  // A cancel drops every connection; a final answer lets the requests in flight get theirs (409), each on a connection
-  // that closes once answered.
+  // A cancel drops every connection. A final answer cuts off the requests still being read and the idle connections,
+  // and lets a request already read get its 409.
   const closeAll = (isCancelled: boolean): void => {
     for (const server of servers) {
       server.close()
 
       if (isCancelled) {
         server.closeAllConnections()
+      } else {
+        server.closeIdleConnections()
       }
+    }
+
+    for (const request of reading) {
+      request.socket.destroy()
     }
   }
 
@@ -113,17 +122,29 @@ export const serveLoopback = async <TResult>({
     const chunks: Buffer[] = []
 
     try {
-      for await (const chunk of request as AsyncIterable<Buffer>) {
-        size += chunk.length
-        buffered += chunk.length
+      reading.add(request)
 
-        if (buffered > maxBufferedBytes) {
-          respond({ status: 413 })
+      try {
+        for await (const chunk of request as AsyncIterable<Buffer>) {
+          size += chunk.length
+          buffered += chunk.length
 
-          return
+          if (buffered > maxBufferedBytes) {
+            respond({ status: 413 })
+
+            return
+          }
+
+          chunks.push(chunk)
         }
+      } finally {
+        reading.delete(request)
+      }
 
-        chunks.push(chunk)
+      if (isSettled) {
+        respond({ status: 409 })
+
+        return
       }
 
       const answered = await answer(request, Buffer.concat(chunks))
@@ -172,6 +193,19 @@ export const serveLoopback = async <TResult>({
   } catch (error) {
     closeAll(true)
     throw error
+  }
+
+  if (servers.length === 0) {
+    throw new PublicToolError(
+      `None of the loopback addresses ${addresses.join(', ')} is available on this machine.`,
+      'CONNECTION_ERROR'
+    )
+  }
+
+  // An abort during the binds fired before anyone listened for it.
+  if (signal.aborted) {
+    closeAll(true)
+    throw new ToolError('The sign-in was cancelled.', 'ABORTED')
   }
 
   signal.addEventListener('abort', onAbort, { once: true })

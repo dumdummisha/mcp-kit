@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { afterAll, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { PublicToolError } from '../src/errors.js'
-import { secretPage } from '../src/secret-page.js'
+import { maxSecretBytes, secretPage } from '../src/secret-page.js'
 import { type IStoredSignIn, storedSignIn } from '../src/sign-in.js'
 import { mockOpeningBrowser, readSecretPage, submitSecretPage } from '../src/testing/browsers.js'
 import { boundPort } from '../src/testing/listeners.js'
@@ -163,7 +163,8 @@ describe('[secret-page] secretPage', () => {
     expect(html).toContain('<meta name="referrer" content="no-referrer">')
     expect(html).not.toMatch(/<form|<iframe|<img|src=/u)
     // The page cannot read the answer of its no-cors request, so its advice sends the human back to the agent.
-    expect(script).toContain('if (body.length > Number(config.max))')
+    expect(script).toContain('if (new TextEncoder().encode(secret).length > Number(config.maxSecretBytes))')
+    expect(script).toContain('This page could not encrypt the value; nothing was sent.')
     expect(script).toContain('Sent. Go back to your agent, which checks whether the sign-in worked.')
     expect(script).toContain(
       'Sending failed. Ask your agent to check the sign-in, or to cancel it and start a new one.'
@@ -236,6 +237,57 @@ describe('[secret-page] secretPage', () => {
     expect(statuses.toSorted()).toStrictEqual([204, 409])
     expect(await untilSettled(signIn, attemptId)).toBe('signed_in')
     expect(verified).toStrictEqual(['key-789'])
+  })
+
+  it('should cut off a request still being read once the right envelope ends the attempt', async () => {
+    // Arrange - a request holds part of its body, unfinished
+    const browser = mockOpeningBrowser(onTestFinished)
+    const signIn = keySignIn()
+    const { attemptId, html } = await startPage(signIn, browser.opened)
+    const { url } = readSecretPage(html)
+    const target = new URL(url)
+
+    const unfinished = request({
+      host: '127.0.0.1',
+      port: target.port,
+      method: 'POST',
+      path: target.pathname,
+      headers: { host: target.host, 'content-type': 'text/plain' },
+    })
+
+    const ended = new Promise<string>((resolve) => {
+      unfinished.on('error', (error) => resolve(error.message))
+      unfinished.on('response', (response) => resolve(String(response.statusCode)))
+    })
+
+    unfinished.write('x'.repeat(1024))
+    // A request the listener answers after it has read what came in before it.
+    await send(url, { path: '/other' })
+
+    // Act
+    const submitted = await submitSecretPage(html, 'key-123')
+
+    // Assert - its connection is closed without an answer; the test's timeout bounds the wait
+    expect(submitted.status).toBe(204)
+    expect(await ended).toBe('socket hang up')
+    expect(await untilSettled(signIn, attemptId)).toBe('signed_in')
+  })
+
+  it('should bound the secret so that its sealed envelope fits the listener’s budget exactly', async () => {
+    // Arrange
+    const browser = mockOpeningBrowser(onTestFinished)
+    const signIn = keySignIn()
+    const { attemptId, html } = await startPage(signIn, browser.opened)
+    const { seal } = readSecretPage(html)
+    const longest = maxSecretBytes(attemptId)
+
+    // Act
+    const fitting = JSON.stringify(await seal('x'.repeat(longest))).length
+    const over = JSON.stringify(await seal('x'.repeat(longest + 3))).length
+
+    // Assert - three more bytes take one more base64 group
+    expect(fitting).toBeLessThanOrEqual(64 * 1024)
+    expect(over).toBeGreaterThan(64 * 1024)
   })
 
   it('should refuse a body that takes the bytes held across requests over the budget, keeping the attempt', async () => {
