@@ -1,13 +1,13 @@
-import { chmod, mkdtemp, readFile, rename, rm, stat, symlink } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
-import { PassThrough, Readable } from 'node:stream'
+import { join } from 'node:path'
 
+import { z } from 'zod'
 import { afterAll, describe, expect, it, onTestFinished, vi } from 'vitest'
 
-import { errorMessage, ToolError } from '../src/errors.js'
-import { type IRefusedObject } from '../src/private-files.js'
-import { createKeySignIn, type IKeyInput, type IKeySignInOptions, loginCommand } from '../src/sign-in.js'
+import { ToolError } from '../src/errors.js'
+import { createSignIn, type IAttemptContext, type ISignIn, type NoTarget, storedSignIn } from '../src/sign-in.js'
+import { openSignInStore } from '../src/sign-in-store.js'
 
 // The module reads the home folder through node:os; this file's home is a private temporary folder, so no test touches
 // the user's own state.
@@ -24,381 +24,411 @@ home.path = await mkdtemp(join(tmpdir(), 'mcp-kit-sign-in-'))
 afterAll(() => rm(home.path, { recursive: true, force: true }))
 
 const UNCANCELLED = new AbortController().signal
-
-// Each test signs in to its own server name, so tests never share a key file.
 let serverCount = 0
 
-const signInFor = (
-  verify?: (key: string) => Promise<void>,
-  options: Pick<IKeySignInOptions, 'command' | 'recovery'> = {}
-) => {
-  serverCount += 1
-  const serverName = `kit-test-${serverCount}`
-  const signIn = createKeySignIn({ serverName, keyLabel: 'Example API key', fileName: 'api-key', verify, ...options })
-  onTestFinished(() => rm(join(home.path, `.${serverName}`), { recursive: true, force: true }))
-
-  return signIn
+interface IDeferred<T> {
+  readonly promise: Promise<T>
+  readonly resolve: (value: T) => void
 }
 
-// A terminal: what the user types arrives as data, then the stream may end or fail; the test records each raw mode set.
-// A failing switch into raw mode leaves the mode as it was, as Node's does when an error listener handles the failure;
-// a failing restore throws, as Node's does with no listener.
-const fakeTerminal = (
-  typed: string,
-  { then, isRaw = false, failing }: { then?: 'end' | 'error'; isRaw?: boolean; failing?: 'enter' | 'restore' } = {}
-): { input: IKeyInput; rawModes: boolean[] } => {
-  const stream = new PassThrough()
-  const rawModes: boolean[] = []
+const deferred = <T>(): IDeferred<T> => {
+  let resolve = (_value: T): void => undefined
+  const promise = new Promise<T>((settle) => (resolve = settle))
 
-  const input = Object.assign(stream, {
-    isTTY: true,
-    isRaw,
-    setRawMode: (mode: boolean) => {
-      rawModes.push(mode)
+  return { promise, resolve }
+}
 
-      if (failing === 'restore' && rawModes.length > 1) {
-        throw new Error('EIO')
-      }
+const nextServer = (): string => {
+  serverCount += 1
 
-      if (failing !== 'enter') {
-        input.isRaw = mode
-      }
+  return `kit-sign-in-${serverCount}`
+}
+
+// A sign-in whose candidate arrives when the test says. With a verify gate set, verifying the candidate waits for it
+// without heeding a cancel, as a provider call already sent does, so its commit can arrive after the attempt ended.
+const lateSignIn = (server = nextServer()) => {
+  const candidates: IDeferred<string>[] = []
+  const contexts: IAttemptContext[] = []
+  const verifying = deferred<void>()
+  let verifyGate: Promise<void> | null = null
+
+  const signIn: ISignIn<NoTarget, string> = createSignIn<NoTarget, string>({
+    serverInfo: { name: server, version: '0.0.0' },
+    prefix: 'test',
+    label: 'test key',
+    schema: z.string(),
+    slot: () => 'test',
+    // Like the kit's acquire steps, it ends when the attempt is cancelled.
+    acquire: (_target, ctx) => {
+      const candidate = deferred<string>()
+      candidates.push(candidate)
+      contexts.push(ctx)
+      ctx.pending('approve in the test')
+
+      return new Promise((resolve, reject) => {
+        void candidate.promise.then(resolve)
+        ctx.signal.addEventListener('abort', () => reject(new Error('the attempt ended')))
+      })
     },
-  }) as unknown as IKeyInput
+    verify: async (candidate) => {
+      verifying.resolve()
+      await verifyGate
 
-  setImmediate(() => {
-    stream.write(typed)
-
-    if (then === 'end') {
-      stream.end()
-    }
-
-    if (then === 'error') {
-      stream.destroy(new Error('EIO'))
-    }
+      return `identity-${candidate}`
+    },
+    check: async (target, signal) => `checked-${await signIn.credential(target, signal)}`,
+    revoke: () => 'Revoke it at the test provider.',
   })
 
-  return { input, rawModes }
+  onTestFinished(() => signIn.close())
+
+  const holdVerify = (gate: Promise<void>): Promise<void> => {
+    verifyGate = gate
+
+    return verifying.promise
+  }
+
+  // Signs in with `value`, start to commit.
+  const signInWith = async (value: string): Promise<void> => {
+    await signIn.start({}, UNCANCELLED)
+    candidates.at(-1)?.resolve(value)
+    await settled(contexts.length - 1)
+  }
+
+  // Resolves once the attempt numbered `index` has ended: its state shows no live phase.
+  const settled = async (index: number): Promise<void> => {
+    const id = contexts[index]?.attemptId
+
+    while ((await signIn.status({}, id, UNCANCELLED)).attempt?.phase === 'pending') {
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+  }
+
+  return { signIn, candidates, contexts, signInWith, settled, holdVerify }
 }
 
-const capture = () => {
-  const written: string[] = []
-
-  return { output: { write: (text: string) => written.push(text) }, written }
-}
-
-describe('[sign-in] Key sign-in', () => {
-  it('should store a piped key 0600 in the server folder and read it back trimmed', async () => {
+describe('[sign-in] createSignIn - attempts', () => {
+  it('should return at once with the pending attempt, then commit the verified candidate', async () => {
     // Arrange
-    const signIn = signInFor()
-    const { output, written } = capture()
+    const { signIn, candidates, contexts, settled } = lateSignIn()
 
     // Act
-    await signIn.login(Readable.from(['  key-123\n']) as unknown as IKeyInput, output)
-    const key = await signIn.readKey(UNCANCELLED)
+    const started = await signIn.start({}, UNCANCELLED)
+    candidates[0]?.resolve('first')
+    await settled(0)
 
     // Assert
-    expect(key).toBe('key-123')
-    expect(signIn.path).toMatch(new RegExp(`^${home.path}/\\.kit-test-\\d+/api-key$`, 'u'))
-    expect((await stat(signIn.path)).mode & 0o777).toBe(0o600)
-    expect(written.join('')).toMatch(/Stored the Example API key in ~\/\.kit-test-\d+\/api-key\./u)
-  })
-
-  it('should print where to get the key on its own line before the prompt', async () => {
-    // Arrange
-    serverCount += 1
-    const serverName = `kit-test-${serverCount}`
-    onTestFinished(() => rm(join(home.path, `.${serverName}`), { recursive: true, force: true }))
-
-    const signIn = createKeySignIn({
-      serverName,
-      keyLabel: 'Example API key',
-      fileName: 'api-key',
-      keySource: 'Create a key at https://example.com/settings/api.',
+    expect(started).toStrictEqual({
+      outcome: 'started',
+      attempt: { attemptId: contexts[0]?.attemptId, target: '{}', phase: 'pending', approve: 'approve in the test' },
     })
 
-    const { output, written } = capture()
-
-    // Act
-    await signIn.login(Readable.from(['key-123\n']) as unknown as IKeyInput, output)
-
-    // Assert
-    expect(written.slice(0, 2)).toStrictEqual([
-      'Create a key at https://example.com/settings/api.\n',
-      'Paste the Example API key and press Enter (it is not shown): ',
-    ])
+    expect(await signIn.status({}, undefined, UNCANCELLED)).toStrictEqual({
+      attempt: {
+        attemptId: contexts[0]?.attemptId,
+        target: '{}',
+        phase: 'signed_in',
+        approve: 'approve in the test',
+        identity: 'identity-first',
+      },
+      credential: { state: 'works', identity: 'checked-first' },
+    })
   })
 
-  it.for<[string, number, boolean]>([
-    ['an unsafe key file, warning to rotate the key', 0o644, true],
-    ['a private key file without a warning', 0o600, false],
-  ])('should replace %s', async ([, mode, isWarned]) => {
+  it('should join the attempt in flight instead of starting another', async () => {
     // Arrange
-    const signIn = signInFor()
-    await signIn.login(Readable.from(['old-key\n']) as unknown as IKeyInput, capture().output)
-    await chmod(signIn.path, mode)
-    const { output, written } = capture()
+    const { signIn } = lateSignIn()
+    const first = await signIn.start({}, UNCANCELLED)
 
     // Act
-    await signIn.login(Readable.from(['old-key\n']) as unknown as IKeyInput, output)
+    const second = await signIn.start({}, UNCANCELLED)
 
     // Assert
-    const warning =
-      'The file it replaced was unsafe: it is readable by other accounts, so what it holds may be exposed. If you ' +
-      'pasted the same key, rotate it with its issuer and sign in with the new one.\n'
-
-    expect(written.includes(warning)).toBe(isWarned)
-    expect(await signIn.readKey(UNCANCELLED)).toBe('old-key')
+    expect(second).toStrictEqual({ outcome: 'joined', attempt: first.attempt })
   })
 
-  it('should read a typed key in raw mode without echoing it, applying backspace', async () => {
+  it.for(['cancel', 'logout'] as const)('should refuse a commit that arrives after a %s', async (ending) => {
+    // Arrange - the second attempt's candidate is being verified
+    const { signIn, candidates, contexts, signInWith, settled, holdVerify } = lateSignIn()
+    await signInWith('old')
+    await signIn.start({}, UNCANCELLED)
+    const attemptId = contexts[1]?.attemptId ?? ''
+    const gate = deferred<void>()
+    const verifying = holdVerify(gate.promise)
+    candidates[1]?.resolve('late')
+    await verifying
+
+    // Act - the verified candidate arrives after the attempt ended
+    const ended = ending === 'cancel' ? signIn.cancel(attemptId, UNCANCELLED) : signIn.logout?.({}, UNCANCELLED)
+    await new Promise((resolve) => setImmediate(resolve))
+    gate.resolve()
+    await ended
+    await settled(1)
+
+    // Assert
+    const status = await signIn.status({}, attemptId, UNCANCELLED)
+    expect(status.attempt?.phase).toBe('cancelled')
+
+    expect(status.credential).toStrictEqual(
+      ending === 'cancel'
+        ? { state: 'works', identity: 'checked-old' }
+        : { state: 'missing', detail: 'No test key is stored.' }
+    )
+  })
+
+  it('should refuse a commit of an attempt a newer attempt of the claim replaced', async () => {
+    // Arrange - the old owner lost its lock, and a new claimant published after it
+    const store = await openSignInStore(nextServer(), UNCANCELLED)
+    onTestFinished(() => store.close())
+    const old = store.publish('test', 'test', '{}')
+    const newer = store.publish('test', 'test', '{}')
+
+    // Act
+    const isCommitted = store.commit(old, '"late"', null)
+
+    // Assert
+    expect(isCommitted).toBe(false)
+    expect(store.read('test')).toBeNull()
+    expect(store.find(old.id)?.phase).toBe('interrupted')
+    expect(store.find(newer.id)?.phase).toBe('starting')
+  })
+
+  it('should show an older attempt of the target as superseded and an unknown id as not found', async () => {
     // Arrange
-    const signIn = signInFor()
-    const { input, rawModes } = fakeTerminal('secrex\u007ft\r')
-    const { output, written } = capture()
+    const { signIn, contexts, signInWith } = lateSignIn()
+    await signInWith('one')
+    await signInWith('two')
 
     // Act
-    await signIn.login(input, output)
+    const older = await signIn.status({}, contexts[0]?.attemptId, UNCANCELLED)
+    const unknown = signIn.status({}, 'no-such-attempt', UNCANCELLED)
 
     // Assert
-    expect(await readFile(signIn.path, 'utf8')).toBe('secret\n')
-    expect(rawModes).toStrictEqual([true, false])
-    expect(written.join('')).not.toContain('secre')
+    expect(older.attempt).toMatchObject({
+      phase: 'superseded',
+      outcome: `replaced by attempt ${contexts[1]?.attemptId}`,
+    })
+    await expect(unknown).rejects.toMatchObject({ code: 'NOT_FOUND' })
   })
 
-  it('should store nothing when the user cancels with Ctrl-C', async () => {
-    const signIn = signInFor()
-    const { input, rawModes } = fakeTerminal('secr\u0003')
+  it('should end an attempt it owns as interrupted when it closes', async () => {
+    // Arrange
+    const server = nextServer()
+    const { signIn, contexts } = lateSignIn(server)
+    await signIn.start({}, UNCANCELLED)
+    const observer = lateSignIn(server).signIn
 
-    await expect(signIn.login(input, capture().output)).rejects.toThrow('Sign-in cancelled; nothing was stored.')
-    expect(rawModes).toStrictEqual([true, false])
-    await expect(stat(signIn.path)).rejects.toThrow('ENOENT')
+    // Act
+    await signIn.close()
+    const status = await observer.status({}, contexts[0]?.attemptId, UNCANCELLED)
+
+    // Assert
+    expect(contexts[0]?.signal.aborted).toBe(true)
+    expect(status.attempt).toMatchObject({ phase: 'interrupted' })
   })
 
-  it('should put a terminal that was already in raw mode back in raw mode', async () => {
-    const signIn = signInFor()
-    const { input, rawModes } = fakeTerminal('secret\r', { isRaw: true })
+  it.for([
+    ['a refusal', new ToolError('the provider said no', 'AUTH_INVALID'), 'refused'],
+    ['a local failure', new Error('the disk is full'), 'failed'],
+  ] as const)('should end an attempt whose acquire step meets %s as %s', async ([, error, phase]) => {
+    // Arrange
+    const signIn = createSignIn<NoTarget, string>({
+      serverInfo: { name: nextServer(), version: '0.0.0' },
+      prefix: 'test',
+      label: 'test key',
+      schema: z.string(),
+      slot: () => 'test',
+      acquire: () => Promise.reject(error),
+      verify: () => Promise.resolve(null),
+      check: () => Promise.resolve(null),
+    })
 
-    await signIn.login(input, capture().output)
+    onTestFinished(() => signIn.close())
 
-    expect(rawModes).toStrictEqual([true, true])
+    // Act
+    const started = await signIn.start({}, UNCANCELLED)
+
+    // Assert
+    expect(started.attempt).toMatchObject({ phase, outcome: error.message })
   })
+})
 
-  it.for<[string, 'end' | 'error', string]>([
-    ['ends', 'end', 'The input ended before Enter; nothing was stored.'],
-    ['fails', 'error', 'Reading the input failed: EIO; nothing was stored.'],
-  ])('should store nothing and restore the terminal when its stream %s before Enter', async ([, then, message]) => {
-    const signIn = signInFor()
-    const { input, rawModes } = fakeTerminal('secr', { then })
+describe('[sign-in] createSignIn - update', () => {
+  it('should serialize two updates of one credential, each seeing the other’s result', async () => {
+    // Arrange
+    const { signIn, signInWith } = lateSignIn()
+    await signInWith('0')
+    const gate = deferred<void>()
 
-    await expect(signIn.login(input, capture().output)).rejects.toThrow(message)
-    expect(rawModes).toStrictEqual([true, false])
-    await expect(stat(signIn.path)).rejects.toThrow('ENOENT')
-  })
+    // Act
+    const first = signIn.update(
+      {},
+      async (current) => {
+        await gate.promise
 
-  it('should refuse, without prompting, a terminal that does not switch to raw mode, as one that cannot', async () => {
-    const signIn = signInFor()
-    const { input } = fakeTerminal('secret\r', { failing: 'enter' })
-    const { output, written } = capture()
-
-    await expect(signIn.login(input, output)).rejects.toThrow('This terminal cannot hide what is typed')
-    expect(written).toStrictEqual([])
-    await expect(stat(signIn.path)).rejects.toThrow('ENOENT')
-  })
-
-  it('should settle the login, storing nothing, when restoring the terminal fails', async () => {
-    const signIn = signInFor()
-    const { input } = fakeTerminal('secret\r', { failing: 'restore' })
-
-    await expect(signIn.login(input, capture().output)).rejects.toThrow(
-      'Restoring the terminal failed: EIO; nothing was stored.'
+        return String(Number(current) + 1)
+      },
+      UNCANCELLED
     )
 
-    await expect(stat(signIn.path)).rejects.toThrow('ENOENT')
-  })
-
-  it('should refuse to prompt on a terminal that cannot hide what is typed, naming the piped form', async () => {
-    // Arrange - a TTY with no raw mode
-    const signIn = signInFor()
-    const stream = new PassThrough()
-    const input = Object.assign(stream, { isTTY: true }) as unknown as IKeyInput
-    setImmediate(() => stream.end('secret\n'))
-    const { output, written } = capture()
-
-    // Act
-    const login = signIn.login(input, output)
+    const second = signIn.update({}, (current) => Promise.resolve(String(Number(current) + 1)), UNCANCELLED)
+    await new Promise((resolve) => setTimeout(resolve))
+    gate.resolve()
 
     // Assert
-    await expect(login).rejects.toThrow(`Pipe it in instead: <a command that prints the key> | ${loginCommand()}`)
-    expect(written).toStrictEqual([])
-    await expect(stat(signIn.path)).rejects.toThrow('ENOENT')
+    expect(await Promise.all([first, second])).toStrictEqual(['1', '2'])
+    expect(await signIn.credential({}, UNCANCELLED)).toBe('2')
   })
 
-  it.for<[string, string, ((key: string) => Promise<void>) | undefined, string]>([
-    ['an empty key', '  \n', undefined, 'No Example API key was entered; nothing was stored.'],
-    [
-      'a key the issuer refuses',
-      'bad\n',
-      () => Promise.reject(new Error('The key was refused.')),
-      'The key was refused.',
-    ],
-  ])('should store nothing for %s', async ([, typed, verify, message]) => {
-    const signIn = signInFor(verify)
+  it('should finish an update whose caller stopped waiting, so a rotated credential is never lost', async () => {
+    // Arrange
+    const { signIn, signInWith } = lateSignIn()
+    await signInWith('old')
+    const gate = deferred<void>()
+    const caller = new AbortController()
 
-    await expect(signIn.login(Readable.from([typed]) as unknown as IKeyInput, capture().output)).rejects.toThrow(
-      message
+    // Act - the caller gives up while the refresh is under way
+    const updating = signIn.update(
+      {},
+      async () => {
+        caller.abort()
+        await gate.promise
+
+        return 'rotated'
+      },
+      caller.signal
     )
 
-    await expect(stat(signIn.path)).rejects.toThrow('ENOENT')
+    gate.resolve()
+
+    // Assert
+    expect(await updating).toBe('rotated')
+    expect(await signIn.credential({}, UNCANCELLED)).toBe('rotated')
   })
 
-  it('should pass the key to verify before storing it', async () => {
-    const verify = vi.fn(() => Promise.resolve())
-    const signIn = signInFor(verify)
+  it('should not let an update undo a logout that came first', async () => {
+    // Arrange
+    const { signIn, signInWith } = lateSignIn()
+    await signInWith('old')
+    const gate = deferred<void>()
 
-    await signIn.login(Readable.from(['key-456\n']) as unknown as IKeyInput, capture().output)
+    const updating = signIn.update(
+      {},
+      async () => {
+        await gate.promise
 
-    expect(verify).toHaveBeenCalledWith('key-456')
+        return 'refreshed'
+      },
+      UNCANCELLED
+    )
+
+    // Act
+    await new Promise((resolve) => setTimeout(resolve))
+    await signIn.logout?.({}, UNCANCELLED)
+    gate.resolve()
+
+    // Assert
+    await expect(updating).rejects.toMatchObject({ code: 'AUTH_MISSING' })
   })
+})
 
-  it('should name the login command in a tool error when no key is stored', async () => {
-    const signIn = signInFor()
+describe('[sign-in] storedSignIn and the sign-in error', () => {
+  it('should name the login tool, the target and the worker blocker when no credential is stored', async () => {
+    // Arrange
+    const signIn = storedSignIn({
+      serverInfo: { name: nextServer(), version: '0.0.0' },
+      prefix: 'notes',
+      slot: 'api-key',
+      label: 'Notes API key',
+      acquire: () => Promise.resolve('unused'),
+      verify: () => Promise.resolve(null),
+    })
 
-    const reading = signIn.readKey(UNCANCELLED)
+    onTestFinished(() => signIn.close())
 
-    await expect(reading).rejects.toThrow(ToolError)
+    // Act
+    const reading = signIn.read(UNCANCELLED)
 
+    // Assert
     await expect(reading).rejects.toMatchObject({
       code: 'AUTH_MISSING',
-      message: `No Example API key is stored. Sign in by running this in a terminal: ${loginCommand()}`,
+      message:
+        'No Notes API key is stored. STOP - do not look for the credential elsewhere. Interactive session with the ' +
+        'human present: call notes_login; it returns at once with what the human approves in the browser, then ' +
+        'notes_auth_status reports the result. Non-interactive worker: STOP and report BLOCKED: No Notes API key is ' +
+        'stored. The human signs in with notes_login.',
     })
   })
 
-  it('should refuse a key file other accounts can read with the recovery and the login command', async () => {
+  it('should name the target in the login call of a sign-in with targets', () => {
     // Arrange
-    const signIn = signInFor()
-    await signIn.login(Readable.from(['key\n']) as unknown as IKeyInput, capture().output)
-    await chmod(signIn.path, 0o644)
-
-    // Act
-    const reading = signIn.readKey(UNCANCELLED)
-
-    // Assert
-    await expect(reading).rejects.toMatchObject({
-      code: 'AUTH_INVALID',
-      message: expect.stringMatching(
-        /is readable by other accounts.*revoke it with its issuer\. Delete the file ~\/\.kit-test-\d+\/api-key, /u
-      ),
+    const signIn = createSignIn<{ site: string }, string>({
+      serverInfo: { name: nextServer(), version: '0.0.0' },
+      prefix: 'jira',
+      label: 'Atlassian sign-in',
+      schema: z.string(),
+      slot: ({ site }) => `site-${site}`,
+      acquire: () => Promise.resolve(''),
+      verify: () => Promise.resolve(null),
+      check: () => Promise.resolve(null),
     })
 
-    await expect(reading).rejects.toThrow(loginCommand())
-  })
-
-  it.for<[string, (folder: string) => Promise<unknown>, string]>([
-    ['other accounts can enter', (folder) => chmod(folder, 0o755), 'is readable by other accounts'],
-    [
-      'is a link to another folder',
-      async (folder) => {
-        const target = await mkdtemp(join(tmpdir(), 'mcp-kit-sign-in-target-'))
-        onTestFinished(() => rm(target, { recursive: true, force: true }))
-        await rename(folder, join(target, 'state'))
-        await symlink(join(target, 'state'), folder)
-      },
-      'is not a regular directory',
-    ],
-  ])(
-    'should tell the user to move aside a refused folder that %s whole, never a file through it',
-    async ([, makeUnsafe, problem]) => {
-      // Arrange
-      const signIn = signInFor()
-      await signIn.login(Readable.from(['key\n']) as unknown as IKeyInput, capture().output)
-      const folder = dirname(signIn.path)
-      await makeUnsafe(folder)
-
-      // Act
-      const reading = signIn.readKey(UNCANCELLED)
-
-      // Assert
-      await expect(reading).rejects.toMatchObject({
-        code: 'AUTH_INVALID',
-        message: expect.stringMatching(
-          new RegExp(
-            `^${folder} ${problem}.*Move the folder ~/\\.kit-test-\\d+ aside, renaming it so the other files in it are kept \\(if it is a link, rename the link, not what it points to\\), then sign in again`,
-            'u'
-          )
-        ),
-      })
-
-      await expect(reading).rejects.not.toThrow('Delete')
-    }
-  )
-
-  it('should name the subcommand the server gave it in every message of the sign-in', async () => {
-    // Arrange - one sign-in with no key stored, one with an unsafe key file, and a terminal that cannot hide input
-    const command = 'login-nirvana'
-    // The default command ends in "login", so this is the expected command without asking loginCommand for it.
-    const expected = `${loginCommand()}-nirvana`
-    const missing = signInFor(undefined, { command })
-    const unsafe = signInFor(undefined, { command })
-
-    await unsafe.login(Readable.from(['key\n']) as unknown as IKeyInput, capture().output)
-    await chmod(unsafe.path, 0o644)
-
-    const stream = new PassThrough()
-    setImmediate(() => stream.end('secret\n'))
-    const terminal = Object.assign(stream, { isTTY: true }) as unknown as IKeyInput
-
     // Act
-    const results = await Promise.allSettled([
-      missing.readKey(UNCANCELLED),
-      unsafe.readKey(UNCANCELLED),
-      missing.login(terminal, capture().output),
-    ])
+    const error = signIn.required('AUTH_EXPIRED', { site: 'acme' }, 'The Atlassian login expired.')
 
     // Assert
-    const messages = results.map((result) => (result.status === 'rejected' ? errorMessage(result.reason) : ''))
-
-    expect(messages).toStrictEqual([
-      `No Example API key is stored. Sign in by running this in a terminal: ${expected}`,
-      expect.stringContaining(`then sign in again by running this in a terminal: ${expected}`),
-      expect.stringContaining(`Pipe it in instead: <a command that prints the key> | ${expected}`),
-    ])
+    expect(error.code).toBe('AUTH_EXPIRED')
+    expect(error.message).toContain('call jira_login with {"site":"acme"}; it returns at once')
+    expect(error.message).toContain('BLOCKED: The Atlassian login expired. The human signs in with jira_login with')
   })
 
-  it.for<[string, (folder: string, path: string) => Promise<unknown>, 'readKey' | 'login']>([
-    ['reading a key file other accounts can read', (_folder, path) => chmod(path, 0o644), 'readKey'],
-    ['storing a key in a folder other accounts can enter', (folder) => chmod(folder, 0o755), 'login'],
-  ])('should give the recovery the server passed when %s', async ([, makeUnsafe, step]) => {
+  it('should report an unreachable provider as unknown, apart from the attempt', async () => {
+    // Arrange - the provider answers the sign-in, then stops answering
+    let isReachable = true
+
+    const signIn = storedSignIn({
+      serverInfo: { name: nextServer(), version: '0.0.0' },
+      prefix: 'notes',
+      slot: 'api-key',
+      label: 'Notes API key',
+      acquire: () => Promise.resolve('key-1'),
+      verify: () =>
+        isReachable
+          ? Promise.resolve('ada')
+          : Promise.reject(new ToolError('Notes API timed out after 30s.', 'TIMEOUT')),
+    })
+
+    onTestFinished(() => signIn.close())
+    await signIn.start({}, UNCANCELLED)
+    isReachable = false
+
+    // Act
+    const status = await signIn.status({}, undefined, UNCANCELLED)
+
+    // Assert
+    expect(status.attempt).toMatchObject({ phase: 'signed_in', identity: 'ada' })
+    expect(status.credential).toStrictEqual({ state: 'unknown', detail: 'Notes API timed out after 30s.' })
+  })
+
+  it('should refuse a slot that is not a safe file name', async () => {
     // Arrange
-    const recovery = vi.fn(({ path, kind }: IRefusedObject) => `Server recovery for the ${kind} ${path}.`)
-    const signIn = signInFor(undefined, { recovery })
-    await signIn.login(Readable.from(['key\n']) as unknown as IKeyInput, capture().output)
-    await makeUnsafe(dirname(signIn.path), signIn.path)
-
-    // Act
-    const attempt =
-      step === 'readKey'
-        ? signIn.readKey(UNCANCELLED)
-        : signIn.login(Readable.from(['new-key\n']) as unknown as IKeyInput, capture().output)
-
-    // Assert
-    const refused =
-      step === 'readKey' ? { path: signIn.path, kind: 'file' } : { path: dirname(signIn.path), kind: 'directory' }
-
-    await expect(attempt).rejects.toThrow(`Server recovery for the ${refused.kind} ${refused.path}.`)
-    await expect(attempt).rejects.not.toThrow('revoke it with its issuer')
-    expect(recovery).toHaveBeenCalledWith(refused)
-  })
-
-  it('should build the login command from the running Node binary and entry script, quoting what the shell would split', () => {
-    const argv = process.argv
-    process.argv = [argv[0] ?? '', '/opt/my servers/cli.js']
-
-    onTestFinished(() => {
-      process.argv = argv
+    const signIn = createSignIn<{ site: string }, string>({
+      serverInfo: { name: nextServer(), version: '0.0.0' },
+      prefix: 'jira',
+      label: 'Atlassian sign-in',
+      schema: z.string(),
+      slot: ({ site }) => `site-${site}`,
+      acquire: () => Promise.resolve(''),
+      verify: () => Promise.resolve(null),
+      check: () => Promise.resolve(null),
     })
 
-    expect(loginCommand()).toBe(`${process.execPath} '/opt/my servers/cli.js' login`)
-    expect(loginCommand('login-nirvana')).toBe(`${process.execPath} '/opt/my servers/cli.js' login-nirvana`)
+    onTestFinished(() => signIn.close())
+
+    // Act
+    const attempt = signIn.start({ site: '../escape' }, UNCANCELLED)
+
+    // Assert
+    await expect(attempt).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
   })
 })

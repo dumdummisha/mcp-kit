@@ -101,6 +101,24 @@ export {
   type IKeySignIn,
   type IKeySignInOptions,
   loginCommand,
+} from './key-sign-in.js'
+export {
+  type AttemptPhase,
+  type AuthErrorCode,
+  createSignIn,
+  type IAttemptContext,
+  type IAttemptView,
+  type ICredentialCheck,
+  type ISignIn,
+  type ISignInOptions,
+  type ISignInStatus,
+  type IStartResult,
+  type IStoredSignIn,
+  type IStoredSignInOptions,
+  NO_TARGET,
+  type NoTarget,
+  SignInRequiredError,
+  storedSignIn,
 } from './sign-in.js'
 export { loadServedSkills, skillsDirectory } from './skills.js'
 export {

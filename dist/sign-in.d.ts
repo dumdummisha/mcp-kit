@@ -1,33 +1,82 @@
-import { type IRefusedObject } from './private-files.js';
-export interface IKeySignInOptions {
-    serverName: string;
-    keyLabel: string;
-    fileName: string;
-    verify?: (key: string) => Promise<void>;
-    keySource?: string;
-    command?: string;
-    recovery?: (refused: IRefusedObject) => string;
+import { z } from 'zod';
+import { ToolError } from './errors.js';
+import { type IServerInfo } from './results.js';
+import { type StoredPhase } from './sign-in-store.js';
+export declare const NO_TARGET: z.ZodObject<{}, z.core.$strip>;
+export type NoTarget = z.infer<typeof NO_TARGET>;
+export type AttemptPhase = StoredPhase | 'superseded';
+export type AuthErrorCode = 'AUTH_MISSING' | 'AUTH_EXPIRED' | 'AUTH_INVALID';
+export interface IAttemptView {
+    readonly attemptId: string;
+    readonly target: string;
+    readonly phase: AttemptPhase;
+    readonly approve?: string;
+    readonly outcome?: string;
+    readonly identity?: string;
 }
-export interface IKeyInput extends AsyncIterable<Buffer | string> {
-    isTTY?: boolean;
-    isRaw?: boolean;
-    setRawMode?: (mode: boolean) => unknown;
-    on(event: 'data', listener: (chunk: Buffer | string) => void): unknown;
-    on(event: 'end' | 'close', listener: () => void): unknown;
-    on(event: 'error', listener: (error: Error) => void): unknown;
-    off(event: 'data', listener: (chunk: Buffer | string) => void): unknown;
-    off(event: 'end' | 'close', listener: () => void): unknown;
-    off(event: 'error', listener: (error: Error) => void): unknown;
-    resume(): unknown;
-    pause(): unknown;
+export interface IStartResult {
+    readonly outcome: 'started' | 'joined' | 'busy' | 'starting';
+    readonly attempt: IAttemptView | null;
 }
-export interface IKeyOutput {
-    write(text: string): unknown;
+export interface ICredentialCheck {
+    readonly state: 'works' | 'missing' | 'expired' | 'refused' | 'unknown';
+    readonly identity?: string;
+    readonly detail?: string;
 }
-export interface IKeySignIn {
-    readonly path: string;
-    readKey: (signal: AbortSignal) => Promise<string>;
-    login: (input?: IKeyInput, output?: IKeyOutput) => Promise<void>;
+export interface ISignInStatus {
+    readonly attempt: IAttemptView | null;
+    readonly credential: ICredentialCheck;
 }
-export declare const loginCommand: (command?: string) => string;
-export declare const createKeySignIn: ({ serverName, keyLabel, fileName, verify, keySource, command, recovery: recoveryOption, }: IKeySignInOptions) => IKeySignIn;
+export interface IAttemptContext {
+    readonly attemptId: string;
+    readonly signal: AbortSignal;
+    readonly launch: (html: string) => Promise<void>;
+    readonly attemptFile: (kind: 'opener') => string;
+    readonly pending: (approve: string) => void;
+}
+export interface ISignInOptions<TTarget, TCredential> {
+    readonly serverInfo: IServerInfo;
+    readonly prefix: string;
+    readonly label: string;
+    readonly schema: z.ZodType<TCredential>;
+    readonly slot: (target: TTarget) => string;
+    readonly claim?: (target: TTarget) => string;
+    readonly acquire: (target: TTarget, ctx: IAttemptContext) => Promise<TCredential>;
+    readonly verify: (candidate: TCredential, target: TTarget, signal: AbortSignal) => Promise<string | null>;
+    readonly check: (target: TTarget, signal: AbortSignal) => Promise<string | null>;
+    readonly revoke?: (target: TTarget) => string;
+}
+export interface ISignIn<TTarget, TCredential> {
+    readonly serverInfo: IServerInfo;
+    readonly prefix: string;
+    readonly label: string;
+    readonly start: (target: TTarget, signal: AbortSignal) => Promise<IStartResult>;
+    readonly status: (target: TTarget, attemptId: string | undefined, signal: AbortSignal) => Promise<ISignInStatus>;
+    readonly cancel: (attemptId: string, signal: AbortSignal) => Promise<IAttemptView>;
+    readonly logout: ((target: TTarget, signal: AbortSignal) => Promise<{
+        readonly forgotten: boolean;
+        readonly revoke: string;
+    }>) | undefined;
+    readonly credential: (target: TTarget, signal: AbortSignal) => Promise<TCredential>;
+    readonly update: (target: TTarget, refresh: (current: TCredential) => Promise<TCredential>, signal: AbortSignal) => Promise<TCredential>;
+    readonly required: (code: AuthErrorCode, target: TTarget, problem: string) => SignInRequiredError;
+    readonly close: () => Promise<void>;
+}
+export declare class SignInRequiredError extends ToolError {
+    readonly problem: string;
+    constructor(code: AuthErrorCode, problem: string, login: string, status: string);
+}
+export declare const createSignIn: <TTarget, TCredential>({ serverInfo, prefix, label, schema, slot: slotOf, claim: claimOf, acquire, verify, check, revoke, }: ISignInOptions<TTarget, TCredential>) => ISignIn<TTarget, TCredential>;
+export interface IStoredSignInOptions {
+    readonly serverInfo: IServerInfo;
+    readonly prefix: string;
+    readonly slot: string;
+    readonly label: string;
+    readonly acquire: (ctx: IAttemptContext) => Promise<string>;
+    readonly verify: (secret: string, signal: AbortSignal) => Promise<string | null>;
+    readonly revoke?: string;
+}
+export interface IStoredSignIn extends ISignIn<NoTarget, string> {
+    readonly read: (signal: AbortSignal) => Promise<string>;
+}
+export declare const storedSignIn: ({ serverInfo, prefix, slot, label, acquire, verify, revoke, }: IStoredSignInOptions) => IStoredSignIn;
