@@ -1812,7 +1812,7 @@ describe('[sign-in] createSignIn - signed-in targets', () => {
     writer.exec('BEGIN IMMEDIATE')
     const signIn = testSignIn({}, server)
 
-    // Act - the writer lets go once the kit has met its lock
+    // Act - the writer lets go while the kit reads, so the refusal comes from the version it finds, not from the lock
     const reading = signIn.credential({}, UNCANCELLED)
     const listing = signIn.signedInTargets(UNCANCELLED)
     await new Promise((resolve) => setImmediate(resolve))
