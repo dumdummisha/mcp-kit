@@ -3,6 +3,7 @@ export interface ISyncContext {
     packageRoot: string;
     home: string;
     env: NodeJS.ProcessEnv;
+    onLocked?: () => Promise<void>;
 }
 export interface IClientFileConflict {
     path: string;
@@ -17,4 +18,4 @@ export interface ISyncResult {
     failures: string[];
 }
 export declare const processSyncContext: () => Promise<ISyncContext>;
-export declare const syncClientFiles: ({ packageRoot, home, env }: ISyncContext) => Promise<ISyncResult>;
+export declare const syncClientFiles: ({ packageRoot, home, env, onLocked }: ISyncContext) => Promise<ISyncResult>;

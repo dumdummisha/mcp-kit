@@ -216,9 +216,7 @@ describe('built package over stdio, from a staged copy of dist/, skills/, comman
 
     // Assert
     expect(result.code).toBe(status)
-    expect(await readlink(join(home, '.agents', 'skills', 'fixture-guide'))).toBe(
-      join(await realpath(staged), 'skills', 'fixture-guide')
-    )
+    expect(await readdir(join(home, '.agents', 'skills'))).toStrictEqual(isTaken ? [] : ['fixture-guide'])
   })
 
   it.for<[string, (server: IStdioServer) => void, boolean]>([

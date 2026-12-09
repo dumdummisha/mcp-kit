@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readlink, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readlink, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -68,7 +68,8 @@ describe('[serve] runCli - the server command line', () => {
     expect(process.exitCode).toBe(undefined)
     expect(written.filter((line) => line.startsWith('WARN'))).toStrictEqual([
       `WARN  [ClientFiles] Left ${taken} as it is: it is a folder, and this server wants a link to ` +
-        `${join(context.packageRoot, 'skills', 'guide')} there. Move it away and run the server's sync command to link it.\n`,
+        `${join(context.packageRoot, 'skills', 'guide')} there, so it adds no link for this name in any client folder. ` +
+        "Move it away and run the server's sync command to link it.\n",
     ])
   })
 
@@ -110,9 +111,7 @@ describe('[serve] runCli - the server command line', () => {
     // Assert
     expect(serve).not.toHaveBeenCalled()
     expect(process.exitCode).toBe(exitCode)
-    expect(await readlink(join(context.home, '.claude', 'skills', 'guide'))).toBe(
-      join(context.packageRoot, 'skills', 'guide')
-    )
+    expect(await readdir(join(context.home, '.claude', 'skills'))).toStrictEqual(isTaken ? [] : ['guide'])
     expect(written.at(-1)).toBe(
       isTaken
         ? "Some of the package's links were not made: each taken name and failed folder is named above\n"
@@ -135,10 +134,10 @@ describe('[serve] runCli - the server command line', () => {
     expect(process.exitCode).toBe(1)
     expect(written).toStrictEqual([
       expect.stringMatching(
-        `^WARN  \\[ClientFiles\\] Left ${join(context.home, '.claude', 'skills', 'guide')} as it is`
+        `^ERROR \\[ClientFiles\\] Linking into a client folder failed: .*${join(context.home, '.agents', 'skills')}`
       ),
       expect.stringMatching(
-        `^ERROR \\[ClientFiles\\] Linking into a client folder failed: .*${join(context.home, '.agents', 'skills')}`
+        `^WARN  \\[ClientFiles\\] Left ${join(context.home, '.claude', 'skills', 'guide')} as it is`
       ),
       "Some of the package's links were not made: each taken name and failed folder is named above\n",
     ])

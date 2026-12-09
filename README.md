@@ -75,15 +75,15 @@ A server started through `runCli` links its package's skills and commands into t
 | `skills/<name>/`, whole folder | `<claude>/skills/<name>` and `~/.agents/skills/<name>`            | Claude Code and OpenCode; Codex, Antigravity and OpenCode            |
 | `commands/<name>.md`           | `<claude>/commands/<name>.md` and `<opencode>/commands/<name>.md` | Claude Code; OpenCode (Codex and Antigravity have no command folder) |
 
-`<claude>` is `$CLAUDE_CONFIG_DIR`, or `~/.claude` without it. `<opencode>` is `$OPENCODE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode`. These follow what each client reads; a relative value fails the folders it names, and the others are still synced. The server reads them from the environment its client starts it with, and Codex passes a server only a fixed set of variables unless `env_vars` forwards more. Missing folders are created, so a client installed later finds the links.
+`<claude>` is `$CLAUDE_CONFIG_DIR`, or `~/.claude` without it. `<opencode>` is `$OPENCODE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode`. These follow what each client reads; a relative value fails the folders it names, and the others are still synced. The server reads them from the environment its client starts it with, and Codex passes a server only a fixed set of variables unless `env_vars` forwards more. Missing client folders are created on every start, so a client installed later finds the links.
 
-The sync changes only its own links: those whose target, resolved from the folder that physically holds the link, is inside its package's `skills/` or `commands/`.
+The sync changes only its own links: those through which the operating system reaches a path inside the real path of its package's `skills/` or `commands/`. It judges what a link reaches, never the text stored in it.
 
-- A missing link is created, and an own link pointing elsewhere is replaced.
-- An own link whose target is gone (a skill the package dropped) is removed. A link to a file that exists is never removed, so an alias you made to one of the package's files stays.
-- Anything else at a wanted name is a conflict: a real file or folder, or a link to another place, broken or not, such as another server's skill of the same name. It is left as it is, the server keeps serving, and the logger names the path, what is there and the link the server wanted.
+- A name is claimed in all its folders at once. If any of them holds it for something else (a real file or folder, or a link to another place, broken or not, such as another server's skill of the same name), the name is a conflict: nothing is linked or replaced for it in any folder, the server keeps serving, and the logger names the path, what is there and the link the server wanted.
+- Otherwise a missing link is created, and an own link pointing elsewhere is replaced.
+- An own link whose target is gone (a skill the package dropped) is removed. A link that reaches an existing file is never removed, so an alias you made to one of the package's files stays.
 - A moved or renamed checkout therefore finds its old links as conflicts: remove them and run `sync` from the new place.
-- Every server's sync takes one lock in `~/.mcp-kit/`, which the operating system releases if the process dies. Syncs never overlap, so a name two servers want goes to the one that syncs first, in every folder. Each replacement is atomic within its folder, so a client reading it sees the old link or the new one.
+- Each client folder has a lock beside it, keyed by the folder's real path (`~/.claude/.skills.mcp-kit.lock` for `~/.claude/skills`), which the operating system releases if the process dies. A sync takes the locks of all its folders in one order and reads the package only then, so every writer of a folder waits for every other, whatever `HOME` it runs with. Each replacement is atomic within its folder, so a client reading it sees the old link or the new one.
 - A client folder the sync cannot use (a file where the folder should be) is logged, and the other folders are still synced.
 
 The same step runs once, without serving, as the `sync` subcommand:
