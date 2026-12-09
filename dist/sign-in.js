@@ -52,10 +52,13 @@ const OUTCOMES = {
 };
 const AUTH_STATES = { AUTH_MISSING: 'missing', AUTH_EXPIRED: 'expired', AUTH_INVALID: 'refused' };
 const authCode = (code) => Object.hasOwn(AUTH_STATES, code) ? code : null;
-export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: slotOf, claim: claimOf = slotOf, acquire, verify, check, revoke, }) => {
+export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: slotOf, claim: claimOf = slotOf, acquire, verify, check, revoke, client, }) => {
     const folder = assertSignInName(scope ?? serverInfo.name, 'scope');
     if (schema === null && revoke !== undefined) {
         throw new Error(`The ${label} keeps no credential (schema null), so it has no logout: leave revoke out`);
+    }
+    if (schema === null && client !== undefined) {
+        throw new Error(`The ${label} keeps no credential (schema null) to carry an OAuth client: leave client out`);
     }
     // Aborted when close begins: every wait before a lock or an exchange stops, so nothing holds shutdown open.
     const shutdown = new AbortController();
@@ -245,7 +248,7 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
         }
         return parse(target, stored.value, shape);
     };
-    const begin = async (state, target, signal) => {
+    const begin = async (state, target, signal, replaceClient) => {
         const { slot, claim } = names(target);
         // Subscribed before the attempt exists, so no cancel of it goes unseen; a failure here leaves no attempt behind.
         const subscription = await subscribe(state, whileOpen(signal));
@@ -276,6 +279,7 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
             return { outcome: 'started', attempt: await view(state, (await state.find(attempt.id)) ?? attempt) };
         }
         const controller = new AbortController();
+        const afterCommit = [];
         let attemptFolder = '';
         let report = (_view) => undefined;
         let fail = (_error) => undefined;
@@ -321,6 +325,8 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
                 }
                 report(shown);
             },
+            replaceClient,
+            afterCommit: (write) => void afterCommit.push(write),
         };
         const done = (async () => {
             let end;
@@ -341,10 +347,24 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
             // the attempt was ended locally (a cancel, a shutdown, a lost watch) is decided inside the write's transaction, so a
             // success queued before the end began still commits nothing once it has.
             const decided = end;
-            await state.finish(attempt, () => (decided.phase === 'signed_in' && controller.signal.aborted ? ending(null, controller.signal) : decided), lock);
+            const isCommitted = await state.finish(attempt, () => (decided.phase === 'signed_in' && controller.signal.aborted ? ending(null, controller.signal) : decided), lock);
             owned.delete(attempt.id);
             subscription.release();
             report(await view(state, (await state.find(attempt.id)) ?? attempt));
+            // Only once a credential is stored, whatever the attempt's signal says since: close waits for these, since `done`
+            // stays in inFlight until they settle. A failure is logged by its public message or its code alone: its trace or
+            // value can quote what the write held.
+            for (const write of isCommitted && schema !== null ? afterCommit : []) {
+                try {
+                    await write();
+                }
+                catch (error) {
+                    const shown = error instanceof PublicToolError
+                        ? error.message
+                        : `(${error instanceof ToolError ? error.code : 'INTERNAL_ERROR'})`;
+                    logger.warn(`A write after a sign-in commit failed: ${shown}`);
+                }
+            }
         })().catch((error) => {
             lock.release();
             owned.delete(attempt.id);
@@ -353,6 +373,9 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
             fail(error);
         });
         owned.set(attempt.id, { attempt, controller, done, watching: subscription.watching });
+        // Tracked past its ownership, which ends at the commit, until the writes after the commit settle.
+        inFlight.add(done);
+        void done.finally(() => inFlight.delete(done));
         // Read again once subscribed: a cancel that landed between publication and here ends the attempt now.
         checkOwned(state);
         return { outcome: 'started', attempt: await reported };
@@ -361,8 +384,14 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
         serverInfo,
         prefix,
         label,
+        client,
         // The caller stops waiting when its signal aborts; the attempt goes on and close still waits for its start.
-        start: (target, signal) => untilAborted(admit(target, signal, (state) => begin(state, target, signal)), signal),
+        start: (target, signal, { replaceClient = false } = {}) => {
+            if (replaceClient && client === undefined) {
+                return Promise.reject(new ToolError(`The ${label} sets up no OAuth client, so there is none to replace.`, 'VALIDATION_ERROR'));
+            }
+            return untilAborted(admit(target, signal, (state) => begin(state, target, signal, replaceClient)), signal);
+        },
         status: (target, { attemptId, checkCredential = false }, signal) => admit(target, signal, async (state) => {
             const { slot, claim } = names(target);
             const open = whileOpen(signal);
@@ -472,6 +501,7 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
             watching = null;
             store.reset();
             state?.close();
+            await client?.close();
         },
     };
 };

@@ -8,6 +8,7 @@ import { z } from 'zod'
 import { PublicToolError, ToolError } from './errors.js'
 import { loadOnce } from './load-once.js'
 import { Logger } from './logger.js'
+import { type IOwnerClient } from './owner-client.js'
 import { UnsafePrivateFileError, writePrivateFile } from './private-files.js'
 import { type IServerInfo } from './results.js'
 import {
@@ -92,6 +93,12 @@ export interface IStatusQuery {
   readonly checkCredential?: boolean
 }
 
+export interface IStartOptions {
+  // Sets up a new OAuth client of the owner's for an attempt this call starts, replacing the stored one only once the
+  // attempt signs in with it. Only for a sign-in that declares its client.
+  readonly replaceClient?: boolean
+}
+
 // What an attempt's acquire step gets from the lifecycle. An acquire step ends when `signal` aborts (its listener
 // closed, its child ended): a cancel returns once it has. A step that could not stop what it started throws an
 // AttemptTeardownError, which the attempt records even over a cancel.
@@ -111,6 +118,13 @@ export interface IAttemptContext {
   // guard), rejecting when the attempt already ended, so the step starts nothing. Until the operating system says that
   // group is gone, no new attempt starts, and a cancel returns only with the attempt's failure.
   readonly recordProcessGroup: (group: number) => Promise<void>
+  // The login asked to set up a new OAuth client of the owner's (IOwnerClient.forAttempt reads it).
+  readonly replaceClient: boolean
+  // Registers a write that runs only once the attempt's credential is committed and stored, such as publishing the OAuth
+  // client the attempt set up to the store other sign-ins start from; a graceful close waits for it. It is no part of
+  // the sign-in: a failure is logged by its public message or its code alone, and a process that dies before it runs
+  // leaves the committed credential as it is.
+  readonly afterCommit: (write: () => Promise<void>) => void
 }
 
 export interface ISignInOptions<TTarget, TCredential> {
@@ -139,13 +153,17 @@ export interface ISignInOptions<TTarget, TCredential> {
   readonly check: (target: TTarget, signal: AbortSignal) => Promise<string | null>
   // Where the human revokes the grant at the provider. A sign-in with a local grant to forget gets a logout.
   readonly revoke?: (target: TTarget) => string
+  // The owner's OAuth client its acquire step starts from (IOwnerClient.forAttempt): the login tool then takes
+  // replaceClient, and the sign-in's close closes the client. The credential carries the client it was issued with.
+  readonly client?: IOwnerClient<unknown>
 }
 
 export interface ISignIn<TTarget, TCredential> {
   readonly serverInfo: IServerInfo
   readonly prefix: string
   readonly label: string
-  readonly start: (target: TTarget, signal: AbortSignal) => Promise<IStartResult>
+  readonly client: IOwnerClient<unknown> | undefined
+  readonly start: (target: TTarget, signal: AbortSignal, options?: IStartOptions) => Promise<IStartResult>
   readonly status: (target: TTarget, query: IStatusQuery, signal: AbortSignal) => Promise<ISignInStatus>
   // Returns once the owner has ended the attempt (its listener closed and its child gone), or once the owner is dead and
   // any process group the attempt recorded is gone; either establishes that the CLI no longer runs (a guard that never
@@ -261,11 +279,16 @@ export const createSignIn = <TTarget, TCredential>({
   verify,
   check,
   revoke,
+  client,
 }: ISignInOptions<TTarget, TCredential>): ISignIn<TTarget, TCredential> => {
   const folder = assertSignInName(scope ?? serverInfo.name, 'scope')
 
   if (schema === null && revoke !== undefined) {
     throw new Error(`The ${label} keeps no credential (schema null), so it has no logout: leave revoke out`)
+  }
+
+  if (schema === null && client !== undefined) {
+    throw new Error(`The ${label} keeps no credential (schema null) to carry an OAuth client: leave client out`)
   }
 
   // Aborted when close begins: every wait before a lock or an exchange stops, so nothing holds shutdown open.
@@ -516,7 +539,12 @@ export const createSignIn = <TTarget, TCredential>({
     return parse(target, stored.value, shape)
   }
 
-  const begin = async (state: ISignInStore, target: TTarget, signal: AbortSignal): Promise<IStartResult> => {
+  const begin = async (
+    state: ISignInStore,
+    target: TTarget,
+    signal: AbortSignal,
+    replaceClient: boolean
+  ): Promise<IStartResult> => {
     const { slot, claim } = names(target)
 
     // Subscribed before the attempt exists, so no cancel of it goes unseen; a failure here leaves no attempt behind.
@@ -555,6 +583,7 @@ export const createSignIn = <TTarget, TCredential>({
     }
 
     const controller = new AbortController()
+    const afterCommit: (() => Promise<void>)[] = []
     let attemptFolder = ''
     let report = (_view: IAttemptView): void => undefined
     let fail = (_error: unknown): void => undefined
@@ -611,6 +640,8 @@ export const createSignIn = <TTarget, TCredential>({
 
         report(shown)
       },
+      replaceClient,
+      afterCommit: (write) => void afterCommit.push(write),
     }
 
     const done = (async () => {
@@ -636,14 +667,32 @@ export const createSignIn = <TTarget, TCredential>({
       // the attempt was ended locally (a cancel, a shutdown, a lost watch) is decided inside the write's transaction, so a
       // success queued before the end began still commits nothing once it has.
       const decided = end
-      await state.finish(
+
+      const isCommitted = await state.finish(
         attempt,
         () => (decided.phase === 'signed_in' && controller.signal.aborted ? ending(null, controller.signal) : decided),
         lock
       )
+
       owned.delete(attempt.id)
       subscription.release()
       report(await view(state, (await state.find(attempt.id)) ?? attempt))
+
+      // Only once a credential is stored, whatever the attempt's signal says since: close waits for these, since `done`
+      // stays in inFlight until they settle. A failure is logged by its public message or its code alone: its trace or
+      // value can quote what the write held.
+      for (const write of isCommitted && schema !== null ? afterCommit : []) {
+        try {
+          await write()
+        } catch (error) {
+          const shown =
+            error instanceof PublicToolError
+              ? error.message
+              : `(${error instanceof ToolError ? error.code : 'INTERNAL_ERROR'})`
+
+          logger.warn(`A write after a sign-in commit failed: ${shown}`)
+        }
+      }
     })().catch((error: unknown) => {
       lock.release()
       owned.delete(attempt.id)
@@ -653,6 +702,9 @@ export const createSignIn = <TTarget, TCredential>({
     })
 
     owned.set(attempt.id, { attempt, controller, done, watching: subscription.watching })
+    // Tracked past its ownership, which ends at the commit, until the writes after the commit settle.
+    inFlight.add(done)
+    void done.finally(() => inFlight.delete(done))
     // Read again once subscribed: a cancel that landed between publication and here ends the attempt now.
     checkOwned(state)
 
@@ -663,12 +715,20 @@ export const createSignIn = <TTarget, TCredential>({
     serverInfo,
     prefix,
     label,
+    client,
     // The caller stops waiting when its signal aborts; the attempt goes on and close still waits for its start.
-    start: (target, signal) =>
-      untilAborted(
-        admit(target, signal, (state) => begin(state, target, signal)),
+    start: (target, signal, { replaceClient = false } = {}) => {
+      if (replaceClient && client === undefined) {
+        return Promise.reject(
+          new ToolError(`The ${label} sets up no OAuth client, so there is none to replace.`, 'VALIDATION_ERROR')
+        )
+      }
+
+      return untilAborted(
+        admit(target, signal, (state) => begin(state, target, signal, replaceClient)),
         signal
-      ),
+      )
+    },
     status: (target, { attemptId, checkCredential = false }, signal) =>
       admit(target, signal, async (state) => {
         const { slot, claim } = names(target)
@@ -808,6 +868,7 @@ export const createSignIn = <TTarget, TCredential>({
       watching = null
       store.reset()
       state?.close()
+      await client?.close()
     },
   }
 }

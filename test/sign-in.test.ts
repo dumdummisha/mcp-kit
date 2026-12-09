@@ -11,6 +11,7 @@ import { afterAll, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { PublicToolError, ToolError } from '../src/errors.js'
 import { sleep } from '../src/format.js'
+import { ownerClient } from '../src/owner-client.js'
 import {
   AttemptTeardownError,
   createSignIn,
@@ -1398,5 +1399,156 @@ describe('[sign-in] createSignIn - review round 5', () => {
 
     // Assert
     expect(status.attempt).toMatchObject({ phase: 'cancelled', supersededBy: second.attempt.attemptId })
+  })
+})
+
+describe('[sign-in] createSignIn - writes after the commit', () => {
+  it.for([
+    ['throws before it returns a promise', 'A write after a sign-in commit failed: (INTERNAL_ERROR)'],
+    ['rejects', 'A write after a sign-in commit failed: (INTERNAL_ERROR)'],
+    ['rejects with a public error', 'A write after a sign-in commit failed: The client was not published.'],
+  ] as const)(
+    'should keep the sign-in and log no trace or value of a write after the commit that %s',
+    async ([kind, logged]) => {
+      // Arrange - each failure quotes the marker, as a write closing over a client or a grant could
+      const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true)
+      onTestFinished(() => void stderr.mockRestore())
+
+      const write = (): Promise<void> => {
+        if (kind === 'throws before it returns a promise') {
+          throw new Error(`cannot publish ${MARKER}`)
+        }
+
+        return Promise.reject(
+          kind === 'rejects'
+            ? new Error(`cannot publish ${MARKER}`)
+            : new PublicToolError('The client was not published.', 'ABORTED', { cause: MARKER })
+        )
+      }
+
+      const signIn = testSignIn({
+        acquire: (_target, ctx) => {
+          ctx.afterCommit(write)
+
+          return Promise.resolve('value')
+        },
+      })
+
+      // Act
+      const { attempt } = await signIn.start({}, UNCANCELLED)
+      const credential = await signIn.credential({}, UNCANCELLED)
+      const status = await signIn.status({}, { attemptId: attempt.attemptId }, UNCANCELLED)
+      // Close waits for the writes after the commit.
+      await signIn.close()
+
+      // Assert
+      const written = stderr.mock.calls.map(([chunk]) => String(chunk)).join('')
+
+      expect({ phase: status.attempt?.phase, credential }).toStrictEqual({ phase: 'signed_in', credential: 'value' })
+      expect(written).toContain(logged)
+      expect(written + JSON.stringify(status)).not.toContain(MARKER)
+    }
+  )
+
+  it('should wait on close for the writes after a commit that has already released its claim', async () => {
+    // Arrange - a barrier holds the commit's first write, before the second (the publication) is submitted
+    const entered = deferred<void>()
+    const gate = deferred<void>()
+    let isPublished = false
+
+    const signIn = testSignIn({
+      acquire: (_target, ctx) => {
+        ctx.afterCommit(async () => {
+          entered.resolve()
+          await gate.promise
+        })
+
+        ctx.afterCommit(async () => {
+          isPublished = true
+        })
+
+        return Promise.resolve('value')
+      },
+    })
+
+    await signIn.start({}, UNCANCELLED)
+    await entered.promise
+    let isClosed = false
+
+    // Act
+    const closing = signIn.close().then(() => {
+      isClosed = true
+    })
+
+    // One turn of the event loop runs every pending continuation: a close that did not wait would have finished in it.
+    await new Promise((resolve) => setImmediate(resolve))
+
+    const closedEarly = isClosed
+    gate.resolve()
+    await closing
+
+    // Assert
+    expect({ closedEarly, isPublished }).toStrictEqual({ closedEarly: false, isPublished: true })
+  })
+
+  it('should run no write after the commit of a sign-in that stores no credential', async () => {
+    // Arrange
+    const writes: string[] = []
+
+    const signIn = createSignIn<NoTarget, undefined>({
+      serverInfo: { name: nextServer(), version: '0.0.0' },
+      prefix: 'db_sso',
+      label: 'AWS SSO sign-in',
+      schema: null,
+      slot: () => 'sso-portal',
+      acquire: (_target, ctx) => {
+        ctx.afterCommit(async () => void writes.push('ran'))
+
+        return Promise.resolve(undefined)
+      },
+      verify: () => Promise.resolve('dev-profile'),
+      check: () => Promise.resolve('dev-profile'),
+    })
+
+    onTestFinished(() => signIn.close())
+
+    // Act
+    const { attempt } = await signIn.start({}, UNCANCELLED)
+    await signIn.close()
+
+    // Assert
+    expect(attempt.phase).toBe('signed_in')
+    expect(writes).toStrictEqual([])
+  })
+
+  it('should refuse an owner client for a sign-in that stores no credential to carry it', () => {
+    // Arrange
+    const client = ownerClient({
+      scope: nextServer(),
+      label: 'test OAuth client',
+      schema: z.object({ clientId: z.string() }),
+      consolePage: 'https://console.example/clients',
+      fields: [{ name: 'clientId', label: 'Client ID', kind: 'line' }],
+      read: ({ clientId }) => ({ clientId }),
+    })
+
+    // Act
+    const making = (): unknown =>
+      createSignIn<NoTarget, undefined>({
+        serverInfo: { name: nextServer(), version: '0.0.0' },
+        prefix: 'db_sso',
+        label: 'AWS SSO sign-in',
+        schema: null,
+        slot: () => 'sso-portal',
+        acquire: () => Promise.resolve(undefined),
+        verify: () => Promise.resolve(null),
+        check: () => Promise.resolve(null),
+        client,
+      })
+
+    // Assert
+    expect(making).toThrow(
+      'The AWS SSO sign-in keeps no credential (schema null) to carry an OAuth client: leave client out'
+    )
   })
 })

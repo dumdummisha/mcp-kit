@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { PublicToolError } from './errors.js';
+import { type IOwnerClient } from './owner-client.js';
 import { type IServerInfo } from './results.js';
 import { type StoredPhase } from './sign-in-store.js';
 export declare const BROWSER_COMMAND: string;
@@ -35,6 +36,9 @@ export interface IStatusQuery {
     readonly attemptId?: string;
     readonly checkCredential?: boolean;
 }
+export interface IStartOptions {
+    readonly replaceClient?: boolean;
+}
 export interface IAttemptContext {
     readonly attemptId: string;
     readonly signal: AbortSignal;
@@ -42,6 +46,8 @@ export interface IAttemptContext {
     readonly attemptFile: (kind: 'opener') => string;
     readonly pending: (approve: string, signal?: AbortSignal) => Promise<void>;
     readonly recordProcessGroup: (group: number) => Promise<void>;
+    readonly replaceClient: boolean;
+    readonly afterCommit: (write: () => Promise<void>) => void;
 }
 export interface ISignInOptions<TTarget, TCredential> {
     readonly serverInfo: IServerInfo;
@@ -55,12 +61,14 @@ export interface ISignInOptions<TTarget, TCredential> {
     readonly verify: (candidate: TCredential, target: TTarget, signal: AbortSignal) => Promise<string | null>;
     readonly check: (target: TTarget, signal: AbortSignal) => Promise<string | null>;
     readonly revoke?: (target: TTarget) => string;
+    readonly client?: IOwnerClient<unknown>;
 }
 export interface ISignIn<TTarget, TCredential> {
     readonly serverInfo: IServerInfo;
     readonly prefix: string;
     readonly label: string;
-    readonly start: (target: TTarget, signal: AbortSignal) => Promise<IStartResult>;
+    readonly client: IOwnerClient<unknown> | undefined;
+    readonly start: (target: TTarget, signal: AbortSignal, options?: IStartOptions) => Promise<IStartResult>;
     readonly status: (target: TTarget, query: IStatusQuery, signal: AbortSignal) => Promise<ISignInStatus>;
     readonly cancel: (attemptId: string, signal: AbortSignal) => Promise<IAttemptView>;
     readonly logout: ((target: TTarget, signal: AbortSignal) => Promise<{
@@ -79,7 +87,7 @@ export declare class SignInRequiredError extends PublicToolError {
 export declare class AttemptTeardownError extends PublicToolError {
     constructor(message: string);
 }
-export declare const createSignIn: <TTarget, TCredential>({ serverInfo, prefix, label, scope, schema, slot: slotOf, claim: claimOf, acquire, verify, check, revoke, }: ISignInOptions<TTarget, TCredential>) => ISignIn<TTarget, TCredential>;
+export declare const createSignIn: <TTarget, TCredential>({ serverInfo, prefix, label, scope, schema, slot: slotOf, claim: claimOf, acquire, verify, check, revoke, client, }: ISignInOptions<TTarget, TCredential>) => ISignIn<TTarget, TCredential>;
 export interface IStoredSignInOptions {
     readonly serverInfo: IServerInfo;
     readonly prefix: string;

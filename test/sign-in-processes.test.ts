@@ -13,8 +13,10 @@ import { z } from 'zod'
 import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { sleep } from '../src/format.js'
+import { ownerClient } from '../src/owner-client.js'
 import { GROUP_POLL_MS } from '../src/process-group.js'
-import { createSignIn, type IStartResult, type NoTarget } from '../src/sign-in.js'
+import { createSignIn, type ISignIn, type IStartResult, type NoTarget } from '../src/sign-in.js'
+import { mockOpeningBrowser } from '../src/testing/browsers.js'
 import { boundPort } from '../src/testing/listeners.js'
 import { isProcessRunning } from '../src/testing/process-fixture.js'
 
@@ -74,7 +76,7 @@ interface IChild {
 // A child of the test, killed and waited for when the test ends however it ends; the teardown is registered before the
 // first wait.
 const spawnChild = (
-  mode: 'hold' | 'start' | 'port' | 'cli',
+  mode: 'hold' | 'start' | 'port' | 'cli' | 'client',
   server: string,
   env: Record<string, string> = {}
 ): IChild => {
@@ -482,5 +484,62 @@ describe('[sign-in] Attempts - across processes', () => {
     expect(logout).toStrictEqual({ forgotten: true, revoke: 'Revoke it at the test provider.' })
     expect(['signed_in', 'cancelled']).toContain(status.attempt?.phase)
     await expect(parent.signIn.credential({}, UNCANCELLED)).rejects.toMatchObject({ code: 'AUTH_MISSING' })
+  })
+
+  it('should keep a grant committed by an owner killed before it published its new client, and ask the next sign-in for one', async () => {
+    // Arrange - the child's grant commits while it holds the client scope's store, so its publication waits
+    const server = nextServer()
+    const scope = `${server}-client`
+    const child = spawnChild('client', server, { CHILD_CLIENT_SCOPE: scope })
+    await started(child)
+    child.send('holdclient')
+    await child.next((event) => event.holdingClient === true)
+    child.send('submit a-1')
+    await child.next((event) => event.ended === 'signed_in')
+
+    // Act
+    await child.kill()
+
+    // Assert - the grant works with its own client; the shared store holds none, so the next sign-in asks for one
+    const ClientSchema = z.object({ clientId: z.string(), clientSecret: z.string() })
+    const GrantSchema = z.object({ client: ClientSchema, token: z.string() })
+    const browser = mockOpeningBrowser(onTestFinished)
+
+    const client = ownerClient({
+      scope,
+      label: 'test OAuth client',
+      schema: ClientSchema,
+      consolePage: 'https://console.example/clients',
+      fields: [{ name: 'clientId', label: 'Client ID', kind: 'line' }],
+      read: ({ clientId }) => ({ clientId, clientSecret: 'unused' }),
+    })
+
+    const next: ISignIn<NoTarget, z.infer<typeof GrantSchema>> = createSignIn<NoTarget, z.infer<typeof GrantSchema>>({
+      serverInfo: { name: server, version: '0.0.0' },
+      prefix: 'test',
+      label: 'test grant',
+      schema: GrantSchema,
+      slot: () => 'test',
+      acquire: async (_target, ctx) => ({ client: await client.forAttempt(ctx), token: 'token-2' }),
+      verify: () => Promise.resolve(null),
+      check: () => Promise.resolve(null),
+      client,
+    })
+
+    onTestFinished(() => next.close())
+
+    expect(await next.credential({}, UNCANCELLED)).toStrictEqual({
+      client: { clientId: 'a-1', clientSecret: 'secret-a-1' },
+      token: 'token-1',
+    })
+
+    const { attempt } = await next.start({}, UNCANCELLED)
+
+    expect(attempt.approve).toBe(
+      'Create a test OAuth client at https://console.example/clients, enter it in the page that opened in the ' +
+        "browser and press Send; the provider's consent screen opens next."
+    )
+
+    expect(browser.opened).toHaveLength(1)
   })
 })

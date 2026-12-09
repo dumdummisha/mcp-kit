@@ -1,16 +1,13 @@
-import { homedir } from 'node:os'
-
 import { z } from 'zod'
 
 import { browserConsent } from './browser-consent.js'
-import { readJsonConfig } from './config-file.js'
-import { PublicToolError, ToolError } from './errors.js'
-import { shownPath } from './format.js'
+import { PublicToolError } from './errors.js'
 import { fetchWithDeadline, readErrorJson } from './http.js'
+import { type IOwnerClient, ownerClient } from './owner-client.js'
 import { type IAttemptContext, type ISignIn } from './sign-in.js'
 
-// Google's OAuth for a Desktop client. Each server names its own scopes and its own client file: the OAuth client is
-// the user's, made in their own Google Cloud project, and never ships with the kit or a server. A token request's
+// Google's OAuth for a Desktop client. Each server names its own scopes; the OAuth client is the owner's, made in their
+// own Google Cloud project and set up through the login (googleOwnerClient), and never ships with the kit or a server. A token request's
 // deadline is the caller's (its own request budget); every error here is public, never a text Google returned.
 
 export const GOOGLE_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth'
@@ -53,14 +50,15 @@ const TokenErrorSchema = z.object({
   ]),
 })
 
-// A Google sign-in as a sign-in stores it: bound to the OAuth client that made it and the account it signed in.
+// A Google sign-in as a sign-in stores it, in its server's own private credential store and never in a result: the
+// account it signed in and the OAuth client it was issued with, which every refresh of it uses.
 export const GoogleGrantSchema = z.object({
   access: z.string(),
   refresh: z.string(),
   expires: z.number(),
   scopes: z.array(z.string()),
   email: z.string(),
-  clientId: z.string(),
+  client: GoogleClientSchema,
 })
 
 export type IGoogleGrant = z.infer<typeof GoogleGrantSchema>
@@ -97,7 +95,7 @@ export const exchangeGoogleCode = async (
   redirectUri: string,
   verifier: string,
   request: ITokenRequest
-): Promise<Omit<IGoogleGrant, 'clientId'>> => {
+): Promise<Omit<IGoogleGrant, 'client'>> => {
   const issued = CodeTokenResponseSchema.safeParse(
     await requestToken(
       client,
@@ -119,33 +117,102 @@ export const exchangeGoogleCode = async (
   }
 }
 
-// The client file, named with the home as ~ in every message, since a tool error reaches the calling model as it is.
-// Never its contents or the parser's words. A missing file is the sign-in's error, naming its login tool.
-export const requireGoogleClient = async <TTarget>(
-  clientPath: string,
-  signIn: Pick<ISignIn<TTarget, unknown>, 'required'>,
-  target: TTarget
-): Promise<IGoogleClient> => {
-  const shown = shownPath(clientPath, homedir())
+// Where the owner creates a Desktop OAuth client in their own Google Cloud project.
+export const GOOGLE_CLIENT_CONSOLE = 'https://console.cloud.google.com/auth/clients/create'
 
-  const client = await readJsonConfig(clientPath, GoogleClientSchema).catch(() => {
-    throw new ToolError(
-      `Google OAuth client file ${shown} is unreadable or invalid. It must be JSON with a clientId and a clientSecret.`,
+// Every Google OAuth client id ends so (the id Google issues for a client).
+const GOOGLE_CLIENT_ID = /^[\w.-]+\.apps\.googleusercontent\.com$/u
+
+// The JSON the Google Cloud console downloads for a Desktop client keeps it under "installed"; a Web application
+// client's under "web". Only the id and the secret are read: the endpoints stay the kit's own.
+const DesktopExportSchema = z.object({
+  installed: z.object({ client_id: z.string().regex(GOOGLE_CLIENT_ID), client_secret: z.string().min(1) }),
+})
+
+const assertGoogleClientId = (clientId: string): void => {
+  if (!GOOGLE_CLIENT_ID.test(clientId)) {
+    throw new PublicToolError(
+      'That is not a Google OAuth client ID, which ends in .apps.googleusercontent.com.',
       'VALIDATION_ERROR'
     )
-  })
+  }
+}
 
-  if (client === null) {
-    throw signIn.required(
-      'AUTH_MISSING',
-      target,
-      `Google OAuth client not found: the human creates ${shown} with { "clientId": "...", "clientSecret": "..." } ` +
-        'from a Desktop OAuth client of their Google Cloud project, then signs in.'
+// The client in a file the Google Cloud console downloads, refusing any other kind of client. Every message is public:
+// none quotes the file.
+export const readGoogleClientExport = (text: string): IGoogleClient => {
+  let parsed: unknown
+
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    throw new PublicToolError('The file is not a Google OAuth client download: it is not JSON.', 'VALIDATION_ERROR')
+  }
+
+  const record = z.record(z.string(), z.unknown()).safeParse(parsed)
+  const kinds = record.success ? Object.keys(record.data) : []
+
+  if (!kinds.includes('installed')) {
+    throw new PublicToolError(
+      kinds.includes('web')
+        ? 'The file is a Web application client; create a Desktop app client and download its JSON.'
+        : 'The file is not a Google OAuth client download of a Desktop app client.',
+      'VALIDATION_ERROR'
     )
   }
 
-  return client
+  const exported = DesktopExportSchema.safeParse(parsed)
+
+  if (!exported.success) {
+    throw new PublicToolError(
+      'The downloaded client has no valid client_id or client_secret; download its JSON again.',
+      'VALIDATION_ERROR'
+    )
+  }
+
+  return { clientId: exported.data.installed.client_id, clientSecret: exported.data.installed.client_secret }
 }
+
+// The owner's Desktop OAuth client, set up through the sealed page with its id and secret or the JSON file the console
+// downloads; servers sharing one client name the same scope.
+export const googleOwnerClient = (scope: string): IOwnerClient<IGoogleClient> =>
+  ownerClient({
+    scope,
+    label: 'Google OAuth client',
+    schema: GoogleClientSchema,
+    consolePage: GOOGLE_CLIENT_CONSOLE,
+    details: [
+      'Create a client of application type Desktop app. No redirect URI needs to be registered for a Desktop app; the ' +
+        'sign-in returns to this computer on a temporary loopback port. Then paste its client ID and client secret, ' +
+        'or choose the JSON file the console downloads for it.',
+    ],
+    fields: [
+      { name: 'clientId', label: 'Client ID', kind: 'line', isOptional: true, check: assertGoogleClientId },
+      { name: 'clientSecret', label: 'Client secret', kind: 'secret', isOptional: true },
+      { name: 'file', label: 'Downloaded client file', kind: 'file', isOptional: true, check: readGoogleClientExport },
+    ],
+    read: ({ clientId, clientSecret, file }) => {
+      if (file !== '' && (clientId !== '' || clientSecret !== '')) {
+        throw new PublicToolError(
+          'Give the downloaded client file or the client ID and secret, not both.',
+          'VALIDATION_ERROR'
+        )
+      }
+
+      if (file !== '') {
+        return readGoogleClientExport(file)
+      }
+
+      if (clientId === '' || clientSecret === '') {
+        throw new PublicToolError(
+          'Give both the client ID and the client secret, or the downloaded client file.',
+          'VALIDATION_ERROR'
+        )
+      }
+
+      return { clientId, clientSecret }
+    },
+  })
 
 export interface IGoogleSignInOptions extends Omit<ITokenRequest, 'signal'> {
   readonly client: IGoogleClient
@@ -177,52 +244,39 @@ export const signInWithGoogle = async (
     )
   }
 
-  return { ...issued, clientId: client.clientId }
+  return { ...issued, client }
 }
 
 export interface IGoogleRefreshOptions extends Omit<ITokenRequest, 'signal'> {
-  readonly client: IGoogleClient
   // How long the returned access token must still last: the caller's request deadline, so it outlives the request.
   readonly validForMs: number
 }
 
-// The stored grant with an access token that lasts at least validForMs, refreshed through the sign-in's serialized
-// update when it does not. The client binding is checked on the grant actually used, the one read under the update lock
-// and the one returned, since a new sign-in can replace the grant between them. A refreshed grant (its access token,
-// expiry, scopes, and a replacement refresh token when Google sends one) is saved before the lifetime is checked, so a
-// rotation is kept even when the token is too short for this request.
+// The stored grant with an access token that lasts at least validForMs, refreshed with the grant's own client through
+// the sign-in's serialized update when it does not. A refreshed grant (its access token, expiry, scopes, and a
+// replacement refresh token when Google sends one) is saved before the lifetime is checked, so a rotation is kept even
+// when the token is too short for this request.
 export const refreshGoogleToken = async <TTarget>(
   signIn: ISignIn<TTarget, IGoogleGrant>,
   target: TTarget,
-  { client, validForMs, timeoutMs }: IGoogleRefreshOptions,
+  { validForMs, timeoutMs }: IGoogleRefreshOptions,
   signal: AbortSignal
 ): Promise<IGoogleGrant> => {
   const lasts = (grant: IGoogleGrant): boolean => grant.expires - Date.now() >= validForMs
-
-  const bound = (grant: IGoogleGrant): IGoogleGrant => {
-    if (grant.clientId !== client.clientId) {
-      throw signIn.required('AUTH_INVALID', target, 'The Google sign-in was made with another OAuth client.')
-    }
-
-    return grant
-  }
-
-  const stored = bound(await signIn.credential(target, signal))
+  const stored = await signIn.credential(target, signal)
 
   if (lasts(stored)) {
     return stored
   }
 
   // The update turns a refusal into the sign-in error and keeps any other text private unless it is public.
-  const refreshed = bound(
-    await signIn.update(
-      target,
-      async (current) =>
-        lasts(bound(current))
-          ? current
-          : { ...current, ...(await requestRefresh(current.refresh, client, { timeoutMs })) },
-      signal
-    )
+  const refreshed = await signIn.update(
+    target,
+    async (current) =>
+      lasts(current)
+        ? current
+        : { ...current, ...(await requestRefresh(current.refresh, current.client, { timeoutMs })) },
+    signal
   )
 
   if (!lasts(refreshed)) {

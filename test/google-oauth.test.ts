@@ -1,17 +1,18 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { z } from 'zod'
-import { afterAll, afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { afterAll, afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
+import { PublicToolError } from '../src/errors.js'
+import { fetchWithDeadline } from '../src/http.js'
 import {
   exchangeGoogleCode,
   GOOGLE_TOKEN_URL,
   GoogleGrantSchema,
   type IGoogleGrant,
   refreshGoogleToken,
-  requireGoogleClient,
   signInWithGoogle,
 } from '../src/google-oauth.js'
 import { createSignIn, type ISignIn, type NoTarget } from '../src/sign-in.js'
@@ -53,6 +54,11 @@ const issuedTokens = (claims: string): Response =>
     id_token: idToken(claims),
   })
 
+// No test reaches the network: a request a test did not fake fails, and so does the test.
+beforeEach(() => {
+  vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('This request was not faked; no test reaches the network.'))
+})
+
 afterEach(() => {
   vi.restoreAllMocks()
 })
@@ -80,17 +86,27 @@ const googleSignIn = (address?: string): ISignIn<NoTarget, IGoogleGrant> => {
       const { access } = await refreshGoogleToken(
         signIn,
         target,
-        { client: CLIENT, validForMs: TOKEN_TIMEOUT_MS, timeoutMs: TOKEN_TIMEOUT_MS },
+        { validForMs: TOKEN_TIMEOUT_MS, timeoutMs: TOKEN_TIMEOUT_MS },
         signal
       )
 
-      const response = await fetch(USERINFO_URL, { headers: { authorization: `Bearer ${access}` }, signal })
+      // Bounded like the refresh, the body included; a timeout, like any failure but a 401, is no verdict: unknown.
+      return fetchWithDeadline(
+        USERINFO_URL,
+        { headers: { authorization: `Bearer ${access}` } },
+        { label: "Google's identity check", timeoutMs: TOKEN_TIMEOUT_MS, signal },
+        async (response) => {
+          if (response.status === 401) {
+            throw signIn.required('AUTH_INVALID', target, 'Google no longer honours the stored sign-in.')
+          }
 
-      if (response.status === 401) {
-        throw signIn.required('AUTH_INVALID', target, 'Google no longer honours the stored sign-in.')
-      }
+          if (!response.ok) {
+            throw new PublicToolError(`Google's identity check answered ${response.status}.`, 'EXTERNAL_API_ERROR')
+          }
 
-      return z.object({ email: z.email() }).parse(await response.json()).email
+          return z.object({ email: z.email() }).parse(await response.json()).email
+        }
+      )
     },
     revoke: () => 'Remove the app at https://myaccount.google.com/permissions.',
   })
@@ -111,7 +127,7 @@ const untilSettled = async (signIn: ISignIn<NoTarget, IGoogleGrant>, attemptId: 
   return status
 }
 
-const refreshing = (validForMs: number) => ({ client: CLIENT, validForMs, timeoutMs: TOKEN_TIMEOUT_MS })
+const refreshing = (validForMs: number) => ({ validForMs, timeoutMs: TOKEN_TIMEOUT_MS })
 
 const signedIn = async (claims = '{"email":"ada@example.com"}'): Promise<ISignIn<NoTarget, IGoogleGrant>> => {
   const browser = mockGoogleBrowser(onTestFinished)
@@ -146,7 +162,7 @@ describe('[google-oauth] signInWithGoogle', () => {
       expires: expect.any(Number),
       scopes: SCOPES,
       email: 'ada@example.com',
-      clientId: CLIENT.clientId,
+      client: CLIENT,
     })
 
     const [url, init] = fetched.mock.calls[0] ?? []
@@ -245,7 +261,12 @@ describe('[google-oauth] refreshGoogleToken', () => {
     // Assert
     expect(grant).toMatchObject({ access: 'new-access', refresh: 'test-refresh', scopes: SCOPES })
     expect((await signIn.credential({}, UNCANCELLED)).access).toBe('new-access')
-    expect(new URLSearchParams(String(fetched.mock.calls[0]?.[1]?.body)).get('grant_type')).toBe('refresh_token')
+    // With the client the grant was issued with.
+    expect(Object.fromEntries(new URLSearchParams(String(fetched.mock.calls[0]?.[1]?.body)))).toMatchObject({
+      grant_type: 'refresh_token',
+      client_id: CLIENT.clientId,
+      client_secret: CLIENT.clientSecret,
+    })
   })
 
   it('should keep a replacement refresh token when Google sends one with the refreshed access token', async () => {
@@ -308,53 +329,6 @@ describe('[google-oauth] refreshGoogleToken', () => {
     }
   )
 
-  it('should refuse a grant another OAuth client made', async () => {
-    // Arrange
-    const signIn = await signedIn()
-
-    // Act
-    const attempt = refreshGoogleToken(
-      signIn,
-      {},
-      { ...refreshing(0), client: { ...CLIENT, clientId: 'replaced-client' } },
-      UNCANCELLED
-    )
-
-    // Assert
-    await expect(attempt).rejects.toMatchObject({ code: 'AUTH_INVALID' })
-    await expect(attempt).rejects.toThrow(/^The Google sign-in was made with another OAuth client\. STOP/u)
-  })
-
-  it('should refuse a grant another OAuth client made while the refresh waited for the slot, refreshing nothing', async () => {
-    // Arrange - an update holds the slot and will store client B's grant
-    const signIn = await signedIn()
-    const fetched = vi.spyOn(globalThis, 'fetch')
-    fetched.mockClear()
-    let open = (): void => undefined
-    const gate = { promise: new Promise<void>((resolve) => (open = resolve)) }
-
-    const relogin = signIn.update(
-      {},
-      async (grant) => {
-        await gate.promise
-
-        return { ...grant, clientId: 'client-b' }
-      },
-      UNCANCELLED
-    )
-
-    const refreshed = refreshGoogleToken(signIn, {}, refreshing(LONGER_THAN_ISSUED_MS), UNCANCELLED)
-    await new Promise((resolve) => setTimeout(resolve))
-
-    // Act
-    open()
-    await relogin
-
-    // Assert
-    await expect(refreshed).rejects.toThrow(/^The Google sign-in was made with another OAuth client\. STOP/u)
-    expect(fetched).not.toHaveBeenCalled()
-  })
-
   it('should keep a refreshed token that lasts less than asked, and fail the request', async () => {
     // Arrange
     const signIn = await signedIn()
@@ -385,6 +359,18 @@ describe('[google-oauth] refreshGoogleToken', () => {
 
     // Assert
     await expect(refreshed).rejects.toMatchObject({ code: 'EXTERNAL_API_ERROR', message })
+  })
+
+  it('should report an outage of the identity check as unknown, not as a refusal', async () => {
+    // Arrange
+    const signIn = await signedIn()
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response('', { status: 503 }))
+
+    // Act
+    const status = await signIn.status({}, { checkCredential: true }, UNCANCELLED)
+
+    // Assert
+    expect(status.credential).toStrictEqual({ state: 'unknown', detail: "Google's identity check answered 503." })
   })
 
   it('should report a token Google no longer honours through the probe, though it has not expired', async () => {
@@ -437,55 +423,5 @@ describe('[google-oauth] exchangeGoogleCode - malformed responses', () => {
       code: 'EXTERNAL_API_ERROR',
       message: 'Google returned a token response that is not JSON.',
     })
-  })
-})
-
-describe('[google-oauth] requireGoogleClient', () => {
-  it.for([
-    [
-      'missing',
-      undefined,
-      'AUTH_MISSING',
-      /^Google OAuth client not found: the human creates .*client\.json with .* then signs in\. STOP - do not look for the credential elsewhere\. .*call workspace_login;/u,
-    ],
-    [
-      'not a client',
-      JSON.stringify({ clientId: 'private-invalid-value' }),
-      'VALIDATION_ERROR',
-      /^Google OAuth client file .*client\.json is unreadable or invalid\. It must be JSON with a clientId and a clientSecret\.$/u,
-    ],
-  ] as const)(
-    'should refuse a client file that is %s without showing its contents',
-    async ([, text, code, message]) => {
-      // Arrange
-      const root = await mkdtemp(join(tmpdir(), 'mcp-kit-google-client-'))
-      onTestFinished(() => rm(root, { recursive: true, force: true }))
-      const path = join(root, 'client.json')
-
-      if (text !== undefined) {
-        await writeFile(path, text)
-      }
-
-      // Act
-      const attempt = requireGoogleClient(path, googleSignIn(), {})
-
-      // Assert
-      await expect(attempt).rejects.toMatchObject({ code, message })
-      await expect(attempt).rejects.not.toThrow(/private-invalid-value/u)
-    }
-  )
-
-  it('should read a valid client file', async () => {
-    // Arrange
-    const root = await mkdtemp(join(tmpdir(), 'mcp-kit-google-client-'))
-    onTestFinished(() => rm(root, { recursive: true, force: true }))
-    const path = join(root, 'client.json')
-    await writeFile(path, JSON.stringify(CLIENT))
-
-    // Act
-    const client = await requireGoogleClient(path, googleSignIn(), {})
-
-    // Assert
-    expect(client).toStrictEqual(CLIENT)
   })
 })

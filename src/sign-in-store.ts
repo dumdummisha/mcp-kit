@@ -147,8 +147,8 @@ export interface ISignInStore {
   readonly recordProcessGroup: (attempt: IAttempt, group: number) => Promise<boolean>
   readonly settle: (attempt: IAttempt, phase: StoredPhase, outcome: string) => Promise<boolean>
   // Records the end, fenced, storing the credential beside the attempt that made it, and releases the owner lock in the
-  // same transaction.
-  readonly finish: (attempt: IAttempt, end: AttemptEnd | (() => AttemptEnd), lock: ILock) => Promise<void>
+  // same transaction: true when it recorded the attempt as signed in.
+  readonly finish: (attempt: IAttempt, end: AttemptEnd | (() => AttemptEnd), lock: ILock) => Promise<boolean>
   // Cancels a live attempt whose owner still holds the claim; one whose owner died reads as interrupted instead.
   readonly cancel: (id: string, outcome: string, signal: AbortSignal) => Promise<IAttempt | null>
   // Forgets the slot's credential and cancels its live attempt in one transaction; true when a credential was stored.
@@ -157,6 +157,15 @@ export interface ISignInStore {
   // Fenced on the attempt that made the credential and the version read: false when a commit, a logout or another update
   // came first.
   readonly replace: (slot: string, read: IStoredCredential, value: string) => Promise<boolean>
+  // Writes the slot only while it still holds what was read (nothing, or that credential at that version), recording the
+  // attempt that wrote it: false when another write came first.
+  readonly put: (
+    slot: string,
+    read: IStoredCredential | null,
+    value: string,
+    attempt: string,
+    signal?: AbortSignal
+  ) => Promise<boolean>
   // The update lock of a slot, waiting while another holds it until the signal aborts.
   readonly updateLock: (slot: string, signal: AbortSignal) => Promise<ILock>
   // Writes and removes a probe file in the state folder, so a new watch can show it reports changes.
@@ -445,7 +454,7 @@ export const openSignInStore = async (scope: string, signal: AbortSignal): Promi
       transaction(() => fenced(attempt, 'phase = :phase, outcome = :outcome', { phase, outcome })),
     finish: async (attempt, decide, lock) => {
       try {
-        await transaction(() => {
+        return await transaction(() => {
           // Decided here, inside the transaction, when the owner passes a decision.
           const end = typeof decide === 'function' ? decide() : decide
 
@@ -470,9 +479,15 @@ export const openSignInStore = async (scope: string, signal: AbortSignal): Promi
                     version = credentials.version + 1`
               ).run(attempt.slot, end.value, attempt.id)
             }
+
+            lock.release()
+
+            return true
           }
 
           lock.release()
+
+          return false
         })
       } finally {
         lock.release()
@@ -525,6 +540,24 @@ export const openSignInStore = async (scope: string, signal: AbortSignal): Promi
               'UPDATE credentials SET value = ?, version = version + 1 WHERE slot = ? AND attempt = ? AND version = ?'
             )
             .run(value, slot, read.attempt, read.version).changes === 1
+      ),
+    put: (slot, read, value, attempt, signal) =>
+      transaction(
+        () =>
+          (read === null
+            ? db
+                .prepare(
+                  'INSERT INTO credentials (slot, value, attempt, version) VALUES (?, ?, ?, 1) ON CONFLICT (slot) DO NOTHING'
+                )
+                .run(slot, value, attempt)
+            : db
+                .prepare(
+                  `UPDATE credentials SET value = ?, attempt = ?, version = version + 1
+                    WHERE slot = ? AND attempt = ? AND version = ?`
+                )
+                .run(value, attempt, slot, read.attempt, read.version)
+          ).changes === 1,
+        signal
       ),
     updateLock: async (slot, signal) => {
       const path = await prepare(`${slot}.update.lock`)

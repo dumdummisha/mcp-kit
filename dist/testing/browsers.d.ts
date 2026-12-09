@@ -15,12 +15,19 @@ export interface ISecretEnvelope {
     readonly iv: string;
     readonly ciphertext: string;
 }
+export interface ISecretPageField {
+    readonly name: string;
+    readonly label: string;
+    readonly kind: 'line' | 'secret' | 'file';
+    readonly isOptional: boolean;
+}
 export interface ISecretPage {
     readonly url: string;
-    readonly seal: (secret: string) => Promise<ISecretEnvelope>;
+    readonly fields: readonly ISecretPageField[];
+    readonly seal: (given: string | Readonly<Record<string, string>>) => Promise<ISecretEnvelope>;
 }
 export declare const readSecretPage: (html: string) => ISecretPage;
-export declare const submitSecretPage: (html: string, secret: string, url?: string) => Promise<{
+export declare const submitSecretPage: (html: string, given: string | Readonly<Record<string, string>>, url?: string) => Promise<{
     readonly status: number;
     readonly envelope: ISecretEnvelope;
 }>;

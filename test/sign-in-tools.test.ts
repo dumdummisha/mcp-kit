@@ -8,9 +8,10 @@ import { z } from 'zod'
 import { afterAll, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { ToolError } from '../src/errors.js'
+import { googleOwnerClient } from '../src/google-oauth.js'
 import { fitted, textResult } from '../src/results.js'
 import { secretPage } from '../src/secret-page.js'
-import { createSignIn, NO_TARGET, storedSignIn } from '../src/sign-in.js'
+import { createSignIn, type ISignIn, NO_TARGET, type NoTarget, storedSignIn } from '../src/sign-in.js'
 import { registerSignInTools } from '../src/sign-in-tools.js'
 import { mockOpeningBrowser, submitSecretPage } from '../src/testing/browsers.js'
 import { connectInMemory } from '../src/testing/in-memory.js'
@@ -510,5 +511,112 @@ describe('[sign-in-tools] registerSignInTools', () => {
     expect(login.next).toBe(
       'That attempt was replaced by attempt "newer"; call crm_login again with this call\'s target fields.'
     )
+  })
+
+  it('should offer replaceClient on the login of a sign-in with an owner client, and say when a join ignores it', async () => {
+    // Arrange - a first login has opened the client page
+    const browser = mockOpeningBrowser(onTestFinished)
+    const serverInfo = nextServer()
+    const client = googleOwnerClient(`kit-tools-client-${serverCount}`)
+
+    const gmail = <TTarget>(): ISignIn<TTarget, string> => {
+      const signIn = createSignIn<TTarget, string>({
+        serverInfo,
+        prefix: 'mail',
+        label: 'Gmail sign-in',
+        schema: z.string(),
+        slot: () => 'gmail',
+        acquire: async (_target, ctx) => (await client.forAttempt(ctx)).clientId,
+        verify: () => Promise.resolve(null),
+        check: () => Promise.resolve(null),
+        client,
+      })
+
+      onTestFinished(() => signIn.close())
+
+      return signIn
+    }
+
+    const signIn = gmail<NoTarget>()
+    const reserved: string = 'replaceClient'
+
+    const mcp = await connectInMemory(() => {
+      const server = new McpServer(serverInfo)
+      registerSignInTools(server, signIn, NO_TARGET)
+
+      return server
+    }, onTestFinished)
+
+    const first = (await call(mcp, 'mail_login')) as { attempt: { attemptId: string } }
+
+    // Act
+    const { tools } = await mcp.listTools()
+    const joined = (await call(mcp, 'mail_login', { replaceClient: true })) as { outcome: string; next: string }
+    const registering = (): void =>
+      registerSignInTools(
+        new McpServer(nextServer()),
+        gmail<Record<string, string>>(),
+        z.object({ [reserved]: z.string() })
+      )
+
+    // Assert
+    const login = tools.find(({ name }) => name === 'mail_login')
+
+    expect(Object.keys(login?.inputSchema.properties ?? {})).toStrictEqual(['replaceClient'])
+    expect(login?.description).toContain(
+      'With no Google OAuth client set up, the page first asks the human for one, and the consent follows.'
+    )
+
+    expect(browser.opened).toHaveLength(1)
+    expect(joined.outcome).toBe('joined')
+    expect(joined.next).toBe(
+      "Tell the human what to approve. Then call mail_auth_status with this call's target fields and attemptId " +
+        `"${first.attempt.attemptId}" for the result; mail_login_cancel with it ends the attempt. replaceClient applied ` +
+        'to nothing: this call joined an attempt in flight; end that attempt with mail_login_cancel, then call ' +
+        'mail_login with replaceClient again.'
+    )
+
+    expect(registering).toThrow('The Gmail sign-in target cannot have a field named replaceClient: mail_login takes it')
+  })
+
+  it('should pass a target field named replaceClient through unchanged for a sign-in without an owner client', async () => {
+    // Arrange - the field is the package's own target, not a start option
+    const serverInfo = nextServer()
+    const targets: unknown[] = []
+
+    const signIn = createSignIn<{ replaceClient: boolean }, string>({
+      serverInfo,
+      prefix: 'crm',
+      label: 'CRM sign-in',
+      schema: z.string(),
+      slot: (target) => {
+        targets.push(target)
+
+        return 'crm'
+      },
+      acquire: () => Promise.resolve('token'),
+      verify: () => Promise.resolve(null),
+      check: () => Promise.resolve(null),
+    })
+
+    onTestFinished(() => signIn.close())
+
+    const mcp = await connectInMemory(() => {
+      const server = new McpServer(serverInfo)
+      registerSignInTools(server, signIn, z.object({ replaceClient: z.boolean() }))
+
+      return server
+    }, onTestFinished)
+
+    // Act
+    const login = (await call(mcp, 'crm_login', { replaceClient: true })) as {
+      outcome: string
+      attempt: { target: string }
+    }
+
+    // Assert
+    expect(login.outcome).toBe('started')
+    expect(login.attempt.target).toBe('{"replaceClient":true}')
+    expect(targets).toContainEqual({ replaceClient: true })
   })
 })

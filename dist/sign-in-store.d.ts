@@ -58,11 +58,12 @@ export interface ISignInStore {
     readonly pending: (attempt: IAttempt, approve: string, signal?: AbortSignal) => Promise<boolean>;
     readonly recordProcessGroup: (attempt: IAttempt, group: number) => Promise<boolean>;
     readonly settle: (attempt: IAttempt, phase: StoredPhase, outcome: string) => Promise<boolean>;
-    readonly finish: (attempt: IAttempt, end: AttemptEnd | (() => AttemptEnd), lock: ILock) => Promise<void>;
+    readonly finish: (attempt: IAttempt, end: AttemptEnd | (() => AttemptEnd), lock: ILock) => Promise<boolean>;
     readonly cancel: (id: string, outcome: string, signal: AbortSignal) => Promise<IAttempt | null>;
     readonly logout: (slot: string, signal: AbortSignal) => Promise<boolean>;
     readonly read: (slot: string, signal: AbortSignal) => Promise<IStoredCredential | null>;
     readonly replace: (slot: string, read: IStoredCredential, value: string) => Promise<boolean>;
+    readonly put: (slot: string, read: IStoredCredential | null, value: string, attempt: string, signal?: AbortSignal) => Promise<boolean>;
     readonly updateLock: (slot: string, signal: AbortSignal) => Promise<ILock>;
     readonly probeWatch: () => Promise<void>;
     readonly watch: (listener: () => void) => FSWatcher;

@@ -9,6 +9,10 @@
 //   port <server>: starts a sign-in whose acquire step holds the loopback port CHILD_PORT until the attempt ends
 //   cli <server>: starts a sign-in whose acquire step runs the CLI CHILD_CLI through runSignInCli, with CHILD_PATH;
 //     with CHILD_HOLD_STATE, it first holds the state database, so the CLI's group is never recorded
+//   client <server>: starts a sign-in whose credential carries an owner's OAuth client from the scope
+//     CHILD_CLIENT_SCOPE, opening its page through the fake browser (none stored yet)
+//     holdclient: takes the write lock of the client scope's state database and keeps it, so a publication waits
+//     submit <clientId>: sends that client (secret "secret-<clientId>") through the page
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -18,10 +22,14 @@ import { z } from 'zod'
 
 import { sleep } from '../../src/format.js'
 import { IPV4_LOOPBACK, serveLoopback } from '../../src/loopback.js'
+import { readFile } from 'node:fs/promises'
+
+import { ownerClient } from '../../src/owner-client.js'
 import { KILL_GRACE_MS } from '../../src/process-group.js'
-import { createSignIn, type IAttemptContext, type NoTarget } from '../../src/sign-in.js'
+import { createSignIn, type IAttemptContext, type ISignIn, type NoTarget } from '../../src/sign-in.js'
 import { runSignInCli } from '../../src/sign-in-cli.js'
 import { LOCK_RETRY_MS } from '../../src/sqlite-lock.js'
+import { mockOpeningBrowser, submitSecretPage } from '../../src/testing/browsers.js'
 
 const [mode = '', server = ''] = process.argv.slice(2)
 const folder = join(homedir(), `.${server}`, 'sign-in')
@@ -100,8 +108,55 @@ const signIn = createSignIn<NoTarget, string>({
   check: () => Promise.resolve(null),
 })
 
+const ClientSchema = z.object({ clientId: z.string(), clientSecret: z.string() })
+const ClientGrantSchema = z.object({ client: ClientSchema, token: z.string() })
+const browser = mode === 'client' ? mockOpeningBrowser(() => undefined) : null
+const clientScope = process.env.CHILD_CLIENT_SCOPE ?? ''
+
+const clientSignIn = (): ISignIn<NoTarget, z.infer<typeof ClientGrantSchema>> => {
+  const client = ownerClient({
+    scope: clientScope,
+    label: 'test OAuth client',
+    schema: ClientSchema,
+    consolePage: 'https://console.example/clients',
+    fields: [
+      { name: 'clientId', label: 'Client ID', kind: 'line' },
+      { name: 'clientSecret', label: 'Client secret', kind: 'secret' },
+    ],
+    read: ({ clientId, clientSecret }) => ({ clientId, clientSecret }),
+  })
+
+  return createSignIn<NoTarget, z.infer<typeof ClientGrantSchema>>({
+    serverInfo: { name: server, version: '0.0.0' },
+    prefix: 'test',
+    label: 'test grant',
+    schema: ClientGrantSchema,
+    slot: () => 'test',
+    acquire: async (_target, ctx) => ({ client: await client.forAttempt(ctx), token: 'token-1' }),
+    verify: (grant) => Promise.resolve(`identity-${grant.client.clientId}`),
+    check: () => Promise.resolve(null),
+    client,
+  })
+}
+
+const active: Pick<ISignIn<NoTarget, unknown>, 'start' | 'status'> = mode === 'client' ? clientSignIn() : signIn
+// Kept referenced, so collection never closes a held connection.
+const holders: DatabaseSync[] = []
+
 const commands: Record<string, (value: string) => void> = {
   approve: (value) => approve(value),
+  holdclient: () => {
+    const holder = new DatabaseSync(join(homedir(), `.${clientScope}`, 'sign-in', 'state.sqlite'), { timeout: 0 })
+    holder.exec('BEGIN IMMEDIATE')
+    holders.push(holder)
+    say({ holdingClient: true })
+  },
+  submit: (clientId) =>
+    void (async () => {
+      const html = await readFile(browser?.opened.at(-1) ?? '', 'utf8')
+      const { status } = await submitSecretPage(html, { clientId, clientSecret: `secret-${clientId}` })
+      say({ submitted: status })
+    })(),
   hang: (value) => {
     const db = new DatabaseSync(join(folder, 'state.sqlite'))
     db.exec('BEGIN IMMEDIATE')
@@ -125,14 +180,14 @@ if (mode === 'hold') {
   lock.exec('BEGIN IMMEDIATE')
   say({ held: true })
 } else {
-  const started = await signIn.start({}, new AbortController().signal)
+  const started = await active.start({}, new AbortController().signal)
   say({ started })
 
   // Says when the attempt it owns has ended, reading its state at the kit's own retry cadence.
   if (started.outcome === 'started') {
     void (async () => {
       for (;;) {
-        const { attempt } = await signIn.status(
+        const { attempt } = await active.status(
           {},
           { attemptId: started.attempt.attemptId },
           new AbortController().signal

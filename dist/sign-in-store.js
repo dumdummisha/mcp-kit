@@ -291,7 +291,7 @@ export const openSignInStore = async (scope, signal) => {
         settle: (attempt, phase, outcome) => transaction(() => fenced(attempt, 'phase = :phase, outcome = :outcome', { phase, outcome })),
         finish: async (attempt, decide, lock) => {
             try {
-                await transaction(() => {
+                return await transaction(() => {
                     // Decided here, inside the transaction, when the owner passes a decision.
                     const end = typeof decide === 'function' ? decide() : decide;
                     // The owner saw its programs end, unless it records that one did not.
@@ -310,8 +310,11 @@ export const openSignInStore = async (scope, signal) => {
                   ON CONFLICT (slot) DO UPDATE SET value = excluded.value, attempt = excluded.attempt,
                     version = credentials.version + 1`).run(attempt.slot, end.value, attempt.id);
                         }
+                        lock.release();
+                        return true;
                     }
                     lock.release();
+                    return false;
                 });
             }
             finally {
@@ -348,6 +351,14 @@ export const openSignInStore = async (scope, signal) => {
         replace: (slot, read, value) => transaction(() => db
             .prepare('UPDATE credentials SET value = ?, version = version + 1 WHERE slot = ? AND attempt = ? AND version = ?')
             .run(value, slot, read.attempt, read.version).changes === 1),
+        put: (slot, read, value, attempt, signal) => transaction(() => (read === null
+            ? db
+                .prepare('INSERT INTO credentials (slot, value, attempt, version) VALUES (?, ?, ?, 1) ON CONFLICT (slot) DO NOTHING')
+                .run(slot, value, attempt)
+            : db
+                .prepare(`UPDATE credentials SET value = ?, attempt = ?, version = version + 1
+                    WHERE slot = ? AND attempt = ? AND version = ?`)
+                .run(value, attempt, slot, read.attempt, read.version)).changes === 1, signal),
         updateLock: async (slot, signal) => {
             const path = await prepare(`${slot}.update.lock`);
             let lock = tryLock(path);
