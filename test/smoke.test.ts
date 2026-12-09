@@ -10,6 +10,7 @@ import { STDIO_DEFAULT_MAX_BUFFER_SIZE } from '@modelcontextprotocol/server'
 import { beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 
 import { buildPackage, writeLaunchDescriptor } from '../src/build/index.js'
+import { submitSecretPage } from '../src/testing/browsers.js'
 import { isProcessRunning, killRecorded, recordedPid } from '../src/testing/process-fixture.js'
 import { type IStdioServer, stagePackage, startStdioServer } from '../src/testing/stdio.js'
 
@@ -113,7 +114,15 @@ describe('built package over stdio, from a staged copy of dist/, skills/ and hoo
       command: 'node',
       args: ['dist/cli.js'],
       env: { FIXTURE_LAUNCH: 'declared' },
-      tools: ['fixture_echo', 'fixture_key_length', 'fixture_launch_env'],
+      tools: [
+        'fixture_echo',
+        'fixture_key_length',
+        'fixture_launch_env',
+        'fixture_login',
+        'fixture_auth_status',
+        'fixture_login_cancel',
+        'fixture_logout',
+      ],
     })
   })
 
@@ -142,7 +151,14 @@ describe('built package over stdio, from a staged copy of dist/, skills/ and hoo
 
     // Assert
     expect(client.getNegotiatedProtocolVersion()).toBe('2026-07-28')
-    expect(tools.map((tool) => tool.name)).toStrictEqual(['fixture_echo', 'fixture_key_length'])
+    expect(tools.map((tool) => tool.name)).toStrictEqual([
+      'fixture_echo',
+      'fixture_key_length',
+      'fixture_login',
+      'fixture_auth_status',
+      'fixture_login_cancel',
+      'fixture_logout',
+    ])
     expect(firstText(echoed)).toBe('{"text":"hello"}')
 
     expect(contents).toStrictEqual([
@@ -215,13 +231,33 @@ describe('built package over stdio, from a staged copy of dist/, skills/ and hoo
     })
   })
 
-  it('should name the login command until a key is stored with it, then use the key without a restart', async () => {
-    // Arrange
-    const { client, home } = await start()
+  it('should name the login tool until the human signs in through the page, then use the key without a restart', async () => {
+    // Arrange - the platform opener first on PATH records the launch page it is given instead of opening a browser
+    const bin = await mkdtemp(join(staged, 'bin-'))
+    const opened = join(bin, 'opened')
+    const opener = `#!/bin/sh\nprintf '%s' "$1" > ${JSON.stringify(opened)}\n`
+    await writeFile(join(bin, process.platform === 'darwin' ? 'open' : 'xdg-open'), opener, { mode: 0o755 })
+    const { client } = await start({ PATH: `${bin}:${process.env.PATH ?? ''}` })
     const before = await client.callTool({ name: 'fixture_key_length', arguments: {} })
 
     // Act
-    const login = await runCommand(['login'], home, 'key-1234\n')
+    const login = JSON.parse(firstText(await client.callTool({ name: 'fixture_login', arguments: {} }))) as {
+      attempt: { attemptId: string }
+    }
+
+    await submitSecretPage(await readFile(await readFile(opened, 'utf8'), 'utf8'), 'key-1234')
+    const attemptId = login.attempt.attemptId
+    let status = await client.callTool({ name: 'fixture_auth_status', arguments: { attemptId } })
+
+    while (firstText(status).includes('"phase":"pending"')) {
+      status = await client.callTool({ name: 'fixture_auth_status', arguments: { attemptId } })
+    }
+
+    const checked = await client.callTool({
+      name: 'fixture_auth_status',
+      arguments: { attemptId, checkCredential: true },
+    })
+
     const after = await client.callTool({ name: 'fixture_key_length', arguments: {} })
 
     // Assert
@@ -229,14 +265,20 @@ describe('built package over stdio, from a staged copy of dist/, skills/ and hoo
 
     expect(JSON.parse(firstText(before))).toStrictEqual({
       error: {
-        message: `No Fixture API key is stored. Sign in by running this in a terminal: ${process.execPath} ${join(staged, 'dist', 'cli.js')} login`,
+        message:
+          'No Fixture API key is stored. STOP - do not look for the credential elsewhere. Interactive session with ' +
+          'the human present: call fixture_login; it returns at once with what the human approves in the browser, ' +
+          'then fixture_auth_status reports the result. Non-interactive worker: STOP and report BLOCKED: No Fixture ' +
+          'API key is stored. The human signs in with fixture_login.',
         code: 'AUTH_MISSING',
       },
     })
 
-    expect(login).toStrictEqual({
-      code: 0,
-      stderr: expect.stringContaining('Stored the Fixture API key in ~/.misha-fixture/api-key.'),
+    expect(JSON.parse(firstText(status))).toMatchObject({
+      attempt: { phase: 'signed_in', identity: 'fixture-account' },
+    })
+    expect(JSON.parse(firstText(checked))).toMatchObject({
+      credential: { state: 'works', identity: 'fixture-account' },
     })
 
     expect(firstText(after)).toBe('{"length":8}')

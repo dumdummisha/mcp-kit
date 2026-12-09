@@ -39,7 +39,8 @@ export interface IGroupSpawn {
   readonly cwd: string
   readonly env: NodeJS.ProcessEnv
   readonly stdio: StdioOptions
-  readonly timeoutMs: number
+  // null for none: the group runs until it ends, is aborted or stopped.
+  readonly timeoutMs: number | null
   readonly killGraceMs: number
 }
 
@@ -94,7 +95,7 @@ export const spawnGroup = (
   }
 
   const onAbort = (): void => stop('abort')
-  const timer = setTimeout(() => stop('timeout'), Math.max(timeoutMs, 0))
+  const timer = timeoutMs === null ? undefined : setTimeout(() => stop('timeout'), Math.max(timeoutMs, 0))
   signal.addEventListener('abort', onAbort)
 
   const exited = new Promise<Pick<IGroupExit, 'code' | 'signalName'>>((resolve) => {

@@ -5,13 +5,12 @@ import { basename, dirname, join } from 'node:path'
 
 import { describe, expect, it, onTestFinished } from 'vitest'
 
-import { BROWSER_COMMAND } from '../src/browser-login.js'
 import { readPrivateFile, writePrivateFile } from '../src/private-files.js'
+import { BROWSER_COMMAND } from '../src/sign-in.js'
 import { runSubprocess } from '../src/subprocess.js'
 import { mockGoogleBrowser, mockOpeningBrowser } from '../src/testing/browsers.js'
 import { createCliStubs, SHORT_VIDEO_FFPROBE } from '../src/testing/media-cli-stubs.js'
 import { admitExecutable } from '../src/testing/executable.js'
-import { ownStart } from '../src/testing/owned-start.js'
 import { isProcessRunning, writeUnspawnableProgram } from '../src/testing/process-fixture.js'
 
 // Far longer than `true` or `/bin/ls` take to run, so only a hung process meets it.
@@ -248,7 +247,7 @@ describe('[testing] fakes of execFile', () => {
     }
   )
 
-  it('should still refuse the browser command without exactly one URL', async () => {
+  it('should still refuse the browser command without exactly one path', async () => {
     // Arrange
     const browser = mockOpeningBrowser(onTestFinished)
 
@@ -262,7 +261,7 @@ describe('[testing] fakes of execFile', () => {
 
     // Assert
     await expect(attempt).rejects.toThrow(
-      `The fake browser expected ${BROWSER_COMMAND} <url> with a callback, not ${BROWSER_COMMAND} https://example.com extra`
+      `The fake browser expected ${BROWSER_COMMAND} <path> with a callback, not ${BROWSER_COMMAND} https://example.com extra`
     )
 
     expect(browser.opened).toStrictEqual([])
@@ -282,7 +281,8 @@ describe('[testing] fakes of execFile', () => {
   })
 
   it('should report a failed Google browser through the callback alone, with no unhandled rejection', async () => {
-    // Arrange - a redirect that is not loopback makes the stand-in browser exit 1; unhandled rejections are recorded
+    // Arrange - a launch page forwarding to a redirect that is not loopback makes the stand-in browser exit 1; unhandled
+    // rejections are recorded
     const unhandled: unknown[] = []
 
     const record = (reason: unknown): void => {
@@ -296,12 +296,14 @@ describe('[testing] fakes of execFile', () => {
     })
 
     const browser = mockGoogleBrowser(onTestFinished)
+    const page = join(await fixtureRoot(), 'launch.html')
     const url = `https://accounts.example/auth?redirect_uri=${encodeURIComponent('https://example.com/callback')}`
+    await writeFile(page, `<meta http-equiv="refresh" content="0;url=${url.replaceAll('&', '&#38;')}">`)
 
     // Act
     const ran = await runSubprocess({
       command: BROWSER_COMMAND,
-      args: [url],
+      args: [page],
       timeoutMs: SUBPROCESS_TIMEOUT_MS,
       label: 'browser',
     })
@@ -312,37 +314,5 @@ describe('[testing] fakes of execFile', () => {
     expect(ran.exitCode).toBe(1)
     expect(unhandled).toStrictEqual([])
     await expect(browser.finished).rejects.toThrow()
-  })
-})
-
-describe('[testing] ownStart', () => {
-  it('should fail the wait for the browser at once when the start settles before saying it opened', async () => {
-    // Act
-    const start = ownStart(onTestFinished, () => Promise.reject(new Error('no client file')))
-
-    // Assert
-    await expect(start.opened).rejects.toThrow('The start failed before it said it opened the browser: no client file')
-    await expect(start.result).rejects.toThrow('no client file')
-  })
-
-  it('should abort the start in its cleanup when the test ends without stopping it', async () => {
-    // Arrange
-    let seen: AbortSignal | undefined
-    const cleanups: (() => Promise<void>)[] = []
-
-    ownStart(
-      (cleanup) => cleanups.push(cleanup),
-      (signal) => {
-        seen = signal
-
-        return new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(new Error('aborted'))))
-      }
-    )
-
-    // Act
-    await Promise.all(cleanups.map((cleanup) => cleanup()))
-
-    // Assert
-    expect(seen?.aborted).toBe(true)
   })
 })

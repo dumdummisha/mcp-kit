@@ -6,5 +6,10 @@ export declare class ToolError extends Error {
         cause?: unknown;
     });
 }
+export declare class PublicToolError extends ToolError {
+    constructor(message: string, code: ErrorCode, options?: {
+        cause?: unknown;
+    });
+}
 export declare const errorMessage: (error: unknown) => string;
 export declare const hasErrorCode: (error: unknown, code: string) => boolean;

@@ -1,26 +1,20 @@
-export {
-  BROWSER_COMMAND,
-  type IBrowserLogin,
-  LOGIN_TIMEOUT_MS,
-  type LoopbackHandler,
-  runBrowserLogin,
-} from './browser-login.js'
+export { browserConsent, type IConsentCode, type IConsentOptions, type IConsentRequest } from './browser-consent.js'
 export { readJsonConfig } from './config-file.js'
-export { ERROR_CODES, type ErrorCode, errorMessage, hasErrorCode, ToolError } from './errors.js'
+export { ERROR_CODES, type ErrorCode, errorMessage, hasErrorCode, PublicToolError, ToolError } from './errors.js'
 export { fillTemplate, formatBytes, shownPath, sleep } from './format.js'
 export {
-  createGoogleChallenge,
   exchangeGoogleCode,
   GOOGLE_AUTH_URL,
   GOOGLE_CALLBACK_PATH,
-  GOOGLE_TOKEN_TIMEOUT_MS,
   GOOGLE_TOKEN_URL,
   googleAuthorizationUrl,
-  googleCallbackCode,
   GoogleClientSchema,
-  type IGoogleChallenge,
+  GoogleGrantSchema,
   type IGoogleClient,
-  type IGoogleTokens,
+  type IGoogleGrant,
+  type IGoogleRefreshOptions,
+  type IGoogleSignInOptions,
+  type ITokenRequest,
   refreshGoogleToken,
   requireGoogleClient,
   signInWithGoogle,
@@ -40,7 +34,6 @@ export {
 export { parseJsonLines, parseJsonObject } from './json-lines.js'
 export { type ILoadOnce, loadOnce } from './load-once.js'
 export { Logger } from './logger.js'
-export { type ILoginSteps, loginRequiredHint, STOP_LOOKING_FOR_CREDENTIAL } from './login-hint.js'
 export { MarkdownBuilder } from './markdown.js'
 export { firstVideoStream, type IMediaProbe, probeMedia } from './media-probe.js'
 export {
@@ -51,6 +44,7 @@ export {
   runModelPrompt,
 } from './model-prompt.js'
 export {
+  assertPrivateIfPresent,
   createPrivateFile,
   ensurePrivateDirectory,
   type IPrivateFileOptions,
@@ -94,14 +88,30 @@ export {
   SERVE_OPTIONS,
   serveOverStdio,
 } from './serve.js'
+export { type ISecretPageOptions, secretPage } from './secret-page.js'
 export {
-  createKeySignIn,
-  type IKeyInput,
-  type IKeyOutput,
-  type IKeySignIn,
-  type IKeySignInOptions,
-  loginCommand,
+  type AttemptPhase,
+  type AuthErrorCode,
+  BROWSER_COMMAND,
+  AttemptTeardownError,
+  createSignIn,
+  type IAttemptContext,
+  type IAttemptView,
+  type ICredentialCheck,
+  type ISignIn,
+  type ISignInOptions,
+  type ISignInStatus,
+  type IStartResult,
+  type IStatusQuery,
+  type IStoredSignIn,
+  type IStoredSignInOptions,
+  NO_TARGET,
+  type NoTarget,
+  SignInRequiredError,
+  storedSignIn,
 } from './sign-in.js'
+export { type ISignInCliOptions, runSignInCli } from './sign-in-cli.js'
+export { registerSignInTools } from './sign-in-tools.js'
 export { loadServedSkills, skillsDirectory } from './skills.js'
 export {
   assertMigrationsNumbered,

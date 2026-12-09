@@ -1,4 +1,12 @@
-export { type IGoogleBrowser, mockGoogleBrowser, mockOpeningBrowser } from './browsers.js'
+export {
+  type IGoogleBrowser,
+  type ISecretEnvelope,
+  type ISecretPage,
+  mockGoogleBrowser,
+  mockOpeningBrowser,
+  readSecretPage,
+  submitSecretPage,
+} from './browsers.js'
 export { admitExecutable } from './executable.js'
 export { type CleanupRegistrar, connectInMemory, type IInMemoryOptions } from './in-memory.js'
 export { boundPort, type ISilentListener, listenSilently } from './listeners.js'
@@ -14,7 +22,6 @@ export {
   SHORT_VIDEO_FFPROBE,
   type StubbedProgram,
 } from './media-cli-stubs.js'
-export { type IOwnedStart, OPEN_WATCHDOG_MS, ownStart } from './owned-start.js'
 export {
   isProcessRunning,
   killRecorded,

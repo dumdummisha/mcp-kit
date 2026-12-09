@@ -160,6 +160,49 @@ export const ensurePrivateDirectory = async (directory: string, options: IPrivat
   await assertNoAccessList({ path: directory, kind: 'directory' }, options)
 }
 
+// Refuses the file at `path` when it exists and is not private, judged without opening it, so a file another handle of
+// this process holds locked (a SQLite database) keeps its locks: a link, another kind, another account's, open to other
+// accounts through its mode or an access control list, or with a second name (a hard link another folder may expose).
+export const assertPrivateIfPresent = async (path: string, options: IPrivateFileOptions): Promise<void> => {
+  const refused: IRefusedObject = { path, kind: 'file' }
+
+  const stats = await lstat(path).catch((error: unknown) => {
+    if (hasErrorCode(error, 'ENOENT')) {
+      return null
+    }
+
+    throw failedStep(`Reading the file ${path}`, error)
+  })
+
+  if (stats === null) {
+    return
+  }
+
+  if (stats.isSymbolicLink()) {
+    throw new UnsafePrivateFileError(refused, 'is a symbolic link', options.recovery)
+  }
+
+  assertPrivate(stats, refused, options.recovery)
+
+  if (stats.nlink !== 1) {
+    throw new UnsafePrivateFileError(refused, 'has another name (a hard link)', options.recovery)
+  }
+
+  try {
+    await assertNoAccessList(refused, options)
+  } catch (error) {
+    // SQLite creates and deletes a journal on its own, so one can go between the two looks: a file gone is absent.
+    const isGone = await lstat(path).then(
+      () => false,
+      (missing: unknown) => hasErrorCode(missing, 'ENOENT')
+    )
+
+    if (!isGone) {
+      throw error
+    }
+  }
+}
+
 const ensureDirectoryThen = async <T>(
   path: string,
   options: IPrivateFileOptions,

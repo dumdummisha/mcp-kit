@@ -8,7 +8,7 @@ export interface IGroupSpawn {
     readonly cwd: string;
     readonly env: NodeJS.ProcessEnv;
     readonly stdio: StdioOptions;
-    readonly timeoutMs: number;
+    readonly timeoutMs: number | null;
     readonly killGraceMs: number;
 }
 export type StopReason = 'timeout' | 'abort' | 'overflow' | 'release';
