@@ -132,14 +132,20 @@ describe('[private-files] Private state files', () => {
     )
   })
 
-  it('should stop when its signal is aborted', async () => {
+  it('should stop as ABORTED, not as a failed step, when its signal is aborted', async () => {
+    // Arrange
     const path = await stateFile()
     const cancel = new AbortController()
 
+    // Act - the abort lands while the folder's access control list check is under way
     const writing = writePrivateFile(path, 'content', { signal: cancel.signal })
     cancel.abort()
 
-    await expect(writing).rejects.toThrow('aborted')
+    // Assert
+    await expect(writing).rejects.toMatchObject({
+      code: 'ABORTED',
+      message: `Listing the access control list of ${dirname(path)} with /bin/ls was aborted.`,
+    })
   })
 
   it.for<[string, (path: string) => Promise<unknown>, string, 'directory' | 'file']>([

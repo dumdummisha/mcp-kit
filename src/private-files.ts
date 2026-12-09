@@ -6,7 +6,7 @@ import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 
-import { errorMessage, hasErrorCode } from './errors.js'
+import { errorMessage, hasErrorCode, ToolError } from './errors.js'
 
 export const PRIVATE_DIRECTORY_MODE = 0o700
 export const PRIVATE_FILE_MODE = 0o600
@@ -24,7 +24,7 @@ export interface IRefusedObject {
 }
 
 export interface IPrivateFileOptions {
-  // Stops the access list check's child process.
+  // Stops the access list check's child process, which then fails as ABORTED.
   signal: AbortSignal
   // Appended to a refusal of an unsafe file or folder: what the user does about the refused object, such as what to
   // delete and which command recreates it.
@@ -334,9 +334,17 @@ const assertNoAccessList = async (
 ): Promise<void> => {
   const { path } = refused
   const isMac = process.platform === 'darwin'
+  const listing = `Listing the access control list of ${path} with /bin/ls`
 
-  const { stdout } = await step(`Listing the access control list of ${path} with /bin/ls`, () =>
-    promisify(execFile)('/bin/ls', [isMac ? '-lde' : '-ld', path], { signal })
+  // An abort is the caller's cancellation, not a filesystem failure the user corrects, so it keeps its own code.
+  const { stdout } = await promisify(execFile)('/bin/ls', [isMac ? '-lde' : '-ld', path], { signal }).catch(
+    (error: unknown) => {
+      if (signal.aborted && error instanceof Error && error.name === 'AbortError') {
+        throw new ToolError(`${listing} was aborted.`, 'ABORTED', { cause: error })
+      }
+
+      throw failedStep(listing, error)
+    }
   )
 
   const [modeLine = '', ...entries] = stdout.trimEnd().split('\n')

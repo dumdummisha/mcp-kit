@@ -5,7 +5,7 @@ import { link, lstat, mkdir, open, rename, unlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
-import { errorMessage, hasErrorCode } from './errors.js';
+import { errorMessage, hasErrorCode, ToolError } from './errors.js';
 export const PRIVATE_DIRECTORY_MODE = 0o700;
 export const PRIVATE_FILE_MODE = 0o600;
 // Permission bits that give the group or other accounts any access.
@@ -229,7 +229,14 @@ const assertPrivate = (stats, refused, recovery) => {
 const assertNoAccessList = async (refused, { signal, recovery }) => {
     const { path } = refused;
     const isMac = process.platform === 'darwin';
-    const { stdout } = await step(`Listing the access control list of ${path} with /bin/ls`, () => promisify(execFile)('/bin/ls', [isMac ? '-lde' : '-ld', path], { signal }));
+    const listing = `Listing the access control list of ${path} with /bin/ls`;
+    // An abort is the caller's cancellation, not a filesystem failure the user corrects, so it keeps its own code.
+    const { stdout } = await promisify(execFile)('/bin/ls', [isMac ? '-lde' : '-ld', path], { signal }).catch((error) => {
+        if (signal.aborted && error instanceof Error && error.name === 'AbortError') {
+            throw new ToolError(`${listing} was aborted.`, 'ABORTED', { cause: error });
+        }
+        throw failedStep(listing, error);
+    });
     const [modeLine = '', ...entries] = stdout.trimEnd().split('\n');
     const grantsAccess = isMac ? entries.some((entry) => / allow /.test(entry)) : /^\S+\+/.test(modeLine);
     if (grantsAccess) {
