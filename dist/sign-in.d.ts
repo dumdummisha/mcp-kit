@@ -55,6 +55,8 @@ export interface ISignInOptions<TTarget, TCredential> {
     readonly label: string;
     readonly scope?: string;
     readonly schema: z.ZodType<TCredential> | null;
+    readonly targetSchema: z.ZodType<TTarget>;
+    readonly targetIdentity: (target: TTarget) => string;
     readonly slot: (target: TTarget) => string;
     readonly claim?: (target: TTarget) => string;
     readonly acquire: (target: TTarget, ctx: IAttemptContext) => Promise<TCredential>;
@@ -74,7 +76,9 @@ export interface ISignIn<TTarget, TCredential> {
     readonly logout: ((target: TTarget, signal: AbortSignal) => Promise<{
         readonly forgotten: boolean;
         readonly revoke: string;
+        readonly notSignedIn?: string;
     }>) | undefined;
+    readonly signedInTargets: (signal: AbortSignal) => Promise<TTarget[]>;
     readonly credential: (target: TTarget, signal: AbortSignal) => Promise<TCredential>;
     readonly update: (target: TTarget, refresh: (current: TCredential) => Promise<TCredential>, signal: AbortSignal) => Promise<TCredential>;
     readonly required: (code: AuthErrorCode, target: TTarget, problem: string) => SignInRequiredError;
@@ -87,7 +91,7 @@ export declare class SignInRequiredError extends PublicToolError {
 export declare class AttemptTeardownError extends PublicToolError {
     constructor(message: string);
 }
-export declare const createSignIn: <TTarget, TCredential>({ serverInfo, prefix, label, scope, schema, slot: slotOf, claim: claimOf, acquire, verify, check, revoke, client, }: ISignInOptions<TTarget, TCredential>) => ISignIn<TTarget, TCredential>;
+export declare const createSignIn: <TTarget, TCredential>({ serverInfo, prefix, label, scope, schema, targetSchema, targetIdentity, slot: slotOf, claim: claimOf, acquire, verify, check, revoke, client, }: ISignInOptions<TTarget, TCredential>) => ISignIn<TTarget, TCredential>;
 export interface IStoredSignInOptions {
     readonly serverInfo: IServerInfo;
     readonly prefix: string;

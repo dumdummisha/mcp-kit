@@ -1,14 +1,14 @@
 import { randomBytes } from 'node:crypto';
 import { closeSync, openSync, watch } from 'node:fs';
 import { lstat, rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { hasErrorCode, PublicToolError, ToolError } from './errors.js';
 import { sleep } from './format.js';
 import { assertPrivateIfPresent, ensurePrivateDirectory, PRIVATE_FILE_MODE, stateDirectory, UnsafePrivateFileError, } from './private-files.js';
 import { createIfMissing, isBusy, LOCK_RETRY_MS } from './sqlite-lock.js';
-import { migrateSqlite, rollBackOpenTransaction } from './sqlite-migrations.js';
+import { rollBackOpenTransaction } from './sqlite-migrations.js';
 // The sign-in state of one scope (a server, or a namespace servers share), kept in ~/.<scope>/sign-in/:
 // - one owner lock per claimable slot (<claim>.owner.lock) and one update lock per credential (<slot>.update.lock): a
 //   connection holds the file's writer lock in BEGIN IMMEDIATE for as long as it owns the slot, and the operating
@@ -41,6 +41,8 @@ const AttemptRowSchema = z.object({
     claim: z.string(),
     generation: z.number(),
     slot: z.string(),
+    // The sign-in that made it (its tool prefix): several sign-ins can share one state database.
+    registration: z.string(),
     target: z.string(),
     phase: z.enum(STORED_PHASES),
     approve: z.string().nullable(),
@@ -51,32 +53,32 @@ const AttemptRowSchema = z.object({
     process_group: z.number().nullable(),
 });
 const CredentialRowSchema = z.object({ value: z.string(), attempt: z.string(), version: z.number() });
-const MIGRATIONS = [
-    {
-        version: 1,
-        sql: `
-      CREATE TABLE attempts (
-        id TEXT PRIMARY KEY,
-        claim TEXT NOT NULL,
-        generation INTEGER NOT NULL,
-        slot TEXT NOT NULL,
-        target TEXT NOT NULL,
-        phase TEXT NOT NULL,
-        approve TEXT,
-        outcome TEXT,
-        identity TEXT,
-        UNIQUE (claim, generation)
-      );
-      CREATE TABLE credentials (
-        slot TEXT PRIMARY KEY,
-        value TEXT NOT NULL,
-        attempt TEXT NOT NULL,
-        version INTEGER NOT NULL
-      );
-    `,
-    },
-    { version: 2, sql: 'ALTER TABLE attempts ADD COLUMN process_group INTEGER;' },
-];
+// The state's schema, in PRAGMA user_version. Schemas 1 and 2 were earlier kits', whose attempts did not record the
+// sign-in that made them; there is no migration from them (no compatibility in this programme), so such a database is
+// refused with what to do, never read: its rows would list another sign-in's targets.
+const SCHEMA_VERSION = 3;
+const SCHEMA = `
+  CREATE TABLE attempts (
+    id TEXT PRIMARY KEY,
+    claim TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    slot TEXT NOT NULL,
+    registration TEXT NOT NULL,
+    target TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    approve TEXT,
+    outcome TEXT,
+    identity TEXT,
+    process_group INTEGER,
+    UNIQUE (claim, generation)
+  );
+  CREATE TABLE credentials (
+    slot TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    attempt TEXT NOT NULL,
+    version INTEGER NOT NULL
+  );
+`;
 // The write only an attempt that is still live and still the newest of its claim may make: the generation check and the
 // write run in one statement, inside the caller's transaction.
 const FENCE = `id = :id AND phase IN ('starting', 'pending')
@@ -98,7 +100,6 @@ export const openSignInStore = async (scope, signal) => {
     // The parent first: a folder another account can replace makes any check of what is inside it worthless.
     await ensurePrivateDirectory(stateDirectory(scope), options);
     await ensurePrivateDirectory(directory, options);
-    await ensurePrivateDirectory(join(directory, 'attempts'), options);
     const prepared = new Set();
     // Refuses an unsafe file, its journal or any write-ahead log sidecar before SQLite opens them, and creates a missing
     // one private: SQLite would create it with the umask's mode. Each file once per store, before its first open.
@@ -116,12 +117,15 @@ export const openSignInStore = async (scope, signal) => {
         return path;
     };
     const statePath = await prepare('state.sqlite');
+    // Writable, so SQLite rolls back a hot journal a killed writer left before the first read. The schema is settled before
+    // anything is written beside the database.
     const db = new DatabaseSync(statePath, { timeout: 0 });
     try {
         await retryBusy(() => {
             assertRollbackJournal(db, statePath, options);
-            migrateSqlite(db, statePath, MIGRATIONS);
+            ensureSchema(db, statePath);
         }, signal);
+        await ensurePrivateDirectory(join(directory, 'attempts'), options);
     }
     catch (error) {
         db.close();
@@ -219,7 +223,7 @@ export const openSignInStore = async (scope, signal) => {
             await ensurePrivateDirectory(folder, options);
             return folder;
         },
-        elect: async (claim, slot, target, signal) => {
+        elect: async (claim, slot, registration, target, signal) => {
             const path = await prepare(`${claim}.owner.lock`);
             const held = { lock: null };
             const tryElect = () => {
@@ -241,7 +245,8 @@ export const openSignInStore = async (scope, signal) => {
                     .object({ next: z.number() })
                     .parse(db.prepare('SELECT COALESCE(MAX(generation), 0) + 1 AS next FROM attempts WHERE claim = ?').get(claim));
                 const id = randomBytes(ATTEMPT_ID_BYTES).toString('base64url');
-                db.prepare(`INSERT INTO attempts (id, claim, generation, slot, target, phase) VALUES (?, ?, ?, ?, ?, 'starting')`).run(id, claim, next, slot, target);
+                db.prepare(`INSERT INTO attempts (id, claim, generation, slot, registration, target, phase)
+            VALUES (?, ?, ?, ?, ?, ?, 'starting')`).run(id, claim, next, slot, registration, target);
                 return { attempt: AttemptRowSchema.parse(findIn(id)), lock };
             };
             try {
@@ -339,15 +344,40 @@ export const openSignInStore = async (scope, signal) => {
                 return findIn(id);
             }, signal);
         },
-        logout: (slot, signal) => transaction(() => {
-            db.prepare(`UPDATE attempts SET phase = 'cancelled', outcome = 'Logged out.'
-            WHERE slot = ? AND phase IN ('starting', 'pending')`).run(slot);
-            return db.prepare('DELETE FROM credentials WHERE slot = ?').run(slot).changes === 1;
+        logout: (slot, registration, isTarget, signal) => transaction(() => {
+            const live = db
+                .prepare(`SELECT * FROM attempts WHERE slot = ? AND phase IN ('starting', 'pending')`)
+                .all(slot)
+                .map((found) => AttemptRowSchema.parse(found));
+            for (const attempt of live.filter((found) => found.registration === registration && isTarget(found.target))) {
+                db.prepare(`UPDATE attempts SET phase = 'cancelled', outcome = 'Logged out.' WHERE id = ?`).run(attempt.id);
+            }
+            const stored = db
+                .prepare(`SELECT attempts.registration AS registration, attempts.target AS target FROM credentials
+              LEFT JOIN attempts ON attempts.id = credentials.attempt AND attempts.slot = credentials.slot
+              WHERE credentials.slot = ?`)
+                .get(slot);
+            if (stored === undefined) {
+                return 'absent';
+            }
+            const owner = z.object({ registration: z.string().nullable(), target: z.string().nullable() }).parse(stored);
+            if (owner.registration !== registration || owner.target === null || !isTarget(owner.target)) {
+                return 'other';
+            }
+            db.prepare('DELETE FROM credentials WHERE slot = ?').run(slot);
+            return 'forgotten';
         }, signal),
         read: (slot, signal) => transaction(() => {
             const found = db.prepare('SELECT value, attempt, version FROM credentials WHERE slot = ?').get(slot);
             return found === undefined ? null : CredentialRowSchema.parse(found);
         }, signal),
+        signedIn: (registration, signal) => transaction(() => db
+            .prepare(`SELECT attempts.target AS target FROM credentials
+                JOIN attempts ON attempts.id = credentials.attempt AND attempts.slot = credentials.slot
+                WHERE attempts.registration = ?
+                ORDER BY credentials.slot`)
+            .all(registration)
+            .map((row) => z.object({ target: z.string() }).parse(row).target), signal),
         replace: (slot, read, value) => transaction(() => db
             .prepare('UPDATE credentials SET value = ?, version = version + 1 WHERE slot = ? AND attempt = ? AND version = ?')
             .run(value, slot, read.attempt, read.version).changes === 1),
@@ -426,4 +456,47 @@ const assertRollbackJournal = (db, path, options) => {
         throw new UnsafePrivateFileError({ path, kind: 'file' }, 'is in write-ahead log mode; the sign-in state runs only in rollback journal mode', options.recovery);
     }
     db.exec('PRAGMA journal_mode = DELETE');
+};
+// What the database holds: this kit's schema, or nothing yet (no tables). Anything else is refused, naming the file and
+// what to do: an earlier kit's schema (1 or 2), a newer kit's, or tables this kit did not make.
+const schemaOf = (db, path) => {
+    const { user_version: version } = z
+        .object({ user_version: z.number() })
+        .parse(db.prepare('PRAGMA user_version').get());
+    const moveAside = () => `Stop every MCP server that uses ${dirname(path)}, move ${path} aside, then sign in again.`;
+    const refused = { path, kind: 'file' };
+    if (version === SCHEMA_VERSION) {
+        return 'current';
+    }
+    if (version > SCHEMA_VERSION) {
+        throw new UnsafePrivateFileError(refused, `holds sign-in state of schema ${version}, from a newer mcp-kit; this kit reads only schema ${SCHEMA_VERSION}`, () => 'Run the newer release of the server that wrote it; this one does not read it.');
+    }
+    if (version > 0) {
+        throw new UnsafePrivateFileError(refused, `holds sign-in state of schema ${version}, from an earlier mcp-kit; this kit reads only schema ${SCHEMA_VERSION} ` +
+            'and does not migrate it', moveAside);
+    }
+    const { tables } = z
+        .object({ tables: z.number() })
+        .parse(db.prepare('SELECT COUNT(*) AS tables FROM sqlite_master').get());
+    if (version < 0 || tables > 0) {
+        throw new UnsafePrivateFileError(refused, 'holds a database this kit did not make', moveAside);
+    }
+    return 'empty';
+};
+// Reads the version and the tables in one snapshot under the write lock, so another process's first start cannot land
+// between them, and creates the schema only in an empty database. A writer of an earlier kit holding its lock delays the
+// refusal until it lets go.
+const ensureSchema = (db, path) => {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+        if (schemaOf(db, path) === 'empty') {
+            db.exec(SCHEMA);
+            db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+        }
+        db.exec('COMMIT');
+    }
+    catch (error) {
+        rollBackOpenTransaction(db);
+        throw error;
+    }
 };

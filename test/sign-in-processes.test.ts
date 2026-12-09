@@ -15,7 +15,7 @@ import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from 'v
 import { sleep } from '../src/format.js'
 import { ownerClient } from '../src/owner-client.js'
 import { GROUP_POLL_MS } from '../src/process-group.js'
-import { createSignIn, type ISignIn, type IStartResult, type NoTarget } from '../src/sign-in.js'
+import { createSignIn, type ISignIn, type IStartResult, NO_TARGET, type NoTarget } from '../src/sign-in.js'
 import { mockOpeningBrowser } from '../src/testing/browsers.js'
 import { boundPort } from '../src/testing/listeners.js'
 import { isProcessRunning } from '../src/testing/process-fixture.js'
@@ -135,6 +135,8 @@ const parentFor = (server: string) => {
     prefix: 'test',
     label: 'test key',
     schema: z.string(),
+    targetSchema: NO_TARGET,
+    targetIdentity: () => '',
     slot: () => 'test',
     acquire: () => Promise.resolve(value),
     verify: (candidate) => Promise.resolve(`identity-${candidate}`),
@@ -238,6 +240,8 @@ describe('[sign-in] Attempts - across processes', () => {
       prefix: 'test',
       label: 'test key',
       schema: z.string(),
+      targetSchema: NO_TARGET,
+      targetIdentity: () => '',
       slot: () => 'test',
       acquire: (_target, ctx) =>
         new Promise((_resolve, reject) => {
@@ -519,6 +523,8 @@ describe('[sign-in] Attempts - across processes', () => {
       prefix: 'test',
       label: 'test grant',
       schema: GrantSchema,
+      targetSchema: NO_TARGET,
+      targetIdentity: () => '',
       slot: () => 'test',
       acquire: async (_target, ctx) => ({ client: await client.forAttempt(ctx), token: 'token-2' }),
       verify: () => Promise.resolve(null),

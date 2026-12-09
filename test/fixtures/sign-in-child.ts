@@ -26,7 +26,7 @@ import { readFile } from 'node:fs/promises'
 
 import { ownerClient } from '../../src/owner-client.js'
 import { KILL_GRACE_MS } from '../../src/process-group.js'
-import { createSignIn, type IAttemptContext, type ISignIn, type NoTarget } from '../../src/sign-in.js'
+import { createSignIn, type IAttemptContext, type ISignIn, NO_TARGET, type NoTarget } from '../../src/sign-in.js'
 import { runSignInCli } from '../../src/sign-in-cli.js'
 import { LOCK_RETRY_MS } from '../../src/sqlite-lock.js'
 import { mockOpeningBrowser, submitSecretPage } from '../../src/testing/browsers.js'
@@ -102,6 +102,8 @@ const signIn = createSignIn<NoTarget, string>({
   prefix: 'test',
   label: 'test key',
   schema: z.string(),
+  targetSchema: NO_TARGET,
+  targetIdentity: () => '',
   slot: () => 'test',
   acquire: (_target, ctx) => (acquires[mode] ?? waitForCommand)(ctx),
   verify: (value) => Promise.resolve(`identity-${value}`),
@@ -131,6 +133,8 @@ const clientSignIn = (): ISignIn<NoTarget, z.infer<typeof ClientGrantSchema>> =>
     prefix: 'test',
     label: 'test grant',
     schema: ClientGrantSchema,
+    targetSchema: NO_TARGET,
+    targetIdentity: () => '',
     slot: () => 'test',
     acquire: async (_target, ctx) => ({ client: await client.forAttempt(ctx), token: 'token-1' }),
     verify: (grant) => Promise.resolve(`identity-${grant.client.clientId}`),

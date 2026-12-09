@@ -194,10 +194,19 @@ const requestToken = (client, grant, { timeoutMs, signal }) => fetchWithDeadline
 }, { label: 'Google token request', timeoutMs, signal }, async (response) => {
     if (!response.ok) {
         const error = TokenErrorSchema.safeParse(await readErrorJson(response));
-        const isInvalidGrant = response.status === 400 && error.success && error.data.error === 'invalid_grant';
-        throw new PublicToolError(isInvalidGrant
-            ? 'Google authorization expired or was revoked (invalid_grant).'
-            : `Google token request failed (${response.status}${error.success ? ` ${error.data.error}` : ''})`, isInvalidGrant ? 'AUTH_INVALID' : 'EXTERNAL_API_ERROR');
+        const code = error.success ? error.data.error : null;
+        const isInvalidGrant = response.status === 400 && code === 'invalid_grant';
+        // RFC 6749 section 5.2 answers invalid_client with 400 or 401: a client error is a refusal of the client itself,
+        // which no retry repairs; a server error carrying it stays inconclusive.
+        const isInvalidClient = response.status >= 400 && response.status < 500 && code === 'invalid_client';
+        if (isInvalidGrant) {
+            throw new PublicToolError('Google authorization expired or was revoked (invalid_grant).', 'AUTH_INVALID');
+        }
+        if (isInvalidClient) {
+            throw new PublicToolError('Google refused the OAuth client used for this request (invalid_client). Sign in again, with ' +
+                'replaceClient true if the configured shared client itself needs correcting.', 'AUTH_INVALID');
+        }
+        throw new PublicToolError(`Google token request failed (${response.status}${code === null ? '' : ` ${code}`})`, 'EXTERNAL_API_ERROR');
     }
     // Parsed here, so a parser's message, which can quote the body, never leaves.
     try {

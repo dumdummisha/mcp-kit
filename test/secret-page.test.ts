@@ -13,7 +13,14 @@ import { afterAll, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { PublicToolError } from '../src/errors.js'
 import { maxSecretBytes, SEAL_SOURCE, secretFields, secretPage } from '../src/secret-page.js'
-import { createSignIn, type ISignIn, type IStoredSignIn, type NoTarget, storedSignIn } from '../src/sign-in.js'
+import {
+  createSignIn,
+  type ISignIn,
+  type IStoredSignIn,
+  NO_TARGET,
+  type NoTarget,
+  storedSignIn,
+} from '../src/sign-in.js'
 import { mockOpeningBrowser, readSecretPage, submitSecretPage } from '../src/testing/browsers.js'
 import { boundPort } from '../src/testing/listeners.js'
 
@@ -450,6 +457,8 @@ const harvestSignIn = (check: (value: string) => unknown): ISignIn<NoTarget, Har
     prefix: 'harvest',
     label: 'Harvest sign-in',
     schema: HarvestKeySchema,
+    targetSchema: NO_TARGET,
+    targetIdentity: () => '',
     slot: () => 'token',
     acquire: (_target, ctx) =>
       secretFields({

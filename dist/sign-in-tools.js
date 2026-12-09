@@ -123,8 +123,9 @@ export const registerSignInTools = (server, signIn, target) => {
     if (logout !== undefined) {
         server.registerTool(`${prefix}_logout`, {
             title: `Log out: ${label}`,
-            description: `Forget the stored ${label} for the target on this machine and cancel its attempt in flight. It does not ` +
-                'revoke the grant at the provider; the result says where the human does that.',
+            description: `Forget the stored ${label} for the target on this machine and cancel its attempt in flight, only when they ` +
+                "are this target's (notSignedIn says when another target's are stored). It does not revoke the grant at the " +
+                'provider; the result says where the human does that.',
             inputSchema: target,
             annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
         }, fitted(serverInfo, tooLarge, async (args, ctx) => textResult(await logout(args, ctx.mcpReq.signal))));

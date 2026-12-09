@@ -140,6 +140,14 @@ export interface ISignInOptions<TTarget, TCredential> {
   // stripped key), so what is stored is what every read returns; null when the credential lives outside the kit (an
   // external CLI's cache): the attempt records its phase only, and there is no logout (no revoke).
   readonly schema: z.ZodType<TCredential> | null
+  // The target as the sign-in stores and lists it: the login's parsed target (an output shape, never an input transform),
+  // whose JSON must read back through this schema unchanged; start refuses any other. NO_TARGET for a sign-in without
+  // targets.
+  readonly targetSchema: z.ZodType<TTarget>
+  // The target's public identity, which logout compares to tell whose a stored credential or a live attempt is: the
+  // normalized address for email, the account id for Slack. Fields outside it (a provider the first login took) do not
+  // count. No default: every registration states it.
+  readonly targetIdentity: (target: TTarget) => string
   // The credential's slot for a target, for example "site-acme".
   readonly slot: (target: TTarget) => string
   // What an attempt for the target claims, when targets share it (a fixed callback port); the slot otherwise.
@@ -173,9 +181,18 @@ export interface ISignIn<TTarget, TCredential> {
   // attempt of the claim starts while that group exists. Neither establishes what an external program left in its own
   // cache (a CLI killed mid-write can leave it unreadable), which the kit neither checks nor restores.
   readonly cancel: (attemptId: string, signal: AbortSignal) => Promise<IAttemptView>
+  // Forgets the target's credential and cancels its attempt in flight, both only when they are this target's (by
+  // targetIdentity): with several targets on one slot, another target's are left as they are and `notSignedIn` says so.
   readonly logout:
-    | ((target: TTarget, signal: AbortSignal) => Promise<{ readonly forgotten: boolean; readonly revoke: string }>)
+    | ((
+        target: TTarget,
+        signal: AbortSignal
+      ) => Promise<{ readonly forgotten: boolean; readonly revoke: string; readonly notSignedIn?: string }>)
     | undefined
+  // The targets of this sign-in (its prefix) holding a stored credential, read through its target schema, ordered by
+  // slot, from local state alone and with nothing of the credentials; none for a sign-in that keeps no credential
+  // (schema null). A logout removes its target.
+  readonly signedInTargets: (signal: AbortSignal) => Promise<TTarget[]>
   // The stored credential, read on every call so a new sign-in takes effect at once. Throws the sign-in error when none
   // is stored.
   readonly credential: (target: TTarget, signal: AbortSignal) => Promise<TCredential>
@@ -273,6 +290,8 @@ export const createSignIn = <TTarget, TCredential>({
   label,
   scope,
   schema,
+  targetSchema,
+  targetIdentity,
   slot: slotOf,
   claim: claimOf = slotOf,
   acquire,
@@ -509,6 +528,25 @@ export const createSignIn = <TTarget, TCredential>({
     return isPublic ? error : new PublicToolError(`Refreshing the ${label} failed (${code}).`, code)
   }
 
+  // The target's JSON as the attempt records it, checked to read back through the target schema as the very target.
+  const storedTarget = (target: TTarget): string => {
+    try {
+      const json = JSON.stringify(target)
+      const stored: unknown = JSON.parse(json)
+      const read = targetSchema.safeParse(stored)
+
+      // The target itself must come back: a Date or a class instance would come back as something else, a field the
+      // schema drops not at all.
+      if (read.success && isDeepStrictEqual(read.data, target)) {
+        return json
+      }
+    } catch {
+      // Not JSON at all: refused below like any other shape.
+    }
+
+    throw new ToolError(`The ${label} target does not have the shape the sign-in stores.`, 'VALIDATION_ERROR')
+  }
+
   const parse = (target: TTarget, value: string, shape: z.ZodType<TCredential>): TCredential => {
     try {
       return shape.parse(JSON.parse(value))
@@ -545,17 +583,17 @@ export const createSignIn = <TTarget, TCredential>({
     signal: AbortSignal,
     replaceClient: boolean
   ): Promise<IStartResult> => {
+    // Checked first, so a refused target holds nothing.
+    const json = storedTarget(target)
     const { slot, claim } = names(target)
 
     // Subscribed before the attempt exists, so no cancel of it goes unseen; a failure here leaves no attempt behind.
     const subscription = await subscribe(state, whileOpen(signal))
 
-    const elected = await state
-      .elect(claim, slot, JSON.stringify(target), whileOpen(signal))
-      .catch((error: unknown) => {
-        subscription.release()
-        throw error
-      })
+    const elected = await state.elect(claim, slot, prefix, json, whileOpen(signal)).catch((error: unknown) => {
+      subscription.release()
+      throw error
+    })
 
     if ('holder' in elected) {
       subscription.release()
@@ -816,11 +854,48 @@ export const createSignIn = <TTarget, TCredential>({
         ? undefined
         : (target, signal) =>
             admit(target, signal, async (state) => {
-              const forgotten = await state.logout(names(target).slot, whileOpen(signal))
+              const identity = targetIdentity(target)
+
+              const isTarget = (json: string): boolean => {
+                try {
+                  const read = targetSchema.safeParse(JSON.parse(json))
+
+                  return read.success && targetIdentity(read.data) === identity
+                } catch {
+                  return false
+                }
+              }
+
+              const ended = await state.logout(names(target).slot, prefix, isTarget, whileOpen(signal))
               checkOwned(state)
 
-              return { forgotten, revoke: revoke(target) }
+              return ended === 'other'
+                ? {
+                    forgotten: false,
+                    revoke: revoke(target),
+                    notSignedIn: `Not signed in as this target: the stored ${label} is another target's, so nothing was forgotten.`,
+                  }
+                : { forgotten: ended === 'forgotten', revoke: revoke(target) }
             }),
+    signedInTargets: (signal) =>
+      admit(undefined, signal, async (state) => {
+        if (schema === null) {
+          return []
+        }
+
+        return (await state.signedIn(prefix, whileOpen(signal))).map((json) => {
+          const read = targetSchema.safeParse(JSON.parse(json))
+
+          if (!read.success) {
+            throw new ToolError(
+              `A stored ${label} target does not have the shape the sign-in stores.`,
+              'INTERNAL_ERROR'
+            )
+          }
+
+          return read.data
+        })
+      }),
     credential: (target, signal) => admit(target, signal, (state) => credentialIn(state, target, signal)),
     update: (target, refresh, signal) =>
       admit(target, signal, async (state) => {
@@ -906,6 +981,9 @@ export const storedSignIn = ({
     prefix,
     label,
     schema: z.string(),
+    targetSchema: NO_TARGET,
+    // Its one target has one identity.
+    targetIdentity: () => '',
     slot: () => slot,
     acquire: (_target, ctx) => acquire(ctx),
     verify: (secret, _target, signal) => verify(secret, signal),

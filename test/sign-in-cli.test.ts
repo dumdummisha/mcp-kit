@@ -11,6 +11,7 @@ import {
   createSignIn,
   type IAttemptContext,
   type ISignIn,
+  NO_TARGET,
   type NoTarget,
 } from '../src/sign-in.js'
 import { sleep } from '../src/format.js'
@@ -85,6 +86,8 @@ const cliSignIn = async ({ openExit = '0', skipBrowser = '', script = FAKE_CLI }
     prefix: 'aws_session',
     label: 'AWS SSO sign-in',
     schema: null,
+    targetSchema: NO_TARGET,
+    targetIdentity: () => '',
     slot: () => 'portal',
     acquire: async (_target, ctx) => {
       await runSignInCli(ctx, {

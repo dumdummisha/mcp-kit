@@ -15,7 +15,7 @@ import {
   refreshGoogleToken,
   signInWithGoogle,
 } from '../src/google-oauth.js'
-import { createSignIn, type ISignIn, type NoTarget } from '../src/sign-in.js'
+import { createSignIn, type ISignIn, NO_TARGET, type NoTarget } from '../src/sign-in.js'
 import { mockGoogleBrowser } from '../src/testing/browsers.js'
 
 const { home } = vi.hoisted(() => ({ home: { path: '' } }))
@@ -73,6 +73,8 @@ const googleSignIn = (address?: string): ISignIn<NoTarget, IGoogleGrant> => {
     prefix: 'workspace',
     label: 'Google sign-in',
     schema: GoogleGrantSchema,
+    targetSchema: NO_TARGET,
+    targetIdentity: () => '',
     slot: () => 'google',
     acquire: (_target, ctx) =>
       signInWithGoogle(ctx, {
@@ -308,7 +310,7 @@ describe('[google-oauth] refreshGoogleToken', () => {
     expect((await signIn.credential({}, UNCANCELLED)).access).toBe('test-access')
   })
 
-  it.for(['invalid_client', 'invalid_request', 'redirect_uri_mismatch', 'private-reflected-secret'])(
+  it.for(['invalid_request', 'redirect_uri_mismatch', 'private-reflected-secret'])(
     'should show only an allowed token error code for %s',
     async (error) => {
       // Arrange
@@ -359,6 +361,53 @@ describe('[google-oauth] refreshGoogleToken', () => {
 
     // Assert
     await expect(refreshed).rejects.toMatchObject({ code: 'EXTERNAL_API_ERROR', message })
+  })
+
+  it.for([400, 401])(
+    'should read invalid_client on HTTP %i as a refused client, naming the login and replaceClient',
+    async (status) => {
+      // Arrange - the stored token has expired, so the live check refreshes it too
+      const signIn = await signedIn()
+      await signIn.update({}, (grant) => Promise.resolve({ ...grant, expires: 0 }), UNCANCELLED)
+      const refused = (): Response => Response.json({ error: 'invalid_client' }, { status })
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(refused()).mockResolvedValueOnce(refused())
+
+      // Act
+      const refreshed = refreshGoogleToken(signIn, {}, refreshing(LONGER_THAN_ISSUED_MS), UNCANCELLED)
+      await expect(refreshed).rejects.toMatchObject({ code: 'AUTH_INVALID' })
+      const checked = await signIn.status({}, { checkCredential: true }, UNCANCELLED)
+
+      // Assert
+      const problem =
+        'Google refused the OAuth client used for this request (invalid_client). Sign in again, with replaceClient ' +
+        'true if the configured shared client itself needs correcting.'
+
+      await expect(refreshed).rejects.toThrow(`${problem} STOP`)
+      await expect(refreshed).rejects.toThrow(/call workspace_login;/u)
+      expect(checked.credential).toStrictEqual({ state: 'refused', detail: problem })
+    }
+  )
+
+  it.for([
+    ['a server error carrying invalid_client', () => Response.json({ error: 'invalid_client' }, { status: 503 })],
+    [
+      'a failed connection',
+      () => {
+        throw new TypeError('fetch failed')
+      },
+    ],
+  ] as const)('should keep %s inconclusive, the stored grant kept', async ([, answer]) => {
+    // Arrange - the stored token has expired, so the live check asks the token endpoint
+    const signIn = await signedIn()
+    await signIn.update({}, (grant) => Promise.resolve({ ...grant, expires: 0 }), UNCANCELLED)
+    vi.spyOn(globalThis, 'fetch').mockImplementation(() => Promise.resolve().then(answer))
+
+    // Act
+    const checked = await signIn.status({}, { checkCredential: true }, UNCANCELLED)
+
+    // Assert
+    expect(checked.credential?.state).toBe('unknown')
+    expect((await signIn.credential({}, UNCANCELLED)).access).toBe('test-access')
   })
 
   it('should report an outage of the identity check as unknown, not as a refusal', async () => {
