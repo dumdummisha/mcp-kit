@@ -211,9 +211,11 @@ const stateOf = async (path, wanted, name, links) => {
     return { type: 'taken', found: text === undefined ? entryKind(stats) : `a link to ${text}` };
 };
 // Whether the record gives this package the link at the path with exactly this text. A recorded path spelled
-// differently counts when it is the very same link, as on a case-insensitive volume after a case-only rename.
+// differently counts only in the same current folder and when it is the very same link, as on a case-insensitive volume
+// after a case-only rename; a recorded path in another folder never counts, since that folder may now lead elsewhere.
 const isRecorded = async (path, stats, text, name, links) => {
-    for (const link of links.filter((recorded) => recorded.package === name && recorded.text === text)) {
+    const candidates = links.filter((recorded) => recorded.package === name && recorded.text === text && dirname(recorded.path) === dirname(path));
+    for (const link of candidates) {
         const recorded = link.path === path ? stats : await ifPresent(lstat(link.path));
         if (recorded?.ino === stats.ino && recorded.dev === stats.dev) {
             return true;

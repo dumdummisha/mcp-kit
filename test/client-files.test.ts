@@ -475,6 +475,43 @@ describe('[client-files] syncClientFiles - linking a package into the clients', 
     expect(await readFile(join(folder, 'state', 'client-links.json'), 'utf8')).toBe('{"links":[]}')
   })
 
+  it('should not take a link in a folder that now resolves elsewhere for its own, even with its recorded text', async () => {
+    // Arrange - ~/.claude/commands becomes a link to a dotfiles folder holding the owner's link to the old checkout,
+    // then the checkout moves
+    const folder = await temporaryFolder()
+    const home = join(folder, 'home')
+    const before = await makePackage(folder, 'pkg', { commands: ['ship'] })
+    await syncClientFiles(contextFor(folder, before))
+    const dotfiles = join(folder, 'dotfiles', 'commands')
+    await rm(join(home, '.claude', 'commands'), { recursive: true })
+    await mkdir(dotfiles, { recursive: true })
+    await symlink(join(before, 'commands', 'ship.md'), join(dotfiles, 'ship.md'))
+    await symlink(dotfiles, join(home, '.claude', 'commands'))
+    await mkdir(join(folder, 'moved'))
+    const after = join(folder, 'moved', 'pkg')
+    await rename(before, after)
+
+    // Act
+    const result = await syncClientFiles(contextFor(folder, after))
+
+    // Assert - a conflict, the owner's link kept, and no replacement in the OpenCode folder either
+    expect(result).toStrictEqual({
+      ...NO_CHANGE,
+      conflicts: [
+        {
+          path: join(dotfiles, 'ship.md'),
+          found: `a link to ${join(before, 'commands', 'ship.md')}`,
+          wanted: join(after, 'commands', 'ship.md'),
+        },
+      ],
+    })
+
+    expect(await readlink(join(dotfiles, 'ship.md'))).toBe(join(before, 'commands', 'ship.md'))
+    expect(await readlink(join(home, '.config', 'opencode', 'commands', 'ship.md'))).toBe(
+      join(before, 'commands', 'ship.md')
+    )
+  })
+
   it('should log a conflict it found before a later read of the same name fails', async () => {
     // Arrange - a hand-made skill folder in ~/.claude/skills, and ~/.agents/skills that cannot be searched
     const folder = await temporaryFolder()
