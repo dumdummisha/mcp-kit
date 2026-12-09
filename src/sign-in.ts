@@ -120,10 +120,10 @@ export interface IAttemptContext {
   readonly recordProcessGroup: (group: number) => Promise<void>
   // The login asked to set up a new OAuth client of the owner's (IOwnerClient.forAttempt reads it).
   readonly replaceClient: boolean
-  // Registers a write that runs once the candidate is verified, before the credential is committed, such as storing the
-  // OAuth client the attempt set up: it never runs for an attempt that ended first, and its throw ends the attempt,
-  // committing nothing.
-  readonly afterVerify: (write: (signal: AbortSignal) => Promise<void>) => void
+  // Registers a write that runs only once the attempt's credential is committed, such as publishing the OAuth client the
+  // attempt set up to the store other sign-ins start from. It is no part of the sign-in: a failure is logged, and a
+  // process that dies before it runs leaves the committed credential as it is.
+  readonly afterCommit: (write: () => Promise<void>) => void
 }
 
 export interface ISignInOptions<TTarget, TCredential> {
@@ -152,8 +152,8 @@ export interface ISignInOptions<TTarget, TCredential> {
   readonly check: (target: TTarget, signal: AbortSignal) => Promise<string | null>
   // Where the human revokes the grant at the provider. A sign-in with a local grant to forget gets a logout.
   readonly revoke?: (target: TTarget) => string
-  // The owner's OAuth client its acquire step sets up through IOwnerClient.forAttempt: the login tool then takes
-  // replaceClient, and the sign-in's close closes the client.
+  // The owner's OAuth client its acquire step starts from (IOwnerClient.forAttempt): the login tool then takes
+  // replaceClient, and the sign-in's close closes the client. The credential carries the client it was issued with.
   readonly client?: IOwnerClient<unknown>
 }
 
@@ -578,7 +578,7 @@ export const createSignIn = <TTarget, TCredential>({
     }
 
     const controller = new AbortController()
-    const afterVerify: ((signal: AbortSignal) => Promise<void>)[] = []
+    const afterCommit: (() => Promise<void>)[] = []
     let attemptFolder = ''
     let report = (_view: IAttemptView): void => undefined
     let fail = (_error: unknown): void => undefined
@@ -636,7 +636,7 @@ export const createSignIn = <TTarget, TCredential>({
         report(shown)
       },
       replaceClient,
-      afterVerify: (write) => void afterVerify.push(write),
+      afterCommit: (write) => void afterCommit.push(write),
     }
 
     const done = (async () => {
@@ -647,12 +647,6 @@ export const createSignIn = <TTarget, TCredential>({
         const candidate = await acquire(target, ctx)
         const value = schema === null ? null : serialize(candidate, schema)
         const identity = await verify(candidate, target, controller.signal)
-
-        for (const write of afterVerify) {
-          controller.signal.throwIfAborted()
-          await write(controller.signal)
-        }
-
         end = { phase: 'signed_in', value, identity }
       } catch (error) {
         end = ending(error, controller.signal)
@@ -668,14 +662,21 @@ export const createSignIn = <TTarget, TCredential>({
       // the attempt was ended locally (a cancel, a shutdown, a lost watch) is decided inside the write's transaction, so a
       // success queued before the end began still commits nothing once it has.
       const decided = end
-      await state.finish(
+
+      const isCommitted = await state.finish(
         attempt,
         () => (decided.phase === 'signed_in' && controller.signal.aborted ? ending(null, controller.signal) : decided),
         lock
       )
+
       owned.delete(attempt.id)
       subscription.release()
       report(await view(state, (await state.find(attempt.id)) ?? attempt))
+
+      // After the commit, whatever the attempt's signal says since: close waits for these through `done`.
+      for (const write of isCommitted ? afterCommit : []) {
+        await write().catch((error: unknown) => logger.warn('A write after a sign-in commit failed', error))
+      }
     })().catch((error: unknown) => {
       lock.release()
       owned.delete(attempt.id)

@@ -47,7 +47,7 @@ export interface IAttemptContext {
     readonly pending: (approve: string, signal?: AbortSignal) => Promise<void>;
     readonly recordProcessGroup: (group: number) => Promise<void>;
     readonly replaceClient: boolean;
-    readonly afterVerify: (write: (signal: AbortSignal) => Promise<void>) => void;
+    readonly afterCommit: (write: () => Promise<void>) => void;
 }
 export interface ISignInOptions<TTarget, TCredential> {
     readonly serverInfo: IServerInfo;

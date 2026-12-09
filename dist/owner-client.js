@@ -5,11 +5,13 @@ import { secretFields } from './secret-page.js';
 import { assertSignInName, openSignInStore } from './sign-in-store.js';
 // The OAuth client the owner registers with a provider (a Google Desktop client, an Atlassian 3LO app), kept in the
 // sign-in state of a scope: ~/.<scope>/sign-in/, the server's own or a namespace several servers name to share one
-// client, each keeping its own grant bound to the client id. A sign-in's acquire step gets it through `forAttempt`:
-// with none stored, or when the login asked to replace it, the sealed page asks the owner for a new one, which is staged
-// and stored only once the attempt has signed in with it (consent, exchange and the identity check passed), and only
-// over what was stored when the page opened: of two servers setting one up at once, one stores its client and the
-// other fails, storing nothing. A failed attempt never replaces a working client.
+// client. It is only the client a new sign-in starts with: every grant carries the client it was issued with, in its
+// own server's credential store, and refreshes with that one. A sign-in's acquire step gets it through `forAttempt`:
+// with none stored, or when the login asked to replace it, the sealed page asks the owner for a new one. That one is
+// published only after the attempt's credential is committed (IAttemptContext.afterCommit), and only over what was
+// stored when the page opened: a first setup inserts only when none is stored, a replacement only over the version it
+// started from. A failed attempt publishes nothing; losing the publication race, or dying before it, leaves the
+// committed grant working with its own client and at worst has the next server's sign-in ask for a client again.
 // The credential slot of the client in its scope's state.
 const SLOT = 'oauth-client';
 export const ownerClient = ({ scope, label, schema, consolePage, redirectUri, details = [], fields, read, }) => {
@@ -51,17 +53,6 @@ export const ownerClient = ({ scope, label, schema, consolePage, redirectUri, de
     return {
         label,
         scope,
-        current: (signIn, target, signal) => admit(async (state) => {
-            const stored = await state.read(SLOT, signal);
-            if (stored === null) {
-                throw signIn.required('AUTH_MISSING', target, `No ${label} is set up; the login sets one up.`);
-            }
-            const client = parse(stored.value);
-            if (client === null) {
-                throw signIn.required('AUTH_INVALID', target, unreadable);
-            }
-            return client;
-        }),
         // Only its reads and writes are the client's work, which close waits for; the page waits for the human under the
         // attempt's own signal, which the sign-in's close ends.
         forAttempt: async (ctx) => {
@@ -73,7 +64,12 @@ export const ownerClient = ({ scope, label, schema, consolePage, redirectUri, de
                 }
                 return client;
             }
-            const replacing = stored === null ? [] : [`This replaces the ${label} set up before, once the sign-in with the new one works.`];
+            const replacing = stored === null
+                ? []
+                : [
+                    `This replaces the ${label} set up before, once the sign-in with the new one works. A server signed in ` +
+                        'with the old one keeps it until it signs in again.',
+                ];
             const values = await secretFields({
                 title: label,
                 issuerPage: consolePage,
@@ -84,15 +80,10 @@ export const ownerClient = ({ scope, label, schema, consolePage, redirectUri, de
             })(ctx);
             const candidate = read(values);
             const json = serialize(candidate);
-            ctx.afterVerify((signal) => admit(async (state) => {
-                if (await state.put(SLOT, stored, json, ctx.attemptId, signal)) {
-                    return;
-                }
-                // Another sign-in stored a client first: the same one is no conflict.
-                const now = await state.read(SLOT, signal);
-                if (now === null || !isDeepStrictEqual(JSON.parse(now.value), JSON.parse(json))) {
-                    throw new PublicToolError(`Another sign-in set up a ${label} while this one did, so this one stored nothing; call the login ` +
-                        'again to sign in with the one set up.', 'ABORTED');
+            ctx.afterCommit(() => admit(async (state) => {
+                if (!(await state.put(SLOT, stored, json, ctx.attemptId))) {
+                    throw new PublicToolError(`Another sign-in published a ${label} first, so this one was not published; this sign-in keeps the ` +
+                        'client it was issued with.', 'ABORTED');
                 }
             }));
             return candidate;

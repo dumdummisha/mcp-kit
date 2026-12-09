@@ -50,14 +50,15 @@ const TokenErrorSchema = z.object({
   ]),
 })
 
-// A Google sign-in as a sign-in stores it: bound to the OAuth client that made it and the account it signed in.
+// A Google sign-in as a sign-in stores it, in its server's own private credential store and never in a result: the
+// account it signed in and the OAuth client it was issued with, which every refresh of it uses.
 export const GoogleGrantSchema = z.object({
   access: z.string(),
   refresh: z.string(),
   expires: z.number(),
   scopes: z.array(z.string()),
   email: z.string(),
-  clientId: z.string(),
+  client: GoogleClientSchema,
 })
 
 export type IGoogleGrant = z.infer<typeof GoogleGrantSchema>
@@ -94,7 +95,7 @@ export const exchangeGoogleCode = async (
   redirectUri: string,
   verifier: string,
   request: ITokenRequest
-): Promise<Omit<IGoogleGrant, 'clientId'>> => {
+): Promise<Omit<IGoogleGrant, 'client'>> => {
   const issued = CodeTokenResponseSchema.safeParse(
     await requestToken(
       client,
@@ -181,8 +182,9 @@ export const googleOwnerClient = (scope: string): IOwnerClient<IGoogleClient> =>
     schema: GoogleClientSchema,
     consolePage: GOOGLE_CLIENT_CONSOLE,
     details: [
-      'Create a client of application type Desktop app; it needs no redirect URI. Then paste its client ID and ' +
-        'client secret, or choose the JSON file the console downloads for it.',
+      'Create a client of application type Desktop app. No redirect URI needs to be registered for a Desktop app; the ' +
+        'sign-in returns to this computer on a temporary loopback port. Then paste its client ID and client secret, ' +
+        'or choose the JSON file the console downloads for it.',
     ],
     fields: [
       { name: 'clientId', label: 'Client ID', kind: 'line', isOptional: true, check: assertGoogleClientId },
@@ -242,52 +244,39 @@ export const signInWithGoogle = async (
     )
   }
 
-  return { ...issued, clientId: client.clientId }
+  return { ...issued, client }
 }
 
 export interface IGoogleRefreshOptions extends Omit<ITokenRequest, 'signal'> {
-  readonly client: IGoogleClient
   // How long the returned access token must still last: the caller's request deadline, so it outlives the request.
   readonly validForMs: number
 }
 
-// The stored grant with an access token that lasts at least validForMs, refreshed through the sign-in's serialized
-// update when it does not. The client binding is checked on the grant actually used, the one read under the update lock
-// and the one returned, since a new sign-in can replace the grant between them. A refreshed grant (its access token,
-// expiry, scopes, and a replacement refresh token when Google sends one) is saved before the lifetime is checked, so a
-// rotation is kept even when the token is too short for this request.
+// The stored grant with an access token that lasts at least validForMs, refreshed with the grant's own client through
+// the sign-in's serialized update when it does not. A refreshed grant (its access token, expiry, scopes, and a
+// replacement refresh token when Google sends one) is saved before the lifetime is checked, so a rotation is kept even
+// when the token is too short for this request.
 export const refreshGoogleToken = async <TTarget>(
   signIn: ISignIn<TTarget, IGoogleGrant>,
   target: TTarget,
-  { client, validForMs, timeoutMs }: IGoogleRefreshOptions,
+  { validForMs, timeoutMs }: IGoogleRefreshOptions,
   signal: AbortSignal
 ): Promise<IGoogleGrant> => {
   const lasts = (grant: IGoogleGrant): boolean => grant.expires - Date.now() >= validForMs
-
-  const bound = (grant: IGoogleGrant): IGoogleGrant => {
-    if (grant.clientId !== client.clientId) {
-      throw signIn.required('AUTH_INVALID', target, 'The Google sign-in was made with another OAuth client.')
-    }
-
-    return grant
-  }
-
-  const stored = bound(await signIn.credential(target, signal))
+  const stored = await signIn.credential(target, signal)
 
   if (lasts(stored)) {
     return stored
   }
 
   // The update turns a refusal into the sign-in error and keeps any other text private unless it is public.
-  const refreshed = bound(
-    await signIn.update(
-      target,
-      async (current) =>
-        lasts(bound(current))
-          ? current
-          : { ...current, ...(await requestRefresh(current.refresh, client, { timeoutMs })) },
-      signal
-    )
+  const refreshed = await signIn.update(
+    target,
+    async (current) =>
+      lasts(current)
+        ? current
+        : { ...current, ...(await requestRefresh(current.refresh, current.client, { timeoutMs })) },
+    signal
   )
 
   if (!lasts(refreshed)) {

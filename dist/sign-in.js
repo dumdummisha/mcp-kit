@@ -276,7 +276,7 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
             return { outcome: 'started', attempt: await view(state, (await state.find(attempt.id)) ?? attempt) };
         }
         const controller = new AbortController();
-        const afterVerify = [];
+        const afterCommit = [];
         let attemptFolder = '';
         let report = (_view) => undefined;
         let fail = (_error) => undefined;
@@ -323,7 +323,7 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
                 report(shown);
             },
             replaceClient,
-            afterVerify: (write) => void afterVerify.push(write),
+            afterCommit: (write) => void afterCommit.push(write),
         };
         const done = (async () => {
             let end;
@@ -332,10 +332,6 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
                 const candidate = await acquire(target, ctx);
                 const value = schema === null ? null : serialize(candidate, schema);
                 const identity = await verify(candidate, target, controller.signal);
-                for (const write of afterVerify) {
-                    controller.signal.throwIfAborted();
-                    await write(controller.signal);
-                }
                 end = { phase: 'signed_in', value, identity };
             }
             catch (error) {
@@ -348,10 +344,14 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
             // the attempt was ended locally (a cancel, a shutdown, a lost watch) is decided inside the write's transaction, so a
             // success queued before the end began still commits nothing once it has.
             const decided = end;
-            await state.finish(attempt, () => (decided.phase === 'signed_in' && controller.signal.aborted ? ending(null, controller.signal) : decided), lock);
+            const isCommitted = await state.finish(attempt, () => (decided.phase === 'signed_in' && controller.signal.aborted ? ending(null, controller.signal) : decided), lock);
             owned.delete(attempt.id);
             subscription.release();
             report(await view(state, (await state.find(attempt.id)) ?? attempt));
+            // After the commit, whatever the attempt's signal says since: close waits for these through `done`.
+            for (const write of isCommitted ? afterCommit : []) {
+                await write().catch((error) => logger.warn('A write after a sign-in commit failed', error));
+            }
         })().catch((error) => {
             lock.release();
             owned.delete(attempt.id);

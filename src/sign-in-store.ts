@@ -147,8 +147,8 @@ export interface ISignInStore {
   readonly recordProcessGroup: (attempt: IAttempt, group: number) => Promise<boolean>
   readonly settle: (attempt: IAttempt, phase: StoredPhase, outcome: string) => Promise<boolean>
   // Records the end, fenced, storing the credential beside the attempt that made it, and releases the owner lock in the
-  // same transaction.
-  readonly finish: (attempt: IAttempt, end: AttemptEnd | (() => AttemptEnd), lock: ILock) => Promise<void>
+  // same transaction: true when it recorded the attempt as signed in.
+  readonly finish: (attempt: IAttempt, end: AttemptEnd | (() => AttemptEnd), lock: ILock) => Promise<boolean>
   // Cancels a live attempt whose owner still holds the claim; one whose owner died reads as interrupted instead.
   readonly cancel: (id: string, outcome: string, signal: AbortSignal) => Promise<IAttempt | null>
   // Forgets the slot's credential and cancels its live attempt in one transaction; true when a credential was stored.
@@ -164,7 +164,7 @@ export interface ISignInStore {
     read: IStoredCredential | null,
     value: string,
     attempt: string,
-    signal: AbortSignal
+    signal?: AbortSignal
   ) => Promise<boolean>
   // The update lock of a slot, waiting while another holds it until the signal aborts.
   readonly updateLock: (slot: string, signal: AbortSignal) => Promise<ILock>
@@ -454,7 +454,7 @@ export const openSignInStore = async (scope: string, signal: AbortSignal): Promi
       transaction(() => fenced(attempt, 'phase = :phase, outcome = :outcome', { phase, outcome })),
     finish: async (attempt, decide, lock) => {
       try {
-        await transaction(() => {
+        return await transaction(() => {
           // Decided here, inside the transaction, when the owner passes a decision.
           const end = typeof decide === 'function' ? decide() : decide
 
@@ -479,9 +479,15 @@ export const openSignInStore = async (scope: string, signal: AbortSignal): Promi
                     version = credentials.version + 1`
               ).run(attempt.slot, end.value, attempt.id)
             }
+
+            lock.release()
+
+            return true
           }
 
           lock.release()
+
+          return false
         })
       } finally {
         lock.release()

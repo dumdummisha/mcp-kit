@@ -5,16 +5,18 @@ import { z } from 'zod'
 import { PublicToolError, ToolError } from './errors.js'
 import { loadOnce } from './load-once.js'
 import { type ISecretField, secretFields } from './secret-page.js'
-import { type IAttemptContext, type ISignIn } from './sign-in.js'
+import { type IAttemptContext } from './sign-in.js'
 import { assertSignInName, type ISignInStore, openSignInStore } from './sign-in-store.js'
 
 // The OAuth client the owner registers with a provider (a Google Desktop client, an Atlassian 3LO app), kept in the
 // sign-in state of a scope: ~/.<scope>/sign-in/, the server's own or a namespace several servers name to share one
-// client, each keeping its own grant bound to the client id. A sign-in's acquire step gets it through `forAttempt`:
-// with none stored, or when the login asked to replace it, the sealed page asks the owner for a new one, which is staged
-// and stored only once the attempt has signed in with it (consent, exchange and the identity check passed), and only
-// over what was stored when the page opened: of two servers setting one up at once, one stores its client and the
-// other fails, storing nothing. A failed attempt never replaces a working client.
+// client. It is only the client a new sign-in starts with: every grant carries the client it was issued with, in its
+// own server's credential store, and refreshes with that one. A sign-in's acquire step gets it through `forAttempt`:
+// with none stored, or when the login asked to replace it, the sealed page asks the owner for a new one. That one is
+// published only after the attempt's credential is committed (IAttemptContext.afterCommit), and only over what was
+// stored when the page opened: a first setup inserts only when none is stored, a replacement only over the version it
+// started from. A failed attempt publishes nothing; losing the publication race, or dying before it, leaves the
+// committed grant working with its own client and at worst has the next server's sign-in ask for a client again.
 
 // The credential slot of the client in its scope's state.
 const SLOT = 'oauth-client'
@@ -41,14 +43,9 @@ export interface IOwnerClientOptions<TClient extends { readonly clientId: string
 export interface IOwnerClient<TClient> {
   readonly label: string
   readonly scope: string
-  // The stored client, for API code that refreshes a grant; the sign-in's error naming its login when none is stored.
-  readonly current: <TTarget>(
-    signIn: Pick<ISignIn<TTarget, unknown>, 'required'>,
-    target: TTarget,
-    signal: AbortSignal
-  ) => Promise<TClient>
-  // For an attempt's acquire step: the stored client, or, when none is stored or the login asked to replace it, a new
-  // one from the sealed page, stored once the attempt's candidate is verified (IAttemptContext.afterVerify).
+  // For an attempt's acquire step, which puts the client into the credential it returns: the stored client, or, when
+  // none is stored or the login asked to replace it, a new one from the sealed page, published once the attempt's
+  // credential is committed.
   readonly forAttempt: (ctx: IAttemptContext) => Promise<TClient>
   // Called by the sign-in that declares the client, once its own attempts have ended; a client two sign-ins of one
   // process declare closes with the first.
@@ -112,22 +109,6 @@ export const ownerClient = <TClient extends { readonly clientId: string }, TName
   return {
     label,
     scope,
-    current: (signIn, target, signal) =>
-      admit(async (state) => {
-        const stored = await state.read(SLOT, signal)
-
-        if (stored === null) {
-          throw signIn.required('AUTH_MISSING', target, `No ${label} is set up; the login sets one up.`)
-        }
-
-        const client = parse(stored.value)
-
-        if (client === null) {
-          throw signIn.required('AUTH_INVALID', target, unreadable)
-        }
-
-        return client
-      }),
     // Only its reads and writes are the client's work, which close waits for; the page waits for the human under the
     // attempt's own signal, which the sign-in's close ends.
     forAttempt: async (ctx) => {
@@ -144,7 +125,12 @@ export const ownerClient = <TClient extends { readonly clientId: string }, TName
       }
 
       const replacing =
-        stored === null ? [] : [`This replaces the ${label} set up before, once the sign-in with the new one works.`]
+        stored === null
+          ? []
+          : [
+              `This replaces the ${label} set up before, once the sign-in with the new one works. A server signed in ` +
+                'with the old one keeps it until it signs in again.',
+            ]
 
       const values = await secretFields({
         title: label,
@@ -159,19 +145,12 @@ export const ownerClient = <TClient extends { readonly clientId: string }, TName
       const candidate = read(values)
       const json = serialize(candidate)
 
-      ctx.afterVerify((signal) =>
+      ctx.afterCommit(() =>
         admit(async (state) => {
-          if (await state.put(SLOT, stored, json, ctx.attemptId, signal)) {
-            return
-          }
-
-          // Another sign-in stored a client first: the same one is no conflict.
-          const now = await state.read(SLOT, signal)
-
-          if (now === null || !isDeepStrictEqual(JSON.parse(now.value), JSON.parse(json))) {
+          if (!(await state.put(SLOT, stored, json, ctx.attemptId))) {
             throw new PublicToolError(
-              `Another sign-in set up a ${label} while this one did, so this one stored nothing; call the login ` +
-                'again to sign in with the one set up.',
+              `Another sign-in published a ${label} first, so this one was not published; this sign-in keeps the ` +
+                'client it was issued with.',
               'ABORTED'
             )
           }

@@ -219,7 +219,7 @@ describe('[sign-in-cli] runSignInCli', () => {
       launch: () => Promise.reject(new Error('not used')),
       attemptFile: (kind) => join(work, `${kind}-attempt-1`),
       replaceClient: false,
-      afterVerify: () => undefined,
+      afterCommit: () => undefined,
       pending: () => Promise.reject(new Error('the state database is gone')),
       recordProcessGroup: () => Promise.resolve(),
     }
@@ -264,7 +264,7 @@ describe('[sign-in-cli] runSignInCli', () => {
         launch: () => Promise.reject(new Error('not used')),
         attemptFile: (kind) => join(work, `${kind}-attempt-1`),
         replaceClient: false,
-        afterVerify: () => undefined,
+        afterCommit: () => undefined,
         pending: (_approve, signal) =>
           new Promise((_resolve, reject) => {
             publication = signal
@@ -326,7 +326,7 @@ describe('[sign-in-cli] runSignInCli', () => {
       launch: () => Promise.reject(new Error('not used')),
       attemptFile: (kind) => join(work, `${kind}-attempt-1`),
       replaceClient: false,
-      afterVerify: () => undefined,
+      afterCommit: () => undefined,
       pending: () => Promise.resolve(),
       // Refused only after a while (ten group poll periods), long enough for a CLI started without the record to write
       // its pid, its first command.

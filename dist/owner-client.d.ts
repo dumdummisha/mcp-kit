@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { type ISecretField } from './secret-page.js';
-import { type IAttemptContext, type ISignIn } from './sign-in.js';
+import { type IAttemptContext } from './sign-in.js';
 export interface IOwnerClientOptions<TClient extends {
     readonly clientId: string;
 }, TName extends string> {
@@ -16,7 +16,6 @@ export interface IOwnerClientOptions<TClient extends {
 export interface IOwnerClient<TClient> {
     readonly label: string;
     readonly scope: string;
-    readonly current: <TTarget>(signIn: Pick<ISignIn<TTarget, unknown>, 'required'>, target: TTarget, signal: AbortSignal) => Promise<TClient>;
     readonly forAttempt: (ctx: IAttemptContext) => Promise<TClient>;
     readonly close: () => Promise<void>;
 }
