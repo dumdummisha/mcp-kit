@@ -331,11 +331,14 @@ describe('[google-oauth] refreshGoogleToken', () => {
     const fetched = vi.spyOn(globalThis, 'fetch')
     fetched.mockClear()
     let open = (): void => undefined
+    let markHeld = (): void => undefined
     const gate = { promise: new Promise<void>((resolve) => (open = resolve)) }
+    const held = new Promise<void>((resolve) => (markHeld = resolve))
 
     const relogin = signIn.update(
       {},
       async (grant) => {
+        markHeld()
         await gate.promise
 
         return { ...grant, clientId: 'client-b' }
@@ -343,6 +346,8 @@ describe('[google-oauth] refreshGoogleToken', () => {
       UNCANCELLED
     )
 
+    // The refresh starts only once the update holds the slot, so it must wait for it.
+    await held
     const refreshed = refreshGoogleToken(signIn, {}, refreshing(LONGER_THAN_ISSUED_MS), UNCANCELLED)
     await new Promise((resolve) => setTimeout(resolve))
 
