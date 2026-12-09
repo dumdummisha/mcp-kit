@@ -21,18 +21,27 @@ import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { type ISyncContext, type ISyncResult, syncClientFiles } from '../src/client-files.js'
-import { readPrivateFile } from '../src/private-files.js'
+import { ifPresent } from '../src/fs.js'
+import { readPrivateFile, writePrivateFile } from '../src/private-files.js'
 import { isBusy } from '../src/sqlite-lock.js'
 
-// The record read is the sync's first step under its lock; a test replaces it once to act while the lock is held.
+// The record read is a step under the sync's lock, and the first record write names the links before any is made; a
+// test replaces either once to act while the lock is held, or to stop the sync right after the write.
 vi.mock('../src/private-files.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/private-files.js')>()
 
-  return { ...actual, readPrivateFile: vi.fn(actual.readPrivateFile) }
+  return { ...actual, readPrivateFile: vi.fn(actual.readPrivateFile), writePrivateFile: vi.fn(actual.writePrivateFile) }
 })
 
-const { readPrivateFile: readRecord } =
+const { readPrivateFile: readRecord, writePrivateFile: writeRecord } =
   await vi.importActual<typeof import('../src/private-files.js')>('../src/private-files.js')
+
+// Whether the test folder's volume tells names apart by case (APFS by default does not).
+const isCaseSensitive = async (folder: string): Promise<boolean> => {
+  await writeFile(join(folder, 'Case'), '')
+
+  return (await ifPresent(lstat(join(folder, 'case')))) === undefined
+}
 
 const NO_CHANGE: ISyncResult = { linked: [], replaced: [], removed: [], conflicts: [] }
 
@@ -359,6 +368,150 @@ describe('[client-files] syncClientFiles - linking a package into the clients', 
     expect(await readFile(join(folder, 'state', 'client-links.json'), 'utf8')).toContain(
       join(home, '.claude', 'commands', 'run.md')
     )
+  })
+
+  it.for(['a first install', 'a moved checkout'])(
+    'should complete %s that stopped right after recording what it would link',
+    async (scenario) => {
+      // Arrange
+      const folder = await temporaryFolder()
+      const home = join(folder, 'home')
+      let root = await makePackage(folder, 'pkg', { skills: ['alpha'] })
+
+      if (scenario === 'a moved checkout') {
+        await syncClientFiles(contextFor(folder, root))
+        await mkdir(join(folder, 'moved'))
+        await rename(root, join(folder, 'moved', 'pkg'))
+        root = join(folder, 'moved', 'pkg')
+      }
+
+      vi.mocked(writePrivateFile).mockImplementationOnce(async (...args) => {
+        await writeRecord(...args)
+        throw new Error('the server was stopped')
+      })
+
+      // Act
+      await expect(syncClientFiles(contextFor(folder, root))).rejects.toThrow('the server was stopped')
+      const result = await syncClientFiles(contextFor(folder, root))
+
+      // Assert
+      const paths = skillFolders(home).map((skills) => join(skills, 'alpha'))
+
+      expect(result).toStrictEqual(
+        scenario === 'a moved checkout' ? { ...NO_CHANGE, replaced: paths } : { ...NO_CHANGE, linked: paths }
+      )
+
+      expect(await syncClientFiles(contextFor(folder, root))).toStrictEqual(NO_CHANGE)
+    }
+  )
+
+  it('should fail a start queued behind a move of its checkout and leave the moved checkout its links', async () => {
+    // Arrange - the test holds the lock while one start waits from the old path and the checkout moves
+    const folder = await temporaryFolder()
+    const home = join(folder, 'home')
+    const before = await makePackage(folder, 'pkg', { skills: ['alpha'] })
+    await syncClientFiles(contextFor(folder, before))
+    const lock = new DatabaseSync(join(folder, 'state', 'client-links.lock'), { timeout: 0 })
+    lock.exec('BEGIN IMMEDIATE')
+    const queued = syncClientFiles(contextFor(folder, before))
+    await mkdir(join(folder, 'moved'))
+    const after = join(folder, 'moved', 'pkg')
+    await rename(before, after)
+    const current = syncClientFiles(contextFor(folder, after))
+
+    // Act
+    lock.exec('ROLLBACK')
+    lock.close()
+    const [queuedOutcome, currentOutcome] = await Promise.allSettled([queued, current])
+
+    // Assert
+    expect(queuedOutcome.status).toBe('rejected')
+    expect(currentOutcome.status).toBe('fulfilled')
+
+    for (const skills of skillFolders(home)) {
+      expect(await readlink(join(skills, 'alpha'))).toBe(join(after, 'skills', 'alpha'))
+    }
+
+    expect(await syncClientFiles(contextFor(folder, after))).toStrictEqual(NO_CHANGE)
+  })
+
+  it('should never prune links another checkout of the package made for a file this checkout lacks', async () => {
+    // Arrange - two checkouts of one package; only the first has the extra skill
+    const folder = await temporaryFolder()
+    const home = join(folder, 'home')
+    const first = await makePackage(folder, 'a/pkg', { skills: ['alpha', 'extra'] })
+    const second = await makePackage(folder, 'b/pkg', { skills: ['alpha'] })
+    await syncClientFiles(contextFor(folder, first))
+
+    // Act
+    const result = await syncClientFiles(contextFor(folder, second))
+
+    // Assert - the second relinks the shared name and leaves the first checkout's extra skill linked
+    expect(result).toStrictEqual({ ...NO_CHANGE, replaced: skillFolders(home).map((skills) => join(skills, 'alpha')) })
+
+    for (const skills of skillFolders(home)) {
+      expect(await readlink(join(skills, 'extra'))).toBe(join(first, 'skills', 'extra'))
+    }
+  })
+
+  it('should forget a recorded link whose folder now resolves elsewhere, without touching what is there', async () => {
+    // Arrange - ~/.claude/commands becomes a link to a dotfiles folder holding the owner's link with the same text
+    const folder = await temporaryFolder()
+    const home = join(folder, 'home')
+    const root = await makePackage(folder, 'pkg', { commands: ['ship'] })
+    await syncClientFiles(contextFor(folder, root))
+    await rm(join(home, '.claude', 'commands'), { recursive: true })
+    await mkdir(join(folder, 'dotfiles', 'commands'), { recursive: true })
+    await symlink(join(root, 'commands', 'ship.md'), join(folder, 'dotfiles', 'commands', 'ship.md'))
+    await symlink(join(folder, 'dotfiles', 'commands'), join(home, '.claude', 'commands'))
+    await rm(join(root, 'commands', 'ship.md'))
+
+    // Act
+    const result = await syncClientFiles(contextFor(folder, root))
+
+    // Assert
+    expect(result).toStrictEqual({ ...NO_CHANGE, removed: [join(home, '.config', 'opencode', 'commands', 'ship.md')] })
+    expect(await readlink(join(folder, 'dotfiles', 'commands', 'ship.md'))).toBe(join(root, 'commands', 'ship.md'))
+    expect(await readFile(join(folder, 'state', 'client-links.json'), 'utf8')).toBe('{"links":[]}')
+  })
+
+  it('should log a conflict it found before a later read of the same name fails', async () => {
+    // Arrange - a hand-made skill folder in ~/.claude/skills, and ~/.agents/skills that cannot be searched
+    const folder = await temporaryFolder()
+    const home = join(folder, 'home')
+    const root = await makePackage(folder, 'pkg', { skills: ['alpha'] })
+    const written = vi.mocked(process.stderr.write)
+    const closed = join(home, '.agents', 'skills')
+    await mkdir(join(home, '.claude', 'skills', 'alpha'), { recursive: true })
+    await mkdir(closed, { recursive: true })
+    await chmod(closed, 0o000)
+    onTestFinished(() => chmod(closed, 0o700))
+
+    // Act
+    const syncing = syncClientFiles(contextFor(folder, root))
+
+    // Assert
+    await expect(syncing).rejects.toThrow(join(closed, 'alpha'))
+    expect(written.mock.calls.map(([line]) => String(line).slice(0, 25))).toContain('WARN  [ClientFiles] Left ')
+  })
+
+  it('should relink a command renamed only in case in one sync on a case-insensitive volume', async (context) => {
+    // Arrange
+    const folder = await temporaryFolder()
+    context.skip(await isCaseSensitive(folder), 'the volume tells names apart by case')
+    const home = join(folder, 'home')
+    const root = await makePackage(folder, 'pkg', { commands: ['Run'] })
+    await syncClientFiles(contextFor(folder, root))
+    await rename(join(root, 'commands', 'Run.md'), join(root, 'commands', 'run.md'))
+
+    // Act
+    const result = await syncClientFiles(contextFor(folder, root))
+
+    // Assert
+    expect(result.conflicts).toStrictEqual([])
+    expect(result.replaced).toHaveLength(2)
+    expect(await readlink(join(home, '.claude', 'commands', 'run.md'))).toBe(join(root, 'commands', 'run.md'))
+    expect(await syncClientFiles(contextFor(folder, root))).toStrictEqual(NO_CHANGE)
   })
 
   it('should leave the links whole when two starts of one server sync at once', async () => {

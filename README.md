@@ -77,13 +77,16 @@ A server started through `runCli` links its package's skills and commands into t
 
 `<claude>` is `$CLAUDE_CONFIG_DIR`, or `~/.claude` without it. `<opencode>` is `$OPENCODE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode`. These follow what each client reads; a relative value fails the sync. The server reads them from the environment its client starts it with, and Codex passes a server only a fixed set of variables unless `env_vars` forwards more. Missing client folders are created on every start, so a client installed later finds the links.
 
-The kit records every link it makes in `~/.mcp-kit/client-links.json`, in the account's home (`MCP_KIT_STATE_DIR` moves it): where the link is, the exact text written and the package, by its `package.json` name. A link is the package's own only when the record says so and the link still holds exactly that text.
+The kit records every link it makes in `~/.mcp-kit/client-links.json`, in the account's home: where the link is, the exact text written and the package, by its `package.json` name. A link is the package's own only when the record says so and the link still holds exactly that text.
 
 - A name is claimed in all its folders at once. If any of them holds anything else (a real file or folder, or a link the record does not give this package, broken or not, even one with the wanted text), the name is a conflict: nothing is linked for it in any folder, the server keeps serving, and the logger names the path, what is there and the link the server wanted.
 - Otherwise a missing link is created, and an own link with other text (the checkout moved) is replaced with the new text.
-- An own link to a skill or command the package dropped is removed. A recorded link someone changed or removed is only dropped from the record; the path is left as it is.
-- Every sync on the machine takes one lock beside the record, released by the operating system if the process dies, and reads the package only then, so syncs never overlap, whatever `HOME` they run with. Each replacement is atomic within its folder, so a client reading it sees the old link or the new one.
+- The record names each link before it is made or replaced, so a sync stopped part way (the client closed the server, or it was killed) is completed or cleaned up by the next start or `sync`.
+- In the client folders as they resolve now, an own link that holds this checkout's text for a file the package dropped is removed. Links that another checkout of the package made are left alone. A recorded link someone changed or removed is only dropped from the record, and so is one whose folder now resolves elsewhere; the path is left as it is.
+- Every sync takes one lock beside the record, released by the operating system if the process dies, and reads the package only then, so syncs never overlap, whatever `HOME` they run with. Each replacement is atomic within its folder, so a client reading it sees the old link or the new one.
 - A client folder that cannot be resolved, read or written fails the whole sync with an error naming its path, after every conflict found so far is logged; the server still serves.
+
+`MCP_KIT_STATE_DIR` (an absolute path) moves the record and the lock. Every writer of the same client folders must use the same state folder, or each takes the other's links for foreign. So leave it unset for an installer and the live clients, or set one value for all of them, which Codex passes on only through `env_vars`. A separate state folder fits only tests with destinations of their own.
 
 The same step runs once, without serving, as the `sync` subcommand:
 

@@ -19,10 +19,11 @@ export const SYNC_VARIABLES = [
 ];
 const LOCK_FILE = 'client-links.lock';
 const RECORD_FILE = 'client-links.json';
-// Every link a sync made: where it is (in the client folder's real path), the exact text written, the package (its
-// package.json name, which stays when the checkout moves) and the package file it stands for, such as skills/guide.
+// Every link a sync made or is about to make: where it is (in the client folder's real path), the exact text written
+// and the package (its package.json name, which stays when the checkout moves). One path can hold two entries while a
+// link is replaced, the old text and the new.
 const RecordSchema = z.object({
-    links: z.array(z.object({ path: z.string(), text: z.string(), package: z.string(), source: z.string() })),
+    links: z.array(z.object({ path: z.string(), text: z.string(), package: z.string() })),
 });
 const PackageJsonSchema = z.object({ name: z.string().min(1) });
 // The context of the running server: its entry is <package>/dist/cli.js (or <package>/src/cli.ts), so the package is
@@ -49,29 +50,30 @@ export const processSyncContext = async () => {
 //   (measured, same date).
 // A link is the package's own only when the kit's record says this package made it and it still holds exactly the text
 // recorded. A wanted name is linked where it is absent and relinked where the own link holds other text (the checkout
-// moved); anything else at it in any folder is a conflict, and the name is linked nowhere. An own link whose package
-// file is gone is removed; a recorded link someone else changed or removed is dropped from the record, never touched.
-// The whole sync runs under one lock in the state folder. Each change and conflict is logged when it happens; a folder
-// that cannot be resolved, read or written fails the whole sync with an error naming its path.
+// moved); anything else at it in any folder is a conflict, and the name is linked nowhere. In the client folders as
+// they resolve now, an own link holding this checkout's text for a file the package no longer has is removed, and a
+// recorded link someone changed or removed is dropped from the record, never touched. The whole sync runs under one
+// lock in the state folder. Each change and conflict is logged when it happens; a folder that cannot be resolved, read
+// or written fails the whole sync with an error naming its path.
 export const syncClientFiles = async ({ packageRoot, home, env, stateFolder }) => {
-    const root = await realpath(packageRoot);
-    const { name } = PackageJsonSchema.parse(JSON.parse(await readFile(join(root, 'package.json'), 'utf8')));
     const options = { signal: new AbortController().signal };
     await ensurePrivateDirectory(stateFolder, options);
     return withFileLock(join(stateFolder, LOCK_FILE), async () => {
+        // Under the lock, so a start queued behind a move of its checkout fails here instead of acting on a gone package.
+        const root = await realpath(packageRoot);
+        const { name } = PackageJsonSchema.parse(JSON.parse(await readFile(join(root, 'package.json'), 'utf8')));
         const recordPath = join(stateFolder, RECORD_FILE);
         const stored = await readPrivateFile(recordPath, options);
         const links = stored === null ? [] : RecordSchema.parse(JSON.parse(stored)).links;
-        const before = JSON.stringify(links);
-        // The record keeps every link made before a failure, so a link this sync made is never left unowned.
-        try {
-            return await syncLinks(root, name, await destinationsOf(home, env), links);
-        }
-        finally {
-            if (JSON.stringify(links) !== before) {
+        let saved = JSON.stringify(links);
+        const save = async () => {
+            const content = JSON.stringify(links);
+            if (content !== saved) {
                 await writePrivateFile(recordPath, JSON.stringify({ links }), options);
+                saved = content;
             }
-        }
+        };
+        return syncLinks(root, name, await destinationsOf(home, env), links, save);
     });
 };
 // Claude Code takes its folder from CLAUDE_CONFIG_DIR, defaulting to ~/.claude, and refuses a value that is not an
@@ -110,10 +112,11 @@ const destinationsOf = async (home, env) => {
     };
 };
 // Every name is judged in all its destinations before anything is written, so a conflict anywhere keeps the name out of
-// every folder.
-const syncLinks = async (root, name, destinations, links) => {
+// every folder. The record names each link before it is made or replaced, so a sync stopped part way, by an error or a
+// kill, leaves only recorded intents, which the next sync completes or drops.
+const syncLinks = async (root, name, destinations, links, save) => {
     const result = { linked: [], replaced: [], removed: [], conflicts: [] };
-    const sources = [];
+    const wanted = [];
     const writes = [];
     const kinds = [
         { kind: 'skills', counts: (entry) => entry.isDirectory() },
@@ -121,15 +124,13 @@ const syncLinks = async (root, name, destinations, links) => {
     ];
     for (const { kind, counts } of kinds) {
         for (const file of await entryNames(join(root, kind), counts)) {
-            const source = `${kind}/${file}`;
             const text = join(root, kind, file);
             const claims = [];
-            sources.push(source);
+            wanted.push(text);
             for (const folder of destinations[kind]) {
                 const path = join(folder, file);
-                claims.push({ path, state: await stateOf(path, text, name, links) });
-            }
-            for (const { path, state } of claims) {
+                const state = await stateOf(path, text, name, links);
+                claims.push({ path, state });
                 if (state.type === 'taken') {
                     result.conflicts.push({ path, found: state.found, wanted: text });
                     logger.warn(`Left ${path} as it is: it is ${state.found}, and this server wants a link to ${text} there, so it adds ` +
@@ -139,13 +140,19 @@ const syncLinks = async (root, name, destinations, links) => {
             if (claims.every(({ state }) => state.type !== 'taken')) {
                 for (const { path, state } of claims) {
                     if (state.type === 'absent' || state.type === 'stale') {
-                        writes.push({ path, text, source, isStale: state.type === 'stale' });
+                        writes.push({ path, text, isStale: state.type === 'stale' });
                     }
                 }
             }
         }
     }
-    for (const { path, text, source, isStale } of writes) {
+    for (const { path, text } of writes) {
+        if (!links.some((link) => link.path === path && link.text === text && link.package === name)) {
+            links.push({ path, text, package: name });
+        }
+    }
+    await save();
+    for (const { path, text, isStale } of writes) {
         if (isStale) {
             await replaceLink(path, text);
             result.replaced.push(path);
@@ -156,27 +163,32 @@ const syncLinks = async (root, name, destinations, links) => {
             result.linked.push(path);
             logger.log(`Linked ${path}`);
         }
-        const recorded = { path, text, package: name, source };
-        const index = links.findIndex((link) => link.path === path);
-        if (index === -1) {
-            links.push(recorded);
-        }
-        else {
-            links[index] = recorded;
-        }
     }
+    // Only in the folders as they resolve now: a recorded folder that resolves elsewhere or not at all is forgotten, and
+    // a recorded folder that is no longer a destination is left alone. Only this checkout's texts are pruned, so a start
+    // from another checkout of the package never removes its links.
+    const folders = new Set([...destinations.skills, ...destinations.commands]);
+    const ownFolders = [join(root, 'skills'), join(root, 'commands')];
     for (const link of links.filter((recorded) => recorded.package === name)) {
-        const isIntact = (await linkText(link.path)) === link.text;
-        if (isIntact && sources.includes(link.source)) {
+        const folder = dirname(link.path);
+        if (!folders.has(folder)) {
+            if ((await ifPresent(realpath(folder))) !== folder) {
+                links.splice(links.indexOf(link), 1);
+            }
             continue;
         }
-        if (isIntact) {
+        const isIntact = (await linkText(link.path)) === link.text;
+        const isDropped = ownFolders.includes(dirname(link.text)) && !wanted.includes(link.text);
+        if (isIntact && isDropped) {
             await unlink(link.path);
             result.removed.push(link.path);
-            logger.log(`Removed ${link.path}: the package no longer has ${link.source}`);
+            logger.log(`Removed ${link.path}: the package no longer has ${basename(link.text)}`);
         }
-        links.splice(links.indexOf(link), 1);
+        if (!isIntact || isDropped) {
+            links.splice(links.indexOf(link), 1);
+        }
     }
+    await save();
     return result;
 };
 // The sorted names of the entries a package folder holds that count, or none when the package has no such folder.
@@ -193,10 +205,21 @@ const stateOf = async (path, wanted, name, links) => {
         return { type: 'absent' };
     }
     const text = stats.isSymbolicLink() ? await readlink(path) : undefined;
-    if (text !== undefined && links.some((link) => link.path === path && link.package === name && link.text === text)) {
+    if (text !== undefined && (await isRecorded(path, stats, text, name, links))) {
         return { type: text === wanted ? 'linked' : 'stale' };
     }
     return { type: 'taken', found: text === undefined ? entryKind(stats) : `a link to ${text}` };
+};
+// Whether the record gives this package the link at the path with exactly this text. A recorded path spelled
+// differently counts when it is the very same link, as on a case-insensitive volume after a case-only rename.
+const isRecorded = async (path, stats, text, name, links) => {
+    for (const link of links.filter((recorded) => recorded.package === name && recorded.text === text)) {
+        const recorded = link.path === path ? stats : await ifPresent(lstat(link.path));
+        if (recorded?.ino === stats.ino && recorded.dev === stats.dev) {
+            return true;
+        }
+    }
+    return false;
 };
 // The text of the link at the path, or undefined when the path holds no link.
 const linkText = async (path) => {
