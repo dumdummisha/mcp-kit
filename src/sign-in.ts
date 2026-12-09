@@ -120,9 +120,10 @@ export interface IAttemptContext {
   readonly recordProcessGroup: (group: number) => Promise<void>
   // The login asked to set up a new OAuth client of the owner's (IOwnerClient.forAttempt reads it).
   readonly replaceClient: boolean
-  // Registers a write that runs only once the attempt's credential is committed, such as publishing the OAuth client the
-  // attempt set up to the store other sign-ins start from. It is no part of the sign-in: a failure is logged, and a
-  // process that dies before it runs leaves the committed credential as it is.
+  // Registers a write that runs only once the attempt's credential is committed and stored, such as publishing the OAuth
+  // client the attempt set up to the store other sign-ins start from; a graceful close waits for it. It is no part of
+  // the sign-in: a failure is logged by its public message or its code alone, and a process that dies before it runs
+  // leaves the committed credential as it is.
   readonly afterCommit: (write: () => Promise<void>) => void
 }
 
@@ -284,6 +285,10 @@ export const createSignIn = <TTarget, TCredential>({
 
   if (schema === null && revoke !== undefined) {
     throw new Error(`The ${label} keeps no credential (schema null), so it has no logout: leave revoke out`)
+  }
+
+  if (schema === null && client !== undefined) {
+    throw new Error(`The ${label} keeps no credential (schema null) to carry an OAuth client: leave client out`)
   }
 
   // Aborted when close begins: every wait before a lock or an exchange stops, so nothing holds shutdown open.
@@ -673,9 +678,20 @@ export const createSignIn = <TTarget, TCredential>({
       subscription.release()
       report(await view(state, (await state.find(attempt.id)) ?? attempt))
 
-      // After the commit, whatever the attempt's signal says since: close waits for these through `done`.
-      for (const write of isCommitted ? afterCommit : []) {
-        await write().catch((error: unknown) => logger.warn('A write after a sign-in commit failed', error))
+      // Only once a credential is stored, whatever the attempt's signal says since: close waits for these, since `done`
+      // stays in inFlight until they settle. A failure is logged by its public message or its code alone: its trace or
+      // value can quote what the write held.
+      for (const write of isCommitted && schema !== null ? afterCommit : []) {
+        try {
+          await write()
+        } catch (error) {
+          const shown =
+            error instanceof PublicToolError
+              ? error.message
+              : `(${error instanceof ToolError ? error.code : 'INTERNAL_ERROR'})`
+
+          logger.warn(`A write after a sign-in commit failed: ${shown}`)
+        }
       }
     })().catch((error: unknown) => {
       lock.release()
@@ -686,6 +702,9 @@ export const createSignIn = <TTarget, TCredential>({
     })
 
     owned.set(attempt.id, { attempt, controller, done, watching: subscription.watching })
+    // Tracked past its ownership, which ends at the commit, until the writes after the commit settle.
+    inFlight.add(done)
+    void done.finally(() => inFlight.delete(done))
     // Read again once subscribed: a cancel that landed between publication and here ends the attempt now.
     checkOwned(state)
 
