@@ -15,7 +15,7 @@ import {
   refreshGoogleToken,
   signInWithGoogle,
 } from '../src/google-oauth.js'
-import { createSignIn, type ISignIn, type NoTarget } from '../src/sign-in.js'
+import { createSignIn, type ISignIn, NO_TARGET, type NoTarget } from '../src/sign-in.js'
 import { mockGoogleBrowser } from '../src/testing/browsers.js'
 
 const { home } = vi.hoisted(() => ({ home: { path: '' } }))
@@ -73,6 +73,7 @@ const googleSignIn = (address?: string): ISignIn<NoTarget, IGoogleGrant> => {
     prefix: 'workspace',
     label: 'Google sign-in',
     schema: GoogleGrantSchema,
+    targetSchema: NO_TARGET,
     slot: () => 'google',
     acquire: (_target, ctx) =>
       signInWithGoogle(ctx, {

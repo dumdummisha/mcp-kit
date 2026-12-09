@@ -9,7 +9,7 @@ import { z } from 'zod'
 import { afterAll, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { sleep } from '../src/format.js'
-import { createSignIn, type IAttemptContext, type NoTarget } from '../src/sign-in.js'
+import { createSignIn, type IAttemptContext, NO_TARGET, type NoTarget } from '../src/sign-in.js'
 import { LOCK_RETRY_MS } from '../src/sqlite-lock.js'
 
 // The home folder is a private temporary folder, and every state watcher the kit makes is kept, so a test can make it
@@ -58,6 +58,7 @@ describe('[sign-in] createSignIn - cancellation watcher', () => {
       prefix: 'test',
       label: 'test key',
       schema: z.string(),
+      targetSchema: NO_TARGET,
       slot: () => 'test',
       acquire: (_target: NoTarget, ctx: IAttemptContext) =>
         new Promise((_resolve, reject) => {
@@ -101,6 +102,7 @@ describe('[sign-in] createSignIn - cancellation watcher', () => {
       prefix: 'test',
       label: 'test key',
       schema: z.string(),
+      targetSchema: NO_TARGET,
       slot: () => 'test',
       acquire: async (_target: NoTarget, ctx: IAttemptContext) => {
         await ctx.pending('approve in the test')
@@ -142,6 +144,7 @@ describe('[sign-in] createSignIn - cancellation watcher', () => {
       prefix: 'test',
       label: 'test key',
       schema: z.string(),
+      targetSchema: NO_TARGET,
       slot: () => 'test',
       acquire: (_target: NoTarget, ctx: IAttemptContext) =>
         new Promise((_resolve, reject) => {
@@ -187,6 +190,7 @@ describe('[sign-in] createSignIn - cancellation watcher', () => {
 
     const options = {
       serverInfo: { name: 'kit-sign-in-watch-group', version: '0.0.0' },
+      targetSchema: NO_TARGET,
       prefix: 'test',
       label: 'test key',
       schema: z.string(),

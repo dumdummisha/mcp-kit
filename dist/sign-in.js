@@ -52,7 +52,7 @@ const OUTCOMES = {
 };
 const AUTH_STATES = { AUTH_MISSING: 'missing', AUTH_EXPIRED: 'expired', AUTH_INVALID: 'refused' };
 const authCode = (code) => Object.hasOwn(AUTH_STATES, code) ? code : null;
-export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: slotOf, claim: claimOf = slotOf, acquire, verify, check, revoke, client, }) => {
+export const createSignIn = ({ serverInfo, prefix, label, scope, schema, targetSchema, slot: slotOf, claim: claimOf = slotOf, acquire, verify, check, revoke, client, }) => {
     const folder = assertSignInName(scope ?? serverInfo.name, 'scope');
     if (schema === null && revoke !== undefined) {
         throw new Error(`The ${label} keeps no credential (schema null), so it has no logout: leave revoke out`);
@@ -226,6 +226,23 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
         }
         return isPublic ? error : new PublicToolError(`Refreshing the ${label} failed (${code}).`, code);
     };
+    // The target's JSON as the attempt records it, checked to read back through the target schema as the very target.
+    const storedTarget = (target) => {
+        try {
+            const json = JSON.stringify(target);
+            const stored = JSON.parse(json);
+            const read = targetSchema.safeParse(stored);
+            // The target itself must come back: a Date or a class instance would come back as something else, a field the
+            // schema drops not at all.
+            if (read.success && isDeepStrictEqual(read.data, target)) {
+                return json;
+            }
+        }
+        catch {
+            // Not JSON at all: refused below like any other shape.
+        }
+        throw new ToolError(`The ${label} target does not have the shape the sign-in stores.`, 'VALIDATION_ERROR');
+    };
     const parse = (target, value, shape) => {
         try {
             return shape.parse(JSON.parse(value));
@@ -253,7 +270,7 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
         // Subscribed before the attempt exists, so no cancel of it goes unseen; a failure here leaves no attempt behind.
         const subscription = await subscribe(state, whileOpen(signal));
         const elected = await state
-            .elect(claim, slot, JSON.stringify(target), whileOpen(signal))
+            .elect(claim, slot, prefix, storedTarget(target), whileOpen(signal))
             .catch((error) => {
             subscription.release();
             throw error;
@@ -460,9 +477,18 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
                 checkOwned(state);
                 return { forgotten, revoke: revoke(target) };
             }),
-        signedInTargets: (signal) => admit(undefined, signal, async (state) => 
-        // Each JSON is a target this sign-in stringified when the login took it.
-        (await state.signedIn(whileOpen(signal))).map((target) => JSON.parse(target))),
+        signedInTargets: (signal) => admit(undefined, signal, async (state) => {
+            if (schema === null) {
+                return [];
+            }
+            return (await state.signedIn(prefix, whileOpen(signal))).map((json) => {
+                const read = targetSchema.safeParse(JSON.parse(json));
+                if (!read.success) {
+                    throw new ToolError(`A stored ${label} target does not have the shape the sign-in stores.`, 'INTERNAL_ERROR');
+                }
+                return read.data;
+            });
+        }),
         credential: (target, signal) => admit(target, signal, (state) => credentialIn(state, target, signal)),
         update: (target, refresh, signal) => admit(target, signal, async (state) => {
             const shape = storedShape();
@@ -515,6 +541,7 @@ export const storedSignIn = ({ serverInfo, prefix, slot, label, acquire, verify,
         prefix,
         label,
         schema: z.string(),
+        targetSchema: NO_TARGET,
         slot: () => slot,
         acquire: (_target, ctx) => acquire(ctx),
         verify: (secret, _target, signal) => verify(secret, signal),

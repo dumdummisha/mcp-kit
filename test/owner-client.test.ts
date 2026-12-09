@@ -17,7 +17,7 @@ import {
   refreshGoogleToken,
   signInWithGoogle,
 } from '../src/google-oauth.js'
-import { createSignIn, type ISignIn, type NoTarget, storedSignIn } from '../src/sign-in.js'
+import { createSignIn, type ISignIn, NO_TARGET, type NoTarget, storedSignIn } from '../src/sign-in.js'
 import { isBusy } from '../src/sqlite-lock.js'
 import { mockGoogleBrowser, readSecretPage, submitSecretPage } from '../src/testing/browsers.js'
 
@@ -116,6 +116,7 @@ const googleServer = (prefix: string, scope: string): ISignIn<NoTarget, IGoogleG
     prefix,
     label: 'Google sign-in',
     schema: GoogleGrantSchema,
+    targetSchema: NO_TARGET,
     slot: () => 'google',
     acquire: async (_target, ctx) =>
       signInWithGoogle(ctx, { client: await client.forAttempt(ctx), scopes: SCOPES, timeoutMs: TOKEN_TIMEOUT_MS }),

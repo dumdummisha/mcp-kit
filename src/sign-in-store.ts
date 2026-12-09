@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { closeSync, type FSWatcher, openSync, watch } from 'node:fs'
 import { lstat, rm } from 'node:fs/promises'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
 import { z } from 'zod'
@@ -17,7 +17,7 @@ import {
   UnsafePrivateFileError,
 } from './private-files.js'
 import { createIfMissing, isBusy, LOCK_RETRY_MS } from './sqlite-lock.js'
-import { type ISqliteMigration, migrateSqlite, rollBackOpenTransaction } from './sqlite-migrations.js'
+import { rollBackOpenTransaction } from './sqlite-migrations.js'
 
 // The sign-in state of one scope (a server, or a namespace servers share), kept in ~/.<scope>/sign-in/:
 // - one owner lock per claimable slot (<claim>.owner.lock) and one update lock per credential (<slot>.update.lock): a
@@ -59,6 +59,8 @@ const AttemptRowSchema = z.object({
   claim: z.string(),
   generation: z.number(),
   slot: z.string(),
+  // The sign-in that made it (its tool prefix): several sign-ins can share one state database.
+  registration: z.string(),
   target: z.string(),
   phase: z.enum(STORED_PHASES),
   approve: z.string().nullable(),
@@ -75,32 +77,33 @@ const CredentialRowSchema = z.object({ value: z.string(), attempt: z.string(), v
 
 export type IStoredCredential = z.infer<typeof CredentialRowSchema>
 
-const MIGRATIONS: readonly ISqliteMigration[] = [
-  {
-    version: 1,
-    sql: `
-      CREATE TABLE attempts (
-        id TEXT PRIMARY KEY,
-        claim TEXT NOT NULL,
-        generation INTEGER NOT NULL,
-        slot TEXT NOT NULL,
-        target TEXT NOT NULL,
-        phase TEXT NOT NULL,
-        approve TEXT,
-        outcome TEXT,
-        identity TEXT,
-        UNIQUE (claim, generation)
-      );
-      CREATE TABLE credentials (
-        slot TEXT PRIMARY KEY,
-        value TEXT NOT NULL,
-        attempt TEXT NOT NULL,
-        version INTEGER NOT NULL
-      );
-    `,
-  },
-  { version: 2, sql: 'ALTER TABLE attempts ADD COLUMN process_group INTEGER;' },
-]
+// The state's schema, in PRAGMA user_version. Schemas 1 and 2 were earlier kits', whose attempts did not record the
+// sign-in that made them; there is no migration from them (no compatibility in this programme), so such a database is
+// refused with what to do, never read: its rows would list another sign-in's targets.
+const SCHEMA_VERSION = 3
+
+const SCHEMA = `
+  CREATE TABLE attempts (
+    id TEXT PRIMARY KEY,
+    claim TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    slot TEXT NOT NULL,
+    registration TEXT NOT NULL,
+    target TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    approve TEXT,
+    outcome TEXT,
+    identity TEXT,
+    process_group INTEGER,
+    UNIQUE (claim, generation)
+  );
+  CREATE TABLE credentials (
+    slot TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    attempt TEXT NOT NULL,
+    version INTEGER NOT NULL
+  );
+`
 
 // The write only an attempt that is still live and still the newest of its claim may make: the generation check and the
 // write run in one statement, inside the caller's transaction.
@@ -127,7 +130,13 @@ export interface ISignInStore {
   // The owner lock and a published attempt, or the live attempt of the process that holds the lock; waits while the
   // holder has no live attempt (an owner recording its end, or a claimant about to publish) until the signal aborts.
   // Refuses, electing nothing, while the claim's previous attempt has a recorded process group that still runs.
-  readonly elect: (claim: string, slot: string, target: string, signal: AbortSignal) => Promise<Election>
+  readonly elect: (
+    claim: string,
+    slot: string,
+    registration: string,
+    target: string,
+    signal: AbortSignal
+  ) => Promise<Election>
   // Interrupts the claim's live attempt when no process holds its owner lock: its owner died.
   readonly classify: (claim: string, signal: AbortSignal) => Promise<void>
   // Whether the owner of the attempt still holds the claim; once it let go (it released the lock or died, or a newer
@@ -153,10 +162,10 @@ export interface ISignInStore {
   readonly cancel: (id: string, outcome: string, signal: AbortSignal) => Promise<IAttempt | null>
   // Forgets the slot's credential and cancels its live attempt in one transaction; true when a credential was stored.
   readonly logout: (slot: string, signal: AbortSignal) => Promise<boolean>
-  readonly read: (slot: string, signal: AbortSignal) => Promise<IStoredCredential | null>
-  // The target JSON of every slot holding a credential, from the attempt that committed it, ordered by slot. A row
+  // The target JSON of every slot holding a credential the registration's attempt committed, ordered by slot. A row
   // another write put in a slot of no attempt of its own (an owner's OAuth client published in this scope) is none.
-  readonly signedIn: (signal: AbortSignal) => Promise<string[]>
+  readonly signedIn: (registration: string, signal: AbortSignal) => Promise<string[]>
+  readonly read: (slot: string, signal: AbortSignal) => Promise<IStoredCredential | null>
   // Fenced on the attempt that made the credential and the version read: false when a commit, a logout or another update
   // came first.
   readonly replace: (slot: string, read: IStoredCredential, value: string) => Promise<boolean>
@@ -233,7 +242,7 @@ export const openSignInStore = async (scope: string, signal: AbortSignal): Promi
   try {
     await retryBusy(() => {
       assertRollbackJournal(db, statePath, options)
-      migrateSqlite(db, statePath, MIGRATIONS)
+      ensureSchema(db, statePath, options)
     }, signal)
   } catch (error) {
     db.close()
@@ -359,7 +368,7 @@ export const openSignInStore = async (scope: string, signal: AbortSignal): Promi
 
       return folder
     },
-    elect: async (claim, slot, target, signal) => {
+    elect: async (claim, slot, registration, target, signal) => {
       const path = await prepare(`${claim}.owner.lock`)
       const held: { lock: ILock | null } = { lock: null }
 
@@ -394,8 +403,9 @@ export const openSignInStore = async (scope: string, signal: AbortSignal): Promi
         const id = randomBytes(ATTEMPT_ID_BYTES).toString('base64url')
 
         db.prepare(
-          `INSERT INTO attempts (id, claim, generation, slot, target, phase) VALUES (?, ?, ?, ?, ?, 'starting')`
-        ).run(id, claim, next, slot, target)
+          `INSERT INTO attempts (id, claim, generation, slot, registration, target, phase)
+            VALUES (?, ?, ?, ?, ?, ?, 'starting')`
+        ).run(id, claim, next, slot, registration, target)
 
         return { attempt: AttemptRowSchema.parse(findIn(id)), lock }
       }
@@ -535,16 +545,17 @@ export const openSignInStore = async (scope: string, signal: AbortSignal): Promi
 
         return found === undefined ? null : CredentialRowSchema.parse(found)
       }, signal),
-    signedIn: (signal) =>
+    signedIn: (registration, signal) =>
       transaction(
         () =>
           db
             .prepare(
               `SELECT attempts.target AS target FROM credentials
                 JOIN attempts ON attempts.id = credentials.attempt AND attempts.slot = credentials.slot
+                WHERE attempts.registration = ?
                 ORDER BY credentials.slot`
             )
-            .all()
+            .all(registration)
             .map((row) => z.object({ target: z.string() }).parse(row).target),
         signal
       ),
@@ -666,4 +677,42 @@ const assertRollbackJournal = (db: DatabaseSync, path: string, options: IPrivate
   }
 
   db.exec('PRAGMA journal_mode = DELETE')
+}
+
+// Creates the schema in a new database, keeps a current one, and refuses any other: an earlier kit's (schema 1 or 2), or
+// a file this kit did not make. Read again under the write lock, since another process may create it first.
+const ensureSchema = (db: DatabaseSync, path: string, options: IPrivateFileOptions): void => {
+  const version = (): number =>
+    z.object({ user_version: z.number() }).parse(db.prepare('PRAGMA user_version').get()).user_version
+
+  const refuse = (found: number): never => {
+    throw new UnsafePrivateFileError(
+      { path, kind: 'file' },
+      `holds sign-in state of schema ${found}, from an earlier mcp-kit; this kit reads only schema ${SCHEMA_VERSION} ` +
+        'and does not migrate it',
+      () => `Stop every MCP server that uses ${dirname(path)}, move ${path} aside, then sign in again.`
+    )
+  }
+
+  if (version() === SCHEMA_VERSION) {
+    return
+  }
+
+  db.exec('BEGIN IMMEDIATE')
+
+  try {
+    const found = version()
+
+    if (found === 0) {
+      db.exec(SCHEMA)
+      db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
+    } else if (found !== SCHEMA_VERSION) {
+      refuse(found)
+    }
+
+    db.exec('COMMIT')
+  } catch (error) {
+    rollBackOpenTransaction(db)
+    throw error
+  }
 }

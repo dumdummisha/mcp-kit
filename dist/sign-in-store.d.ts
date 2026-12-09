@@ -8,6 +8,7 @@ declare const AttemptRowSchema: z.ZodObject<{
     claim: z.ZodString;
     generation: z.ZodNumber;
     slot: z.ZodString;
+    registration: z.ZodString;
     target: z.ZodString;
     phase: z.ZodEnum<{
         cancelled: "cancelled";
@@ -50,7 +51,7 @@ export type Election = {
 };
 export interface ISignInStore {
     readonly attemptFolder: (claim: string) => Promise<string>;
-    readonly elect: (claim: string, slot: string, target: string, signal: AbortSignal) => Promise<Election>;
+    readonly elect: (claim: string, slot: string, registration: string, target: string, signal: AbortSignal) => Promise<Election>;
     readonly classify: (claim: string, signal: AbortSignal) => Promise<void>;
     readonly ownership: (claim: string, attemptId: string, signal: AbortSignal) => Promise<'held' | 'running' | 'released'>;
     readonly find: (id: string, signal?: AbortSignal) => Promise<IAttempt | null>;
@@ -61,8 +62,8 @@ export interface ISignInStore {
     readonly finish: (attempt: IAttempt, end: AttemptEnd | (() => AttemptEnd), lock: ILock) => Promise<boolean>;
     readonly cancel: (id: string, outcome: string, signal: AbortSignal) => Promise<IAttempt | null>;
     readonly logout: (slot: string, signal: AbortSignal) => Promise<boolean>;
+    readonly signedIn: (registration: string, signal: AbortSignal) => Promise<string[]>;
     readonly read: (slot: string, signal: AbortSignal) => Promise<IStoredCredential | null>;
-    readonly signedIn: (signal: AbortSignal) => Promise<string[]>;
     readonly replace: (slot: string, read: IStoredCredential, value: string) => Promise<boolean>;
     readonly put: (slot: string, read: IStoredCredential | null, value: string, attempt: string, signal?: AbortSignal) => Promise<boolean>;
     readonly updateLock: (slot: string, signal: AbortSignal) => Promise<ILock>;

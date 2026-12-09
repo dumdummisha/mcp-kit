@@ -10,7 +10,7 @@ import { afterAll, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { browserConsent, type IConsentCode } from '../src/browser-consent.js'
 import { IPV4_LOOPBACK, IPV6_LOOPBACK } from '../src/loopback.js'
-import { createSignIn, type ISignIn, type NoTarget } from '../src/sign-in.js'
+import { createSignIn, type ISignIn, NO_TARGET, type NoTarget } from '../src/sign-in.js'
 import { mockOpeningBrowser } from '../src/testing/browsers.js'
 import { boundPort } from '../src/testing/listeners.js'
 
@@ -48,6 +48,7 @@ const consentSignIn = (port: number, redirectHost: string): ISignIn<NoTarget, IC
     prefix: 'test',
     label: 'test consent',
     schema: z.object({ code: z.string(), redirectUri: z.string(), verifier: z.string() }),
+    targetSchema: NO_TARGET,
     slot: () => 'test',
     acquire: (_target, ctx) =>
       browserConsent(ctx, {
