@@ -10,7 +10,7 @@ import { afterAll, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { sleep } from '../src/format.js'
 import { createSignIn, type IAttemptContext, type NoTarget } from '../src/sign-in.js'
-import { LOCK_RETRY_MS } from '../src/sign-in-store.js'
+import { LOCK_RETRY_MS } from '../src/sqlite-lock.js'
 
 // The home folder is a private temporary folder, and every state watcher the kit makes is kept, so a test can make it
 // fail as an unwatchable filesystem would. While `muted` is set, watchers report nothing, as a watch that starts

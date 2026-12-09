@@ -16,6 +16,7 @@ import {
   stateDirectory,
   UnsafePrivateFileError,
 } from './private-files.js'
+import { createIfMissing, isBusy, LOCK_RETRY_MS } from './sqlite-lock.js'
 import { type ISqliteMigration, migrateSqlite, rollBackOpenTransaction } from './sqlite-migrations.js'
 
 // The sign-in state of one scope (a server, or a namespace servers share), kept in ~/.<scope>/sign-in/:
@@ -34,14 +35,6 @@ import { type ISqliteMigration, migrateSqlite, rollBackOpenTransaction } from '.
 // Owner election and publication happen in one state transaction, and an owner releases its lock in the transaction
 // that records its end, so inside a state transaction the owner lock is held exactly while the newest attempt is live.
 // No transaction waits inside SQLite: a busy database is retried on the event loop, never blocking it.
-
-// SQLite's result code for a lock another connection holds (https://sqlite.org/rescode.html#busy).
-const SQLITE_BUSY = 5
-
-// How often a busy lock or state transaction is tried again. One try of a held lock costs 6.6 µs (measured on an Apple
-// M-series laptop with a second process holding it), so waiting costs under 0.1% of one core, and the wait adds at most
-// this much once the holder's short transaction ends.
-export const LOCK_RETRY_MS = 10
 
 // 16 random bytes, a version 4 UUID's worth of randomness (RFC 9562: 122 random bits), so two attempts never share an
 // id. An attempt id is no secret.
@@ -625,23 +618,3 @@ const assertRollbackJournal = (db: DatabaseSync, path: string, options: IPrivate
 
   db.exec('PRAGMA journal_mode = DELETE')
 }
-
-// Created private and empty, before any SQLite handle of this process can hold it: the exclusive open fails on a file
-// that exists, which then keeps the mode its own check accepted.
-const createIfMissing = (path: string): void => {
-  try {
-    closeSync(openSync(path, 'wx', PRIVATE_FILE_MODE))
-  } catch (error) {
-    if (!hasErrorCode(error, 'EEXIST')) {
-      throw error
-    }
-  }
-}
-
-// The primary result code is the low byte of an extended one (https://sqlite.org/rescode.html#pve).
-const isBusy = (error: unknown): boolean =>
-  typeof error === 'object' &&
-  error !== null &&
-  'errcode' in error &&
-  typeof error.errcode === 'number' &&
-  (error.errcode & 0xff) === SQLITE_BUSY

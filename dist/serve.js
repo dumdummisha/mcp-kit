@@ -1,6 +1,11 @@
 import { serveStdio, StdioServerTransport } from '@modelcontextprotocol/server/stdio';
+import { processSyncContext, syncClientFiles } from './client-files.js';
 import { errorMessage } from './errors.js';
+import { Logger } from './logger.js';
 import { skipKillGrace } from './process-group.js';
+const logger = new Logger('Cli');
+// The subcommand every server gets, which links the package's skills and commands once, as every start does.
+const SYNC_COMMAND = 'sync';
 // Modern protocol only: a client that offers only the 2025 initialize handshake is refused.
 export const SERVE_OPTIONS = { legacy: 'reject' };
 // Serves over stdin and stdout, calling `createServer` once per client connection, and shuts the process down once on
@@ -40,13 +45,32 @@ export const serveOverStdio = (createServer, { close } = {}) => {
     process.on('SIGTERM', shutdown);
     process.on('SIGHUP', shutdown);
 };
-// The server's command line: no arguments serves MCP over stdio; a known subcommand runs and exits; anything else is
-// refused with the usage on stderr and exit status 2, so a mistyped command never starts a server that waits on stdin.
-// A refusal never repeats what was typed, since a person may have pasted a credential as an argument.
-export const runCli = async ({ serve, commands = {} }, args = process.argv.slice(2)) => {
+// The server's command line: no arguments serves MCP over stdio and then links the package's skills and commands into
+// the clients' folders; a known subcommand runs and exits. `sync` is always known: it links them once and exits 1 on a
+// conflict or a failure, so an installer can run it before the first session. Anything else is refused with the usage on stderr and
+// exit status 2, so a mistyped command never starts a server that waits on stdin. A refusal never repeats what was
+// typed, since a person may have pasted a credential as an argument. `context` says where the links go and what they
+// point at, the running server's package and HOME unless given.
+export const runCli = async ({ serve, commands: packageCommands = {} }, args = process.argv.slice(2), context) => {
+    if (Object.hasOwn(packageCommands, SYNC_COMMAND)) {
+        throw new Error(`${SYNC_COMMAND} is the kit's own subcommand; give the package's command another name`);
+    }
+    const sync = async () => syncClientFiles(context ?? (await processSyncContext()));
+    const syncCommand = async () => {
+        const { conflicts } = await sync();
+        if (conflicts.length > 0) {
+            throw new Error("Some of the package's links were not made: each name that is taken is named above");
+        }
+    };
+    const commands = { ...packageCommands, [SYNC_COMMAND]: syncCommand };
     const [name, ...rest] = args;
     if (name === undefined) {
         await serve();
+        // After serving starts, so discovery never waits on it. The tools do not depend on the links, so a failure is
+        // logged and the server keeps serving, as it does on a conflict or a failure, which the sync logs.
+        await sync().catch((error) => {
+            logger.error(`Linking the package's skills and commands failed: ${errorMessage(error)}`);
+        });
         return;
     }
     // Only the caller's own entries are commands: an inherited name such as toString or __proto__ is unknown.

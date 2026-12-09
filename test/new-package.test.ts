@@ -5,10 +5,10 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
+import { loadSkills } from '@modelcontextprotocol/server/ext/skills/node'
 import { describe, expect, it, onTestFinished } from 'vitest'
 
 import { copyTemplate, packageNames } from '../scripts/new-package.js'
-import { loadServedSkills } from '../src/skills.js'
 
 const SCRIPT = fileURLToPath(new URL('../scripts/new-package.ts', import.meta.url))
 const PLACEHOLDER = /__[A-Z_]+__|SERVER_NAME/u
@@ -59,7 +59,7 @@ describe('[scripts] new-package - a package from the template', () => {
       expect(files.filter((file) => PLACEHOLDER.test(file))).toStrictEqual([])
       expect(files.filter((_file, index) => PLACEHOLDER.test(contents[index] ?? ''))).toStrictEqual([])
       expect(guide).toContain(`\n# misha-${concern}\n`)
-      await expect(loadServedSkills(join(target, 'skills'))).resolves.toBeDefined()
+      await expect(loadSkills(join(target, 'skills'), { strict: true })).resolves.toBeDefined()
     }
   )
 })

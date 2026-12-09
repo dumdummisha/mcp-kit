@@ -16,10 +16,10 @@ import {
   type IAttempt,
   isLivePhase,
   type ISignInStore,
-  LOCK_RETRY_MS,
   openSignInStore,
   type StoredPhase,
 } from './sign-in-store.js'
+import { LOCK_RETRY_MS } from './sqlite-lock.js'
 import { sleep } from './format.js'
 import { runSubprocess } from './subprocess.js'
 

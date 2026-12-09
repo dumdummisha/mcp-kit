@@ -10,6 +10,7 @@ import { deserializeMessage } from '@modelcontextprotocol/server'
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio'
 import { z } from 'zod'
 
+import { STATE_FOLDER_VARIABLE, SYNC_VARIABLES } from '../client-files.js'
 import { isPackagePath, statIfPresent } from '../fs.js'
 import { KILL_GRACE_MS, terminateGroup } from '../process-group.js'
 import { type CleanupRegistrar } from './in-memory.js'
@@ -25,7 +26,9 @@ export interface IStdioServerOptions {
   // The child's working directory: the staged folder, so nothing it reads resolves from the source checkout.
   cwd: string
   // Added to the child's environment, which otherwise holds only HOME and PATH. HOME is the helper's own private
-  // temporary folder, so it may not be set here.
+  // temporary folder, so it may not be set here. The variables that move the clients' folders (CLAUDE_CONFIG_DIR,
+  // OPENCODE_CONFIG_DIR, XDG_CONFIG_HOME) are dropped and MCP_KIT_STATE_DIR is set inside that HOME, so the links a
+  // server makes on start, and the kit's record of them, stay in it.
   env?: Record<string, string>
 }
 
@@ -87,7 +90,12 @@ export const startStdioServer = async (
 
   child = spawn(executable, args, {
     cwd,
-    env: { PATH: process.env.PATH ?? '', ...env, HOME: home },
+    env: {
+      PATH: process.env.PATH ?? '',
+      ...withoutSyncVariables(env),
+      [STATE_FOLDER_VARIABLE]: join(home, '.mcp-kit'),
+      HOME: home,
+    },
     stdio: ['pipe', 'pipe', 'inherit'],
     detached: true,
   })
@@ -120,6 +128,11 @@ export const startStdioServer = async (
 
   return { child, client, exited, home, strayOutput }
 }
+
+// The build lists a package's tools through this helper with the environment the package declares, which may name a
+// real client or state folder; without these variables a server's sync can only reach the private HOME.
+const withoutSyncVariables = (env: Record<string, string>): Record<string, string> =>
+  Object.fromEntries(Object.entries(env).filter(([name]) => !(SYNC_VARIABLES as readonly string[]).includes(name)))
 
 // Splits stdout into lines as the SDK's stdio framing does (newline-delimited, a trailing carriage return dropped) and
 // rejects at the first line that does not parse as a JSON-RPC message. Bytes left without a newline when stdout ends
@@ -159,7 +172,7 @@ const watchProtocolOutput = (stdout: Readable): Promise<never> =>
 
 // The parts of the layout (C1) a package without package.json files ships, each optional: a package with no server and
 // no bundle has no dist/.
-const LAYOUT_PARTS = ['dist', 'skills', 'hooks', 'mcp.json'] as const
+const LAYOUT_PARTS = ['dist', 'skills', 'commands', 'hooks', 'mcp.json'] as const
 
 // A files entry npm expands as a pattern (a glob, or a negation that starts with !), which a plain copy cannot follow.
 const PATTERN_CHARACTERS = /[*?[\]{}!]/u
@@ -167,14 +180,15 @@ const PATTERN_CHARACTERS = /[*?[\]{}!]/u
 const PackageFilesSchema = z.object({ files: z.array(z.string()).optional() })
 
 // What a package runs from: what it ships, copied without the sources or node_modules into a temporary folder that the
-// teardown removes. A package ships the entries of its package.json files, so a run-time folder it adds there is staged
-// too; without files, the parts of the layout it has. Returns the staged folder.
+// teardown removes. A package ships its package.json, as npm always does, and the entries of its package.json files, so
+// a run-time folder it adds there is staged too; without files, the parts of the layout it has. Returns the staged
+// folder.
 export const stagePackage = async (root: string, onCleanup: CleanupRegistrar): Promise<string> => {
   const parts = await shippedParts(root)
   const staged = await mkdtemp(join(tmpdir(), 'mcp-kit-staged-'))
   onCleanup(() => rm(staged, { recursive: true, force: true }))
 
-  for (const part of parts) {
+  for (const part of ['package.json', ...parts]) {
     await cp(join(root, part), join(staged, part), { recursive: true })
   }
 

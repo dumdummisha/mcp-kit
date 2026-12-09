@@ -22,7 +22,6 @@ export { type ISecretPageOptions, secretPage } from './secret-page.js';
 export { type AttemptPhase, type AuthErrorCode, BROWSER_COMMAND, AttemptTeardownError, createSignIn, type IAttemptContext, type IAttemptView, type ICredentialCheck, type ISignIn, type ISignInOptions, type ISignInStatus, type IStartResult, type IStatusQuery, type IStoredSignIn, type IStoredSignInOptions, NO_TARGET, type NoTarget, SignInRequiredError, storedSignIn, } from './sign-in.js';
 export { type ISignInCliOptions, runSignInCli } from './sign-in-cli.js';
 export { registerSignInTools } from './sign-in-tools.js';
-export { loadServedSkills, skillsDirectory } from './skills.js';
 export { assertMigrationsNumbered, assertSupportedSchema, type ISqliteMigration, migrateSqlite, rollBackOpenTransaction, } from './sqlite-migrations.js';
 export { type IRunSubprocessOptions, type ISubprocessResult, runSubprocess, stderrDetail } from './subprocess.js';
 export { hasContent, removeTempPath, tempPath } from './temp-file.js';

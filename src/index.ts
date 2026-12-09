@@ -112,7 +112,6 @@ export {
 } from './sign-in.js'
 export { type ISignInCliOptions, runSignInCli } from './sign-in-cli.js'
 export { registerSignInTools } from './sign-in-tools.js'
-export { loadServedSkills, skillsDirectory } from './skills.js'
 export {
   assertMigrationsNumbered,
   assertSupportedSchema,
