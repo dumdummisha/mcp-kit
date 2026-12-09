@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { type IOwnerClient } from './owner-client.js';
 import { type IAttemptContext, type ISignIn } from './sign-in.js';
 export declare const GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
 export declare const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
@@ -26,7 +27,9 @@ export interface ITokenRequest {
     readonly signal?: AbortSignal;
 }
 export declare const exchangeGoogleCode: (code: string, client: IGoogleClient, redirectUri: string, verifier: string, request: ITokenRequest) => Promise<Omit<IGoogleGrant, 'clientId'>>;
-export declare const requireGoogleClient: <TTarget>(clientPath: string, signIn: Pick<ISignIn<TTarget, unknown>, 'required'>, target: TTarget) => Promise<IGoogleClient>;
+export declare const GOOGLE_CLIENT_CONSOLE = "https://console.cloud.google.com/auth/clients/create";
+export declare const readGoogleClientExport: (text: string) => IGoogleClient;
+export declare const googleOwnerClient: (scope: string) => IOwnerClient<IGoogleClient>;
 export interface IGoogleSignInOptions extends Omit<ITokenRequest, 'signal'> {
     readonly client: IGoogleClient;
     readonly scopes: readonly string[];

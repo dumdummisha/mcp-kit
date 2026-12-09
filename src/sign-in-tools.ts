@@ -17,25 +17,42 @@ const STATUS_QUERY = z.object({
       'true also checks the stored credential with the provider (a network call); leave it out to read the attempt only'
     ),
 })
+const START_OPTIONS = z.object({
+  replaceClient: z
+    .boolean()
+    .optional()
+    .describe(
+      "true sets up a new OAuth client of the owner's in the page first, replacing the stored one only once this " +
+        'sign-in works with it; only when the human asks to replace the client'
+    ),
+})
 
 // Registers the sign-in's tools, with the package's own target fields (a site, an account, or none: NO_TARGET):
-// <prefix>_login, <prefix>_auth_status, <prefix>_login_cancel, and <prefix>_logout when the sign-in keeps a local grant.
-// Call it in the server factory, once per connection; the sign-in itself is shared.
+// <prefix>_login (taking replaceClient when the sign-in declares an owner's OAuth client), <prefix>_auth_status,
+// <prefix>_login_cancel, and <prefix>_logout when the sign-in keeps a local grant. Call it in the server factory, once
+// per connection; the sign-in itself is shared.
 export const registerSignInTools = <TShape extends z.ZodRawShape, TCredential>(
   server: McpServer,
   signIn: ISignIn<z.infer<z.ZodObject<TShape>>, TCredential>,
   target: z.ZodObject<TShape>
 ): void => {
   type Target = z.infer<z.ZodObject<TShape>>
-  const { prefix, label, serverInfo, logout } = signIn
+  const { prefix, label, serverInfo, logout, client } = signIn
+  const login = `${prefix}_login`
   const status = `${prefix}_auth_status`
   const cancel = `${prefix}_login_cancel`
 
-  for (const field of Object.keys(STATUS_QUERY.shape)) {
+  const reserved = [
+    ...Object.keys(STATUS_QUERY.shape).map((field) => ({ field, tool: status })),
+    ...(client === undefined ? [] : Object.keys(START_OPTIONS.shape).map((field) => ({ field, tool: login }))),
+  ]
+
+  for (const { field, tool } of reserved) {
     if (Object.hasOwn(target.shape, field)) {
-      throw new Error(`The ${label} target cannot have a field named ${field}: ${status} takes it as its own input`)
+      throw new Error(`The ${label} target cannot have a field named ${field}: ${tool} takes it as its own input`)
     }
   }
+
   // Every result is a few hundred bytes, far below what one response carries.
   const tooLarge = (): string => 'The sign-in result is too large to send.'
 
@@ -79,21 +96,32 @@ export const registerSignInTools = <TShape extends z.ZodRawShape, TCredential>(
   }
 
   server.registerTool(
-    `${prefix}_login`,
+    login,
     {
       title: `Sign in: ${label}`,
       description:
         `Start the ${label} with the human in the browser, or join the one in flight for the target, and return at ` +
         `once with the attempt id and what the human approves. Only with the human present: a non-interactive ` +
         `worker never calls it. The attempt goes on after the call returns; ${status} reports it and ${cancel} ` +
-        'ends it. No secret passes through this tool.',
-      inputSchema: target,
+        'ends it. No secret passes through this tool.' +
+        (client === undefined
+          ? ''
+          : ` With no ${client.label} set up, the page first asks the human for one, and the consent follows.`),
+      inputSchema: target.extend(client === undefined ? {} : START_OPTIONS.shape),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     fitted(serverInfo, tooLarge, async (args, ctx) => {
-      const started = await signIn.start(args, ctx.mcpReq.signal)
+      // As for status: the SDK parsed the target's fields and the start options once, with the extended schema.
+      const { replaceClient = false, ...fields } = args as Target & z.infer<typeof START_OPTIONS>
+      const started = await signIn.start(fields as Target, ctx.mcpReq.signal, { replaceClient })
 
-      return textResult({ ...started, next: next(started, args) })
+      // Only an attempt this call started sets up a new client.
+      const unreplaced =
+        replaceClient && started.outcome !== 'started'
+          ? ` replaceClient applied to nothing: this call ${started.outcome === 'busy' ? 'found another sign-in busy' : 'joined an attempt in flight'}; end that attempt with ${cancel}, then call ${login} with replaceClient again.`
+          : ''
+
+      return textResult({ ...started, next: next(started, fields as Target) + unreplaced })
     })
   )
 

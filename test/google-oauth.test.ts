@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -11,7 +11,6 @@ import {
   GoogleGrantSchema,
   type IGoogleGrant,
   refreshGoogleToken,
-  requireGoogleClient,
   signInWithGoogle,
 } from '../src/google-oauth.js'
 import { createSignIn, type ISignIn, type NoTarget } from '../src/sign-in.js'
@@ -442,55 +441,5 @@ describe('[google-oauth] exchangeGoogleCode - malformed responses', () => {
       code: 'EXTERNAL_API_ERROR',
       message: 'Google returned a token response that is not JSON.',
     })
-  })
-})
-
-describe('[google-oauth] requireGoogleClient', () => {
-  it.for([
-    [
-      'missing',
-      undefined,
-      'AUTH_MISSING',
-      /^Google OAuth client not found: the human creates .*client\.json with .* then signs in\. STOP - do not look for the credential elsewhere\. .*call workspace_login;/u,
-    ],
-    [
-      'not a client',
-      JSON.stringify({ clientId: 'private-invalid-value' }),
-      'VALIDATION_ERROR',
-      /^Google OAuth client file .*client\.json is unreadable or invalid\. It must be JSON with a clientId and a clientSecret\.$/u,
-    ],
-  ] as const)(
-    'should refuse a client file that is %s without showing its contents',
-    async ([, text, code, message]) => {
-      // Arrange
-      const root = await mkdtemp(join(tmpdir(), 'mcp-kit-google-client-'))
-      onTestFinished(() => rm(root, { recursive: true, force: true }))
-      const path = join(root, 'client.json')
-
-      if (text !== undefined) {
-        await writeFile(path, text)
-      }
-
-      // Act
-      const attempt = requireGoogleClient(path, googleSignIn(), {})
-
-      // Assert
-      await expect(attempt).rejects.toMatchObject({ code, message })
-      await expect(attempt).rejects.not.toThrow(/private-invalid-value/u)
-    }
-  )
-
-  it('should read a valid client file', async () => {
-    // Arrange
-    const root = await mkdtemp(join(tmpdir(), 'mcp-kit-google-client-'))
-    onTestFinished(() => rm(root, { recursive: true, force: true }))
-    const path = join(root, 'client.json')
-    await writeFile(path, JSON.stringify(CLIENT))
-
-    // Act
-    const client = await requireGoogleClient(path, googleSignIn(), {})
-
-    // Assert
-    expect(client).toStrictEqual(CLIENT)
   })
 })

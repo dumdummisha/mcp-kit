@@ -52,7 +52,7 @@ const OUTCOMES = {
 };
 const AUTH_STATES = { AUTH_MISSING: 'missing', AUTH_EXPIRED: 'expired', AUTH_INVALID: 'refused' };
 const authCode = (code) => Object.hasOwn(AUTH_STATES, code) ? code : null;
-export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: slotOf, claim: claimOf = slotOf, acquire, verify, check, revoke, }) => {
+export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: slotOf, claim: claimOf = slotOf, acquire, verify, check, revoke, client, }) => {
     const folder = assertSignInName(scope ?? serverInfo.name, 'scope');
     if (schema === null && revoke !== undefined) {
         throw new Error(`The ${label} keeps no credential (schema null), so it has no logout: leave revoke out`);
@@ -245,7 +245,7 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
         }
         return parse(target, stored.value, shape);
     };
-    const begin = async (state, target, signal) => {
+    const begin = async (state, target, signal, replaceClient) => {
         const { slot, claim } = names(target);
         // Subscribed before the attempt exists, so no cancel of it goes unseen; a failure here leaves no attempt behind.
         const subscription = await subscribe(state, whileOpen(signal));
@@ -276,6 +276,7 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
             return { outcome: 'started', attempt: await view(state, (await state.find(attempt.id)) ?? attempt) };
         }
         const controller = new AbortController();
+        const afterVerify = [];
         let attemptFolder = '';
         let report = (_view) => undefined;
         let fail = (_error) => undefined;
@@ -321,6 +322,8 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
                 }
                 report(shown);
             },
+            replaceClient,
+            afterVerify: (write) => void afterVerify.push(write),
         };
         const done = (async () => {
             let end;
@@ -329,6 +332,10 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
                 const candidate = await acquire(target, ctx);
                 const value = schema === null ? null : serialize(candidate, schema);
                 const identity = await verify(candidate, target, controller.signal);
+                for (const write of afterVerify) {
+                    controller.signal.throwIfAborted();
+                    await write(controller.signal);
+                }
                 end = { phase: 'signed_in', value, identity };
             }
             catch (error) {
@@ -361,8 +368,14 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
         serverInfo,
         prefix,
         label,
+        client,
         // The caller stops waiting when its signal aborts; the attempt goes on and close still waits for its start.
-        start: (target, signal) => untilAborted(admit(target, signal, (state) => begin(state, target, signal)), signal),
+        start: (target, signal, { replaceClient = false } = {}) => {
+            if (replaceClient && client === undefined) {
+                return Promise.reject(new ToolError(`The ${label} sets up no OAuth client, so there is none to replace.`, 'VALIDATION_ERROR'));
+            }
+            return untilAborted(admit(target, signal, (state) => begin(state, target, signal, replaceClient)), signal);
+        },
         status: (target, { attemptId, checkCredential = false }, signal) => admit(target, signal, async (state) => {
             const { slot, claim } = names(target);
             const open = whileOpen(signal);
@@ -472,6 +485,7 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
             watching = null;
             store.reset();
             state?.close();
+            await client?.close();
         },
     };
 };

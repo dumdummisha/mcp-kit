@@ -348,6 +348,14 @@ export const openSignInStore = async (scope, signal) => {
         replace: (slot, read, value) => transaction(() => db
             .prepare('UPDATE credentials SET value = ?, version = version + 1 WHERE slot = ? AND attempt = ? AND version = ?')
             .run(value, slot, read.attempt, read.version).changes === 1),
+        put: (slot, read, value, attempt, signal) => transaction(() => (read === null
+            ? db
+                .prepare('INSERT INTO credentials (slot, value, attempt, version) VALUES (?, ?, ?, 1) ON CONFLICT (slot) DO NOTHING')
+                .run(slot, value, attempt)
+            : db
+                .prepare(`UPDATE credentials SET value = ?, attempt = ?, version = version + 1
+                    WHERE slot = ? AND attempt = ? AND version = ?`)
+                .run(value, attempt, slot, read.attempt, read.version)).changes === 1, signal),
         updateLock: async (slot, signal) => {
             const path = await prepare(`${slot}.update.lock`);
             let lock = tryLock(path);

@@ -157,6 +157,15 @@ export interface ISignInStore {
   // Fenced on the attempt that made the credential and the version read: false when a commit, a logout or another update
   // came first.
   readonly replace: (slot: string, read: IStoredCredential, value: string) => Promise<boolean>
+  // Writes the slot only while it still holds what was read (nothing, or that credential at that version), recording the
+  // attempt that wrote it: false when another write came first.
+  readonly put: (
+    slot: string,
+    read: IStoredCredential | null,
+    value: string,
+    attempt: string,
+    signal: AbortSignal
+  ) => Promise<boolean>
   // The update lock of a slot, waiting while another holds it until the signal aborts.
   readonly updateLock: (slot: string, signal: AbortSignal) => Promise<ILock>
   // Writes and removes a probe file in the state folder, so a new watch can show it reports changes.
@@ -525,6 +534,24 @@ export const openSignInStore = async (scope: string, signal: AbortSignal): Promi
               'UPDATE credentials SET value = ?, version = version + 1 WHERE slot = ? AND attempt = ? AND version = ?'
             )
             .run(value, slot, read.attempt, read.version).changes === 1
+      ),
+    put: (slot, read, value, attempt, signal) =>
+      transaction(
+        () =>
+          (read === null
+            ? db
+                .prepare(
+                  'INSERT INTO credentials (slot, value, attempt, version) VALUES (?, ?, ?, 1) ON CONFLICT (slot) DO NOTHING'
+                )
+                .run(slot, value, attempt)
+            : db
+                .prepare(
+                  `UPDATE credentials SET value = ?, attempt = ?, version = version + 1
+                    WHERE slot = ? AND attempt = ? AND version = ?`
+                )
+                .run(value, attempt, slot, read.attempt, read.version)
+          ).changes === 1,
+        signal
       ),
     updateLock: async (slot, signal) => {
       const path = await prepare(`${slot}.update.lock`)

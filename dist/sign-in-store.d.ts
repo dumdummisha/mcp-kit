@@ -63,6 +63,7 @@ export interface ISignInStore {
     readonly logout: (slot: string, signal: AbortSignal) => Promise<boolean>;
     readonly read: (slot: string, signal: AbortSignal) => Promise<IStoredCredential | null>;
     readonly replace: (slot: string, read: IStoredCredential, value: string) => Promise<boolean>;
+    readonly put: (slot: string, read: IStoredCredential | null, value: string, attempt: string, signal: AbortSignal) => Promise<boolean>;
     readonly updateLock: (slot: string, signal: AbortSignal) => Promise<ILock>;
     readonly probeWatch: () => Promise<void>;
     readonly watch: (listener: () => void) => FSWatcher;

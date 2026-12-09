@@ -8,6 +8,7 @@ import { z } from 'zod'
 import { PublicToolError, ToolError } from './errors.js'
 import { loadOnce } from './load-once.js'
 import { Logger } from './logger.js'
+import { type IOwnerClient } from './owner-client.js'
 import { UnsafePrivateFileError, writePrivateFile } from './private-files.js'
 import { type IServerInfo } from './results.js'
 import {
@@ -92,6 +93,12 @@ export interface IStatusQuery {
   readonly checkCredential?: boolean
 }
 
+export interface IStartOptions {
+  // Sets up a new OAuth client of the owner's for an attempt this call starts, replacing the stored one only once the
+  // attempt signs in with it. Only for a sign-in that declares its client.
+  readonly replaceClient?: boolean
+}
+
 // What an attempt's acquire step gets from the lifecycle. An acquire step ends when `signal` aborts (its listener
 // closed, its child ended): a cancel returns once it has. A step that could not stop what it started throws an
 // AttemptTeardownError, which the attempt records even over a cancel.
@@ -111,6 +118,12 @@ export interface IAttemptContext {
   // guard), rejecting when the attempt already ended, so the step starts nothing. Until the operating system says that
   // group is gone, no new attempt starts, and a cancel returns only with the attempt's failure.
   readonly recordProcessGroup: (group: number) => Promise<void>
+  // The login asked to set up a new OAuth client of the owner's (IOwnerClient.forAttempt reads it).
+  readonly replaceClient: boolean
+  // Registers a write that runs once the candidate is verified, before the credential is committed, such as storing the
+  // OAuth client the attempt set up: it never runs for an attempt that ended first, and its throw ends the attempt,
+  // committing nothing.
+  readonly afterVerify: (write: (signal: AbortSignal) => Promise<void>) => void
 }
 
 export interface ISignInOptions<TTarget, TCredential> {
@@ -139,13 +152,17 @@ export interface ISignInOptions<TTarget, TCredential> {
   readonly check: (target: TTarget, signal: AbortSignal) => Promise<string | null>
   // Where the human revokes the grant at the provider. A sign-in with a local grant to forget gets a logout.
   readonly revoke?: (target: TTarget) => string
+  // The owner's OAuth client its acquire step sets up through IOwnerClient.forAttempt: the login tool then takes
+  // replaceClient, and the sign-in's close closes the client.
+  readonly client?: IOwnerClient<unknown>
 }
 
 export interface ISignIn<TTarget, TCredential> {
   readonly serverInfo: IServerInfo
   readonly prefix: string
   readonly label: string
-  readonly start: (target: TTarget, signal: AbortSignal) => Promise<IStartResult>
+  readonly client: IOwnerClient<unknown> | undefined
+  readonly start: (target: TTarget, signal: AbortSignal, options?: IStartOptions) => Promise<IStartResult>
   readonly status: (target: TTarget, query: IStatusQuery, signal: AbortSignal) => Promise<ISignInStatus>
   // Returns once the owner has ended the attempt (its listener closed and its child gone), or once the owner is dead and
   // any process group the attempt recorded is gone; either establishes that the CLI no longer runs (a guard that never
@@ -261,6 +278,7 @@ export const createSignIn = <TTarget, TCredential>({
   verify,
   check,
   revoke,
+  client,
 }: ISignInOptions<TTarget, TCredential>): ISignIn<TTarget, TCredential> => {
   const folder = assertSignInName(scope ?? serverInfo.name, 'scope')
 
@@ -516,7 +534,12 @@ export const createSignIn = <TTarget, TCredential>({
     return parse(target, stored.value, shape)
   }
 
-  const begin = async (state: ISignInStore, target: TTarget, signal: AbortSignal): Promise<IStartResult> => {
+  const begin = async (
+    state: ISignInStore,
+    target: TTarget,
+    signal: AbortSignal,
+    replaceClient: boolean
+  ): Promise<IStartResult> => {
     const { slot, claim } = names(target)
 
     // Subscribed before the attempt exists, so no cancel of it goes unseen; a failure here leaves no attempt behind.
@@ -555,6 +578,7 @@ export const createSignIn = <TTarget, TCredential>({
     }
 
     const controller = new AbortController()
+    const afterVerify: ((signal: AbortSignal) => Promise<void>)[] = []
     let attemptFolder = ''
     let report = (_view: IAttemptView): void => undefined
     let fail = (_error: unknown): void => undefined
@@ -611,6 +635,8 @@ export const createSignIn = <TTarget, TCredential>({
 
         report(shown)
       },
+      replaceClient,
+      afterVerify: (write) => void afterVerify.push(write),
     }
 
     const done = (async () => {
@@ -621,6 +647,12 @@ export const createSignIn = <TTarget, TCredential>({
         const candidate = await acquire(target, ctx)
         const value = schema === null ? null : serialize(candidate, schema)
         const identity = await verify(candidate, target, controller.signal)
+
+        for (const write of afterVerify) {
+          controller.signal.throwIfAborted()
+          await write(controller.signal)
+        }
+
         end = { phase: 'signed_in', value, identity }
       } catch (error) {
         end = ending(error, controller.signal)
@@ -663,12 +695,20 @@ export const createSignIn = <TTarget, TCredential>({
     serverInfo,
     prefix,
     label,
+    client,
     // The caller stops waiting when its signal aborts; the attempt goes on and close still waits for its start.
-    start: (target, signal) =>
-      untilAborted(
-        admit(target, signal, (state) => begin(state, target, signal)),
+    start: (target, signal, { replaceClient = false } = {}) => {
+      if (replaceClient && client === undefined) {
+        return Promise.reject(
+          new ToolError(`The ${label} sets up no OAuth client, so there is none to replace.`, 'VALIDATION_ERROR')
+        )
+      }
+
+      return untilAborted(
+        admit(target, signal, (state) => begin(state, target, signal, replaceClient)),
         signal
-      ),
+      )
+    },
     status: (target, { attemptId, checkCredential = false }, signal) =>
       admit(target, signal, async (state) => {
         const { slot, claim } = names(target)
@@ -808,6 +848,7 @@ export const createSignIn = <TTarget, TCredential>({
       watching = null
       store.reset()
       state?.close()
+      await client?.close()
     },
   }
 }

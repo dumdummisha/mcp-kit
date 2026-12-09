@@ -6,17 +6,19 @@ export {
   exchangeGoogleCode,
   GOOGLE_AUTH_URL,
   GOOGLE_CALLBACK_PATH,
+  GOOGLE_CLIENT_CONSOLE,
   GOOGLE_TOKEN_URL,
   googleAuthorizationUrl,
   GoogleClientSchema,
+  googleOwnerClient,
   GoogleGrantSchema,
   type IGoogleClient,
   type IGoogleGrant,
   type IGoogleRefreshOptions,
   type IGoogleSignInOptions,
   type ITokenRequest,
+  readGoogleClientExport,
   refreshGoogleToken,
-  requireGoogleClient,
   signInWithGoogle,
 } from './google-oauth.js'
 export { fetchWithDeadline, type IDeadline, readErrorJson, statusErrorCode } from './http.js'
@@ -43,6 +45,7 @@ export {
   isClaudeModel,
   runModelPrompt,
 } from './model-prompt.js'
+export { type IOwnerClient, type IOwnerClientOptions, ownerClient } from './owner-client.js'
 export {
   assertPrivateIfPresent,
   createPrivateFile,
@@ -107,6 +110,7 @@ export {
   type ISignIn,
   type ISignInOptions,
   type ISignInStatus,
+  type IStartOptions,
   type IStartResult,
   type IStatusQuery,
   type IStoredSignIn,
