@@ -6,6 +6,7 @@ import { z } from 'zod'
 import { afterAll, afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { PublicToolError } from '../src/errors.js'
+import { fetchWithDeadline } from '../src/http.js'
 import {
   exchangeGoogleCode,
   GOOGLE_TOKEN_URL,
@@ -89,18 +90,23 @@ const googleSignIn = (address?: string): ISignIn<NoTarget, IGoogleGrant> => {
         signal
       )
 
-      const response = await fetch(USERINFO_URL, { headers: { authorization: `Bearer ${access}` }, signal })
+      // Bounded like the refresh, the body included; a timeout, like any failure but a 401, is no verdict: unknown.
+      return fetchWithDeadline(
+        USERINFO_URL,
+        { headers: { authorization: `Bearer ${access}` } },
+        { label: "Google's identity check", timeoutMs: TOKEN_TIMEOUT_MS, signal },
+        async (response) => {
+          if (response.status === 401) {
+            throw signIn.required('AUTH_INVALID', target, 'Google no longer honours the stored sign-in.')
+          }
 
-      if (response.status === 401) {
-        throw signIn.required('AUTH_INVALID', target, 'Google no longer honours the stored sign-in.')
-      }
+          if (!response.ok) {
+            throw new PublicToolError(`Google's identity check answered ${response.status}.`, 'EXTERNAL_API_ERROR')
+          }
 
-      // Any other failure is no verdict on the sign-in: an outage, not a refusal.
-      if (!response.ok) {
-        throw new PublicToolError(`Google's identity check answered ${response.status}.`, 'EXTERNAL_API_ERROR')
-      }
-
-      return z.object({ email: z.email() }).parse(await response.json()).email
+          return z.object({ email: z.email() }).parse(await response.json()).email
+        }
+      )
     },
     revoke: () => 'Remove the app at https://myaccount.google.com/permissions.',
   })
