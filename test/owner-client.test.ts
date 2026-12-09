@@ -324,8 +324,10 @@ describe('[owner-client] googleOwnerClient', () => {
 
     // Assert
     expect(failed.status.attempt).toMatchObject({
-      phase: 'failed',
-      outcome: 'Google token request failed (401 invalid_client)',
+      phase: 'refused',
+      outcome:
+        'Google refused the OAuth client this sign-in uses (invalid_client): its secret was reset or the client was ' +
+        'deleted. Sign in again with replaceClient true to set up the current client.',
     })
 
     expect(failed.html).toContain(
