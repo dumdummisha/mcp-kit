@@ -18,7 +18,7 @@ export { progressOf } from './progress.js';
 export { LineRedactor, PRIVATE_KEY_WITHHELD, REDACTED, redactError, redactText, SECRET_PATTERNS, } from './redaction.js';
 export { errorResult, fitted, MAX_LINE_BYTES, stamp, textResult } from './results.js';
 export { runCli, SERVE_OPTIONS, serveOverStdio, } from './serve.js';
-export { secretPage } from './secret-page.js';
+export { secretFields, secretPage, } from './secret-page.js';
 export { BROWSER_COMMAND, AttemptTeardownError, createSignIn, NO_TARGET, SignInRequiredError, storedSignIn, } from './sign-in.js';
 export { runSignInCli } from './sign-in-cli.js';
 export { registerSignInTools } from './sign-in-tools.js';

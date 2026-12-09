@@ -88,7 +88,13 @@ export {
   SERVE_OPTIONS,
   serveOverStdio,
 } from './serve.js'
-export { type ISecretPageOptions, secretPage } from './secret-page.js'
+export {
+  type ISecretField,
+  type ISecretFieldsOptions,
+  type ISecretPageOptions,
+  secretFields,
+  secretPage,
+} from './secret-page.js'
 export {
   type AttemptPhase,
   type AuthErrorCode,

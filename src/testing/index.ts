@@ -2,6 +2,7 @@ export {
   type IGoogleBrowser,
   type ISecretEnvelope,
   type ISecretPage,
+  type ISecretPageField,
   mockGoogleBrowser,
   mockOpeningBrowser,
   readSecretPage,

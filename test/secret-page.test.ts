@@ -6,12 +6,14 @@ import { createServer, request } from 'node:http'
 import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { runInThisContext } from 'node:vm'
 
+import { z } from 'zod'
 import { afterAll, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { PublicToolError } from '../src/errors.js'
-import { maxSecretBytes, secretPage } from '../src/secret-page.js'
-import { type IStoredSignIn, storedSignIn } from '../src/sign-in.js'
+import { maxSecretBytes, SEAL_SOURCE, secretFields, secretPage } from '../src/secret-page.js'
+import { createSignIn, type ISignIn, type IStoredSignIn, type NoTarget, storedSignIn } from '../src/sign-in.js'
 import { mockOpeningBrowser, readSecretPage, submitSecretPage } from '../src/testing/browsers.js'
 import { boundPort } from '../src/testing/listeners.js'
 
@@ -90,7 +92,10 @@ const startPage = async (
   return { attemptId: attempt.attemptId, path, html: await readFile(path, 'utf8') }
 }
 
-const untilSettled = async (signIn: IStoredSignIn, attemptId: string): Promise<string | undefined> => {
+const untilSettled = async (
+  signIn: Pick<ISignIn<NoTarget, unknown>, 'status'>,
+  attemptId: string
+): Promise<string | undefined> => {
   let phase = (await signIn.status({}, { attemptId }, UNCANCELLED)).attempt?.phase
 
   while (phase === 'pending') {
@@ -178,8 +183,8 @@ describe('[secret-page] secretPage', () => {
     // A src attribute follows whitespace; the page's random base64 key can end in "src=" but holds no whitespace.
     expect(html).not.toMatch(/<form|<iframe|<img|\ssrc=/u)
     // The page cannot read the answer of its no-cors request, so its advice sends the human back to the agent.
-    expect(script).toContain('if (new TextEncoder().encode(secret).length > Number(config.maxSecretBytes))')
-    expect(script).toContain('This page could not encrypt the value; nothing was sent.')
+    expect(script).toContain('if (new TextEncoder().encode(secret).length > config.maxSecretBytes)')
+    expect(script).toContain('This page could not encrypt the values; nothing was sent.')
     expect(script).toContain('Sent. Go back to your agent, which checks whether the sign-in worked.')
     expect(script).toContain(
       'Sending failed. Ask your agent to check the sign-in, or to cancel it and start a new one.'
@@ -317,7 +322,8 @@ describe('[secret-page] secretPage', () => {
     const signIn = keySignIn()
     const { attemptId, html } = await startPage(signIn, browser.opened)
     const { seal } = readSecretPage(html)
-    const longest = maxSecretBytes(attemptId)
+    // The page seals its values as JSON, {"secret":"<value>"}, and bounds that.
+    const longest = maxSecretBytes(attemptId) - JSON.stringify({ secret: '' }).length
 
     // Act
     const fitting = JSON.stringify(await seal('x'.repeat(longest))).length
@@ -428,5 +434,174 @@ describe('[secret-page] secretPage', () => {
 
     // Assert
     expect(making).toThrow('The issuer page of the Notes API key must be an https URL')
+  })
+})
+
+const HarvestKeySchema = z.object({ accountId: z.string(), token: z.string() })
+
+type HarvestKey = z.infer<typeof HarvestKeySchema>
+
+const ACCOUNT_PROBLEM = 'The Harvest account ID is the number shown beside the token; enter the digits alone.'
+
+// A sign-in that needs two values on one page, as Harvest does: an account id the human sees and a token kept hidden.
+const harvestSignIn = (check: (value: string) => unknown): ISignIn<NoTarget, HarvestKey> => {
+  const signIn = createSignIn<NoTarget, HarvestKey>({
+    serverInfo: { name: nextServer(), version: '0.0.0' },
+    prefix: 'harvest',
+    label: 'Harvest sign-in',
+    schema: HarvestKeySchema,
+    slot: () => 'token',
+    acquire: (_target, ctx) =>
+      secretFields({
+        title: 'Harvest personal access token',
+        issuerPage: 'https://id.getharvest.com/developers',
+        details: ['Create a token there; the page shows the account ID beside it.'],
+        fields: [
+          { name: 'accountId', label: 'Harvest account ID', kind: 'line', check },
+          { name: 'token', label: 'Personal access token', kind: 'secret' },
+        ],
+      })(ctx),
+    verify: () => Promise.resolve('ada@harvest.example'),
+    check: () => Promise.resolve('ada@harvest.example'),
+  })
+
+  onTestFinished(() => signIn.close())
+
+  return signIn
+}
+
+const digitsOnly = (value: string): void => {
+  if (!/^\d+$/u.test(value)) {
+    throw new PublicToolError(ACCOUNT_PROBLEM, 'VALIDATION_ERROR')
+  }
+}
+
+// Seals any plaintext under the page's key, as only the page could: what a page that skipped its own checks would send.
+const sealPlaintext = (html: string, plaintext: string): Promise<unknown> => {
+  const config: unknown = JSON.parse(/const config = (\{.*\})\n/u.exec(html)?.[1] ?? 'null')
+  const seal = runInThisContext(`(${SEAL_SOURCE.replace('const seal = ', '')})`) as (
+    page: unknown,
+    secret: string
+  ) => Promise<unknown>
+
+  return seal(config, plaintext)
+}
+
+describe('[secret-page] secretFields', () => {
+  it('should store the fields the page seals, trimmed and checked, and show none of them back', async () => {
+    // Arrange
+    const browser = mockOpeningBrowser(onTestFinished)
+    const signIn = harvestSignIn(digitsOnly)
+    const { attempt } = await signIn.start({}, UNCANCELLED)
+    const path = browser.opened[0] ?? ''
+    const html = await readFile(path, 'utf8')
+
+    // Act
+    const submitted = await submitSecretPage(html, { accountId: ' 1234567 ', token: 'pat-SECRET-91' })
+    const phase = await untilSettled(signIn, attempt.attemptId)
+    const shown = JSON.stringify([attempt, await signIn.status({}, { attemptId: attempt.attemptId }, UNCANCELLED)])
+
+    // Assert
+    expect({ status: submitted.status, phase }).toStrictEqual({ status: 204, phase: 'signed_in' })
+    expect(await signIn.credential({}, UNCANCELLED)).toStrictEqual({ accountId: '1234567', token: 'pat-SECRET-91' })
+
+    expect(attempt.approve).toBe(
+      'Fill in the Harvest personal access token (Harvest account ID, Personal access token) from ' +
+        'https://id.getharvest.com/developers in the page that opened in the browser and press Send.'
+    )
+
+    expect(html).toContain(
+      '<p>Get them from <a href="https://id.getharvest.com/developers" rel="noreferrer noopener" target="_blank">' +
+        'https://id.getharvest.com/developers</a>, fill them in here and press Send. They are encrypted on this page ' +
+        'and go only to the server that opened it.</p>\n<p>Create a token there; the page shows the account ID beside it.</p>\n' +
+        '<label for="field-0">Harvest account ID</label>\n<input id="field-0" type="text" autocomplete="off" spellcheck="false">\n' +
+        '<label for="field-1">Personal access token</label>\n<input id="field-1" type="password" autocomplete="off" spellcheck="false">\n'
+    )
+
+    expect(html).toContain("for (const input of inputs) input.value = ''")
+    expect(shown).not.toMatch(/1234567|pat-SECRET-91/u)
+    expect(existsSync(path)).toBe(false)
+  })
+
+  it.for([
+    ['a public refusal', digitsOnly, ACCOUNT_PROBLEM],
+    [
+      'any other throw',
+      (value: string): never => {
+        throw new Error(`bad account ${value}`)
+      },
+      'The Harvest account ID given is not valid.',
+    ],
+  ] as const)(
+    'should end the attempt as failed, storing nothing, when a field check refuses a value with %s',
+    async ([, check, outcome]) => {
+      // Arrange
+      const browser = mockOpeningBrowser(onTestFinished)
+      const signIn = harvestSignIn(check)
+      const { attempt } = await signIn.start({}, UNCANCELLED)
+      const html = await readFile(browser.opened[0] ?? '', 'utf8')
+
+      // Act
+      const submitted = await submitSecretPage(html, { accountId: 'acme-PRIVATE-7', token: 'pat-SECRET-91' })
+      const phase = await untilSettled(signIn, attempt.attemptId)
+      const status = await signIn.status({}, { attemptId: attempt.attemptId }, UNCANCELLED)
+
+      // Assert
+      expect({ status: submitted.status, phase, outcome: status.attempt?.outcome }).toStrictEqual({
+        status: 422,
+        phase: 'failed',
+        outcome,
+      })
+
+      expect(JSON.stringify(status)).not.toMatch(/PRIVATE|SECRET/u)
+      await expect(signIn.credential({}, UNCANCELLED)).rejects.toMatchObject({ code: 'AUTH_MISSING' })
+    }
+  )
+
+  it('should keep waiting when an envelope leaves a field empty, misses one or adds one, then take the right one', async () => {
+    // Arrange - envelopes a page that skipped its own checks would send
+    const browser = mockOpeningBrowser(onTestFinished)
+    const signIn = harvestSignIn(digitsOnly)
+    const { attempt } = await signIn.start({}, UNCANCELLED)
+    const html = await readFile(browser.opened[0] ?? '', 'utf8')
+    const { url } = readSecretPage(html)
+
+    const plaintexts = [
+      { accountId: '', token: 'pat-1' },
+      { accountId: '', token: '' },
+      { token: 'pat-1' },
+      { accountId: '1', token: 'pat-1', extra: 'x' },
+    ]
+
+    // Act
+    const statuses = []
+
+    for (const plaintext of plaintexts) {
+      statuses.push(await send(url, { body: JSON.stringify(await sealPlaintext(html, JSON.stringify(plaintext))) }))
+    }
+
+    const pendingAfter = (await signIn.status({}, { attemptId: attempt.attemptId }, UNCANCELLED)).attempt?.phase
+    const right = await submitSecretPage(html, { accountId: '1', token: 'pat-1' })
+
+    // Assert
+    expect([...statuses, pendingAfter, right.status]).toStrictEqual([400, 400, 400, 400, 'pending', 204])
+    expect(await untilSettled(signIn, attempt.attemptId)).toBe('signed_in')
+  })
+
+  it.for([
+    ['no field', []],
+    [
+      'two fields with one name',
+      [
+        { name: 'token', label: 'Token', kind: 'secret' },
+        { name: 'token', label: 'Other token', kind: 'line' },
+      ],
+    ],
+  ] as const)('should refuse a page with %s', ([, fields]) => {
+    // Act
+    const making = (): unknown => secretFields({ title: 'Harvest token', issuerPage: ISSUER, fields })
+
+    // Assert
+    expect(making).toThrow('The Harvest token needs at least one field, each with its own name')
   })
 })

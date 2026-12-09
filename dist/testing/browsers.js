@@ -1,4 +1,6 @@
+import { request } from 'node:http';
 import { runInThisContext } from 'node:vm';
+import { z } from 'zod';
 import { SEAL_SOURCE } from '../secret-page.js';
 import { BROWSER_COMMAND } from '../sign-in.js';
 import { installExecFileFake } from './exec-file-fakes.js';
@@ -44,10 +46,13 @@ export const mockOpeningBrowser = (onCleanup) => {
     const opened = replaceBrowserCommand(onCleanup, (_url, options, callback, execFile) => execFile(process.execPath, ['-e', ''], options, callback));
     return { opened };
 };
-// The browser follows the launch page to the authorization URL but contacts only its loopback redirect, never Google.
+// The browser follows the launch page to the authorization URL but contacts only its loopback redirect, never Google. A
+// launch page that forwards nowhere (a secret page, such as the one for the OAuth client) it opens and leaves waiting.
 const GOOGLE_BROWSER = `
 const page = require('node:fs').readFileSync(process.argv[1], 'utf8')
-const forwarded = /content="0;url=([^"]*)"/u.exec(page)[1].replace(/&#(\\d+);/gu, (_, code) => String.fromCharCode(Number(code)))
+const forwarding = /content="0;url=([^"]*)"/u.exec(page)
+if (forwarding === null) process.exit(0)
+const forwarded = forwarding[1].replace(/&#(\\d+);/gu, (_, code) => String.fromCharCode(Number(code)))
 const auth = new URL(forwarded)
 const callback = new URL(auth.searchParams.get('redirect_uri'))
 if (callback.hostname !== '127.0.0.1' || callback.protocol !== 'http:') throw new Error('not loopback')
@@ -58,7 +63,8 @@ fetch(callback).then(async (response) => {
 }).catch(() => process.exit(1))
 `;
 // A browser for Google's sign-in: it returns to the loopback callback with the code `test-code` and the state it was
-// given ('success'), with Google's access_denied ('denied'), or with a foreign state ('mismatch').
+// given ('success'), with Google's access_denied ('denied'), or with a foreign state ('mismatch'). `finished` is the
+// first consent's answer; a secret page it opens and leaves to submitSecretPage, as mockOpeningBrowser does.
 export const mockGoogleBrowser = (onCleanup, mode = 'success') => {
     let answer = (_answered) => undefined;
     let fail = (_error) => undefined;
@@ -70,31 +76,64 @@ export const mockGoogleBrowser = (onCleanup, mode = 'success') => {
     // finished unread; its rejection is still there for a test that reads it.
     void finished.catch(() => undefined);
     const opened = replaceBrowserCommand(onCleanup, (path, options, callback, execFile) => execFile(process.execPath, ['-e', GOOGLE_BROWSER, path, mode], options, (error, stdout, stderr) => {
-        if (error === null) {
+        if (error === null && stdout !== '') {
             answer(JSON.parse(stdout));
         }
-        else {
+        else if (error !== null) {
             fail(error);
         }
         callback(error, stdout, stderr);
     }));
     return { opened, finished };
 };
-// The secret page as a browser holds it once loaded: its sealing and where it posts.
+const SecretConfigSchema = z.object({
+    url: z.string(),
+    fields: z.array(z.object({
+        name: z.string(),
+        label: z.string(),
+        kind: z.enum(['line', 'secret', 'file']),
+        isOptional: z.boolean(),
+    })),
+});
+// The secret page as a browser holds it once loaded: its fields, its sealing and where it posts.
 export const readSecretPage = (html) => {
     const config = /const config = (\{.*\})\n/u.exec(html)?.[1];
     if (config === undefined) {
         throw new Error('Not a secret page: it holds no config');
     }
     const parsed = JSON.parse(config);
+    const { url, fields } = SecretConfigSchema.parse(parsed);
     const seal = runInThisContext(`(${SEAL_SOURCE.replace('const seal = ', '')})`);
-    return { url: parsed.url, seal: (secret) => seal(parsed, secret) };
+    const values = (given) => {
+        const [only] = fields;
+        const byName = typeof given === 'string' && fields.length === 1 && only !== undefined ? { [only.name]: given } : given;
+        if (typeof byName === 'string' ||
+            Object.keys(byName).some((name) => !fields.some((field) => field.name === name))) {
+            throw new Error(`The page has the fields ${fields.map(({ name }) => name).join(', ')}`);
+        }
+        const filled = Object.fromEntries(fields.map(({ name, kind }) => [name, kind === 'file' ? (byName[name] ?? '') : (byName[name] ?? '').trim()]));
+        const empty = fields.find(({ name, isOptional }) => !isOptional && filled[name] === '');
+        if (empty !== undefined || Object.values(filled).every((value) => value === '')) {
+            throw new Error(`The page sends nothing while ${empty?.label ?? 'every field'} is empty`);
+        }
+        return filled;
+    };
+    return { url, fields, seal: (given) => seal(parsed, JSON.stringify(values(given))) };
 };
-// Does what the person and the page do: seals the secret and posts the envelope, to the page's listener or to `url`, as
-// the page's fetch sends it (a text/plain body). Returns the HTTP status and the envelope sent.
-export const submitSecretPage = async (html, secret, url) => {
+// Does what the person and the page do: seals what they gave and posts the envelope, to the page's listener or to
+// `url`, as the page's fetch sends it (a text/plain body). It posts with node:http, not fetch, so a test that replaces
+// fetch for the provider's API leaves it alone. Returns the HTTP status and the envelope sent.
+export const submitSecretPage = async (html, given, url) => {
     const page = readSecretPage(html);
-    const envelope = await page.seal(secret);
-    const response = await fetch(url ?? page.url, { method: 'POST', body: JSON.stringify(envelope) });
-    return { status: response.status, envelope };
+    const envelope = await page.seal(given);
+    const target = new URL(url ?? page.url);
+    const status = await new Promise((resolve, reject) => {
+        request(target, { method: 'POST', headers: { 'content-type': 'text/plain;charset=UTF-8' } }, (response) => {
+            response.resume();
+            resolve(response.statusCode ?? 0);
+        })
+            .on('error', reject)
+            .end(JSON.stringify(envelope));
+    });
+    return { status, envelope };
 };
