@@ -24,13 +24,14 @@ const captureStderr = (): string[] => {
   return written
 }
 
-// A package with one skill and a private HOME, so no test links into the user's own folders.
+// A package with one skill, a private HOME and a private kit state folder, so no test touches the user's own folders.
 const syncContext = async (): Promise<ISyncContext> => {
   const folder = await realpath(await mkdtemp(join(tmpdir(), 'mcp-kit-cli-')))
   onTestFinished(() => rm(folder, { recursive: true, force: true }))
   await mkdir(join(folder, 'pkg', 'skills', 'guide'), { recursive: true })
+  await writeFile(join(folder, 'pkg', 'package.json'), JSON.stringify({ name: 'misha-cli-test' }))
 
-  return { packageRoot: join(folder, 'pkg'), home: join(folder, 'home'), env: {} }
+  return { packageRoot: join(folder, 'pkg'), home: join(folder, 'home'), env: {}, stateFolder: join(folder, 'state') }
 }
 
 describe('[serve] runCli - the server command line', () => {
@@ -114,16 +115,15 @@ describe('[serve] runCli - the server command line', () => {
     expect(await readdir(join(context.home, '.claude', 'skills'))).toStrictEqual(isTaken ? [] : ['guide'])
     expect(written.at(-1)).toBe(
       isTaken
-        ? "Some of the package's links were not made: each taken name and failed folder is named above\n"
+        ? "Some of the package's links were not made: each name that is taken is named above\n"
         : `INFO  [ClientFiles] Linked ${join(context.home, '.agents', 'skills', 'guide')}\n`
     )
   })
 
-  it('should name a taken name and a client folder it could not use, and exit 1 from sync', async () => {
-    // Arrange - a hand-made skill folder in ~/.claude/skills, and a file where ~/.agents/skills should be
+  it('should fail sync as a whole with exit 1, naming a client folder it cannot use, and link nothing', async () => {
+    // Arrange - a file where ~/.agents/skills should be
     const written = captureStderr()
     const context = await syncContext()
-    await mkdir(join(context.home, '.claude', 'skills', 'guide'), { recursive: true })
     await mkdir(join(context.home, '.agents'), { recursive: true })
     await writeFile(join(context.home, '.agents', 'skills'), 'not a folder\n')
 
@@ -132,15 +132,8 @@ describe('[serve] runCli - the server command line', () => {
 
     // Assert
     expect(process.exitCode).toBe(1)
-    expect(written).toStrictEqual([
-      expect.stringMatching(
-        `^ERROR \\[ClientFiles\\] Linking into a client folder failed: .*${join(context.home, '.agents', 'skills')}`
-      ),
-      expect.stringMatching(
-        `^WARN  \\[ClientFiles\\] Left ${join(context.home, '.claude', 'skills', 'guide')} as it is`
-      ),
-      "Some of the package's links were not made: each taken name and failed folder is named above\n",
-    ])
+    expect(written).toStrictEqual([expect.stringContaining(join(context.home, '.agents', 'skills'))])
+    expect(await readdir(join(context.home, '.claude', 'skills'))).toStrictEqual([])
   })
 
   it("should refuse a package command named sync, the kit's own", async () => {

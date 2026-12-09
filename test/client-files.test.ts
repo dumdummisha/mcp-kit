@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import {
+  chmod,
   lstat,
   mkdir,
   mkdtemp,
@@ -14,15 +15,33 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
-import { type ISyncResult, syncClientFiles } from '../src/client-files.js'
+import { type ISyncContext, type ISyncResult, syncClientFiles } from '../src/client-files.js'
+import { readPrivateFile } from '../src/private-files.js'
 import { isBusy } from '../src/sqlite-lock.js'
 
-const NO_CHANGE: ISyncResult = { linked: [], replaced: [], removed: [], conflicts: [], failures: [] }
+// The record read is the sync's first step under its lock; a test replaces it once to act while the lock is held.
+vi.mock('../src/private-files.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/private-files.js')>()
+
+  return { ...actual, readPrivateFile: vi.fn(actual.readPrivateFile) }
+})
+
+const { readPrivateFile: readRecord } =
+  await vi.importActual<typeof import('../src/private-files.js')>('../src/private-files.js')
+
+const NO_CHANGE: ISyncResult = { linked: [], replaced: [], removed: [], conflicts: [] }
+
+// Holds the lock file named by its argument, as a sync does, and says so on stdout; it lives until it is killed.
+const HOLD_LOCK = `const { DatabaseSync } = require('node:sqlite')
+const lock = new DatabaseSync(process.argv[1], { timeout: 0 })
+lock.exec('BEGIN IMMEDIATE')
+process.stdout.write('held')
+process.stdin.resume()`
 
 // The sync logs every change and conflict to stderr; the tests read its result instead.
 beforeEach(() => {
@@ -33,7 +52,7 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-// A private folder, with links resolved, so the targets the sync writes compare equal to paths built from it.
+// A private folder, with links resolved, so the paths the sync records compare equal to paths built from it.
 const temporaryFolder = async (): Promise<string> => {
   const folder = await realpath(await mkdtemp(join(tmpdir(), 'mcp-kit-client-files-')))
   onTestFinished(() => rm(folder, { recursive: true, force: true }))
@@ -41,20 +60,20 @@ const temporaryFolder = async (): Promise<string> => {
   return folder
 }
 
-// A package with the skill folders and command files named, under the folder given.
+// A package named after its folder, with the skill folders and command files named, under the folder given.
 const makePackage = async (
   folder: string,
   name: string,
   { skills = [], commands = [] }: { skills?: string[]; commands?: string[] }
 ): Promise<string> => {
   const root = join(folder, name)
+  await mkdir(join(root, 'commands'), { recursive: true })
+  await writeFile(join(root, 'package.json'), JSON.stringify({ name: `misha-${basename(name)}` }))
 
   for (const skill of skills) {
     await mkdir(join(root, 'skills', skill), { recursive: true })
     await writeFile(join(root, 'skills', skill, 'SKILL.md'), `---\nname: ${skill}\ndescription: A skill.\n---\n`)
   }
-
-  await mkdir(join(root, 'commands'), { recursive: true })
 
   for (const command of commands) {
     await writeFile(join(root, 'commands', `${command}.md`), 'Run it.\n')
@@ -63,15 +82,20 @@ const makePackage = async (
   return root
 }
 
-// Holds the lock file named by its argument, as a sync does, and says so on stdout; it lives until it is killed.
-const HOLD_LOCK = `const { DatabaseSync } = require('node:sqlite')
-const lock = new DatabaseSync(process.argv[1], { timeout: 0 })
-lock.exec('BEGIN IMMEDIATE')
-process.stdout.write('held')
-setInterval(() => undefined, 1000)`
+// A context whose HOME and kit state folder are under the test's folder.
+const contextFor = (folder: string, packageRoot: string, home = 'home', env = {}): ISyncContext => ({
+  packageRoot,
+  home: join(folder, home),
+  env,
+  stateFolder: join(folder, 'state'),
+})
+
+const skillFolders = (home: string): string[] => [join(home, '.claude', 'skills'), join(home, '.agents', 'skills')]
 
 // Whether the lock was free: takes it with no wait and lets it go at once; false when another connection holds it.
-const tryLock = (db: DatabaseSync): boolean => {
+const tryLock = (path: string): boolean => {
+  const db = new DatabaseSync(path, { timeout: 0 })
+
   try {
     db.exec('BEGIN IMMEDIATE')
     db.exec('ROLLBACK')
@@ -83,13 +107,13 @@ const tryLock = (db: DatabaseSync): boolean => {
     }
 
     return false
+  } finally {
+    db.close()
   }
 }
 
-const skillFolders = (home: string): string[] => [join(home, '.claude', 'skills'), join(home, '.agents', 'skills')]
-
 describe('[client-files] syncClientFiles - linking a package into the clients', () => {
-  it('should link each skill folder into both skill folders and each command into both command folders', async () => {
+  it('should link each skill and command into both of its folders, and record every link it made', async () => {
     // Arrange
     const folder = await temporaryFolder()
     const home = join(folder, 'home')
@@ -97,7 +121,7 @@ describe('[client-files] syncClientFiles - linking a package into the clients', 
     await writeFile(join(root, 'commands', 'notes.txt'), 'Not a command.\n')
 
     // Act
-    const result = await syncClientFiles({ packageRoot: root, home, env: {} })
+    const result = await syncClientFiles(contextFor(folder, root))
 
     // Assert
     const links = [
@@ -109,15 +133,21 @@ describe('[client-files] syncClientFiles - linking a package into the clients', 
       [join(home, '.config', 'opencode', 'commands', 'run.md'), join(root, 'commands', 'run.md')],
     ]
 
+    const record = JSON.parse(await readFile(join(folder, 'state', 'client-links.json'), 'utf8')) as {
+      links: { path: string; text: string; package: string }[]
+    }
+
     expect(result).toStrictEqual({ ...NO_CHANGE, linked: links.map(([path]) => path) })
     expect(await Promise.all(links.map(([path]) => readlink(path ?? '')))).toStrictEqual(links.map(([, to]) => to))
-    expect(await readFile(join(home, '.agents', 'skills', 'alpha', 'SKILL.md'), 'utf8')).toContain('name: alpha')
+    expect(record.links.map(({ path, text, package: owner }) => [path, text, owner])).toStrictEqual(
+      links.map(([path, text]) => [path, text, 'misha-pkg'])
+    )
   })
 
   it('should change nothing when the links are already in place', async () => {
     // Arrange
     const folder = await temporaryFolder()
-    const context = { packageRoot: await makePackage(folder, 'pkg', { skills: ['alpha'] }), home: folder, env: {} }
+    const context = contextFor(folder, await makePackage(folder, 'pkg', { skills: ['alpha'] }))
     await syncClientFiles(context)
 
     // Act
@@ -127,16 +157,21 @@ describe('[client-files] syncClientFiles - linking a package into the clients', 
     expect(result).toStrictEqual(NO_CHANGE)
   })
 
-  it('should remove only its own links whose target is gone, and leave live aliases and foreign loops', async () => {
-    // Arrange - a hand-made alias to a live command, an own link to a live skill under another name, a looping link
+  it('should remove only its recorded links to a dropped skill, never a link it has no record of', async () => {
+    // Arrange - an alias to a live skill, a link through an offline folder link, and a looping link, none recorded
     const folder = await temporaryFolder()
     const home = join(folder, 'home')
-    const root = await makePackage(folder, 'pkg', { skills: ['alpha', 'beta'], commands: ['run'] })
-    const context = { packageRoot: root, home, env: {} }
+    const root = await makePackage(folder, 'pkg', { skills: ['alpha', 'beta'] })
+    const context = contextFor(folder, root)
     await syncClientFiles(context)
     await rm(join(root, 'skills', 'beta'), { recursive: true })
-    await symlink(join(root, 'commands', 'run.md'), join(home, '.claude', 'commands', 'ship.md'))
-    await symlink(join(root, 'skills', 'alpha'), join(home, '.agents', 'skills', 'alpha-alias'))
+    await symlink(join(folder, 'volume', 'shared'), join(root, 'skills', 'shared'))
+    const kept = { 'alpha-alias': join(root, 'skills', 'alpha'), 'my-guide': join(root, 'skills', 'shared', 'guide') }
+
+    for (const [name, text] of Object.entries(kept)) {
+      await symlink(text, join(home, '.agents', 'skills', name))
+    }
+
     await symlink('loop', join(home, '.agents', 'skills', 'loop'))
 
     // Act
@@ -148,88 +183,77 @@ describe('[client-files] syncClientFiles - linking a package into the clients', 
       removed: [join(home, '.claude', 'skills', 'beta'), join(home, '.agents', 'skills', 'beta')],
     })
 
-    expect(await readdir(join(home, '.claude', 'skills'))).toStrictEqual(['alpha'])
-    expect((await readdir(join(home, '.agents', 'skills'))).sort()).toStrictEqual(['alpha', 'alpha-alias', 'loop'])
-    expect(await readlink(join(home, '.claude', 'commands', 'ship.md'))).toBe(join(root, 'commands', 'run.md'))
+    expect((await readdir(join(home, '.agents', 'skills'))).sort()).toStrictEqual([
+      'alpha',
+      'alpha-alias',
+      'loop',
+      'my-guide',
+    ])
+
+    for (const [name, text] of Object.entries(kept)) {
+      expect(await readlink(join(home, '.agents', 'skills', name))).toBe(text)
+    }
   })
 
-  it('should leave a broken link it does not own, a moved checkout and an unmounted file alike, and report it', async () => {
-    // Arrange - the links a checkout made before it moved, and a hand-made command whose file is gone
+  it('should relink its recorded links after the checkout moved', async () => {
+    // Arrange
     const folder = await temporaryFolder()
     const home = join(folder, 'home')
     const before = await makePackage(folder, 'pkg', { skills: ['alpha'], commands: ['run'] })
-    await syncClientFiles({ packageRoot: before, home, env: {} })
-    const after = join(folder, 'pkg-moved')
+    await syncClientFiles(contextFor(folder, before))
+    const after = join(folder, 'moved', 'pkg')
+    await mkdir(join(folder, 'moved'))
     await rename(before, after)
-    const opencodeRun = join(home, '.config', 'opencode', 'commands', 'run.md')
-    await rm(opencodeRun)
-    await symlink(join(folder, 'volume', 'run.md'), opencodeRun)
 
     // Act
-    const result = await syncClientFiles({ packageRoot: after, home, env: {} })
+    const result = await syncClientFiles(contextFor(folder, after))
 
     // Assert
-    const conflict = (path: string, found: string, kind: string, name: string) => ({
-      path,
-      found: `a link to ${found}`,
-      wanted: join(after, kind, name),
-    })
-
     expect(result).toStrictEqual({
       ...NO_CHANGE,
-      conflicts: [
-        conflict(join(home, '.claude', 'skills', 'alpha'), join(before, 'skills', 'alpha'), 'skills', 'alpha'),
-        conflict(join(home, '.agents', 'skills', 'alpha'), join(before, 'skills', 'alpha'), 'skills', 'alpha'),
-        conflict(join(home, '.claude', 'commands', 'run.md'), join(before, 'commands', 'run.md'), 'commands', 'run.md'),
-        conflict(opencodeRun, join(folder, 'volume', 'run.md'), 'commands', 'run.md'),
+      replaced: [
+        join(home, '.claude', 'skills', 'alpha'),
+        join(home, '.agents', 'skills', 'alpha'),
+        join(home, '.claude', 'commands', 'run.md'),
+        join(home, '.config', 'opencode', 'commands', 'run.md'),
       ],
     })
 
-    expect(await readlink(join(home, '.agents', 'skills', 'alpha'))).toBe(join(before, 'skills', 'alpha'))
-    expect(await readlink(opencodeRun)).toBe(join(folder, 'volume', 'run.md'))
+    expect(await readlink(join(home, '.agents', 'skills', 'alpha'))).toBe(join(after, 'skills', 'alpha'))
   })
 
-  it('should replace its own link that points at another place in the package', async () => {
-    // Arrange
-    const folder = await temporaryFolder()
-    const root = await makePackage(folder, 'pkg', { skills: ['alpha', 'beta'] })
-    await mkdir(join(folder, '.agents', 'skills'), { recursive: true })
-    await symlink(join(root, 'skills', 'beta'), join(folder, '.agents', 'skills', 'alpha'))
-
-    // Act
-    const result = await syncClientFiles({ packageRoot: root, home: folder, env: {} })
-
-    // Assert
-    expect(result.replaced).toStrictEqual([join(folder, '.agents', 'skills', 'alpha')])
-    expect(await readlink(join(folder, '.agents', 'skills', 'alpha'))).toBe(join(root, 'skills', 'alpha'))
-  })
-
-  it('should resolve a relative link from the folder that physically holds it, so another checkout is not own', async () => {
-    // Arrange - ~/.claude/skills links to a dotfiles folder whose relative link reaches the dotfiles' own checkout
+  it('should take every link it has no record of as taken, broken or not, even one with the text it wants', async () => {
+    // Arrange - a hand-made link with exactly the wanted text, and a command link to a file on an unmounted volume
     const folder = await temporaryFolder()
     const home = join(folder, 'home')
-    const root = await makePackage(folder, 'home/code/pkg', { skills: ['guide'] })
-    await makePackage(folder, 'dotfiles/code/pkg', { skills: ['guide'] })
-    await mkdir(join(folder, 'dotfiles', '.claude', 'skills'), { recursive: true })
-    await symlink(join(folder, 'dotfiles', '.claude'), join(home, '.claude'))
-    await symlink('../../code/pkg/skills/guide', join(folder, 'dotfiles', '.claude', 'skills', 'guide'))
+    const root = await makePackage(folder, 'pkg', { skills: ['alpha'], commands: ['run'] })
+    await mkdir(join(home, '.claude', 'skills'), { recursive: true })
+    await mkdir(join(home, '.config', 'opencode', 'commands'), { recursive: true })
+    await symlink(join(root, 'skills', 'alpha'), join(home, '.claude', 'skills', 'alpha'))
+    await symlink(join(folder, 'volume', 'run.md'), join(home, '.config', 'opencode', 'commands', 'run.md'))
 
     // Act
-    const result = await syncClientFiles({ packageRoot: root, home, env: {} })
+    const result = await syncClientFiles(contextFor(folder, root))
 
-    // Assert
+    // Assert - neither name is linked in its other folder
     expect(result).toStrictEqual({
       ...NO_CHANGE,
       conflicts: [
         {
-          path: join(home, '.claude', 'skills', 'guide'),
-          found: `a link to ${join(folder, 'dotfiles', 'code', 'pkg', 'skills', 'guide')}`,
-          wanted: join(root, 'skills', 'guide'),
+          path: join(home, '.claude', 'skills', 'alpha'),
+          found: `a link to ${join(root, 'skills', 'alpha')}`,
+          wanted: join(root, 'skills', 'alpha'),
+        },
+        {
+          path: join(home, '.config', 'opencode', 'commands', 'run.md'),
+          found: `a link to ${join(folder, 'volume', 'run.md')}`,
+          wanted: join(root, 'commands', 'run.md'),
         },
       ],
     })
 
-    expect(await readlink(join(home, '.claude', 'skills', 'guide'))).toBe('../../code/pkg/skills/guide')
+    expect(await readdir(join(home, '.agents', 'skills'))).toStrictEqual([])
+    expect(await readdir(join(home, '.claude', 'commands'))).toStrictEqual([])
   })
 
   it('should leave a real folder at a wanted name as it is, report it, and link that name in no folder', async () => {
@@ -241,7 +265,7 @@ describe('[client-files] syncClientFiles - linking a package into the clients', 
     await writeFile(join(home, '.claude', 'skills', 'alpha', 'SKILL.md'), 'hand-made\n')
 
     // Act
-    const result = await syncClientFiles({ packageRoot: root, home, env: {} })
+    const result = await syncClientFiles(contextFor(folder, root))
 
     // Assert
     expect(result).toStrictEqual({
@@ -255,94 +279,109 @@ describe('[client-files] syncClientFiles - linking a package into the clients', 
     expect(await readdir(join(home, '.agents', 'skills'))).toStrictEqual([])
   })
 
-  it("should not fill a folder another server's link in the other folder already claims", async () => {
-    // Arrange - a start killed between folders, or one without the Claude profile override, left one link only
+  it("should not fill a folder when another package's recorded link holds the name in the other folder", async () => {
+    // Arrange - the first package's Claude link was removed by hand; its link in ~/.agents/skills stays
     const folder = await temporaryFolder()
     const home = join(folder, 'home')
     const first = await makePackage(folder, 'first', { skills: ['alpha'] })
     const second = await makePackage(folder, 'second', { skills: ['alpha'] })
-    await mkdir(join(home, '.agents', 'skills'), { recursive: true })
-    await symlink(join(first, 'skills', 'alpha'), join(home, '.agents', 'skills', 'alpha'))
+    await syncClientFiles(contextFor(folder, first))
+    await rm(join(home, '.claude', 'skills', 'alpha'))
 
     // Act
-    const result = await syncClientFiles({ packageRoot: second, home, env: {} })
+    const result = await syncClientFiles(contextFor(folder, second))
 
     // Assert
     expect(result.conflicts.map(({ path }) => path)).toStrictEqual([join(home, '.agents', 'skills', 'alpha')])
     expect(await readdir(join(home, '.claude', 'skills'))).toStrictEqual([])
   })
 
-  it('should keep a conflict it found and still sync the other folders when a client folder cannot be used', async () => {
-    // Arrange - a hand-made skill folder, and a file where ~/.agents/skills should be
+  it('should drop from its record a link someone changed, leave the link, and take the name as a conflict', async () => {
+    // Arrange - the owner points the recorded ~/.agents/skills/alpha at a folder of their own
+    const folder = await temporaryFolder()
+    const home = join(folder, 'home')
+    const root = await makePackage(folder, 'pkg', { skills: ['alpha'] })
+    const context = contextFor(folder, root)
+    await syncClientFiles(context)
+    await rm(join(home, '.agents', 'skills', 'alpha'))
+    await symlink(join(folder, 'mine'), join(home, '.agents', 'skills', 'alpha'))
+
+    // Act
+    const result = await syncClientFiles(context)
+    const again = await syncClientFiles(context)
+
+    // Assert
+    const record = await readFile(join(folder, 'state', 'client-links.json'), 'utf8')
+
+    expect(result.conflicts.map(({ path }) => path)).toStrictEqual([join(home, '.agents', 'skills', 'alpha')])
+    expect(again).toStrictEqual(result)
+    expect(await readlink(join(home, '.agents', 'skills', 'alpha'))).toBe(join(folder, 'mine'))
+    expect(record).not.toContain(join(home, '.agents', 'skills', 'alpha'))
+  })
+
+  it('should take two client folders with one real path as one destination', async () => {
+    // Arrange - ~/.claude/skills is a link to ~/.agents/skills
+    const folder = await temporaryFolder()
+    const home = join(folder, 'home')
+    const root = await makePackage(folder, 'pkg', { skills: ['alpha'] })
+    await mkdir(join(home, '.agents', 'skills'), { recursive: true })
+    await mkdir(join(home, '.claude'), { recursive: true })
+    await symlink(join(home, '.agents', 'skills'), join(home, '.claude', 'skills'))
+    const context = contextFor(folder, root)
+
+    // Act
+    const first = await syncClientFiles(context)
+    const second = await syncClientFiles(context)
+
+    // Assert
+    expect(first).toStrictEqual({ ...NO_CHANGE, linked: [join(home, '.agents', 'skills', 'alpha')] })
+    expect(second).toStrictEqual(NO_CHANGE)
+  })
+
+  it('should report the conflicts it found, keep the record of what it linked, and fail when a folder rejects a write', async () => {
+    // Arrange - a hand-made skill folder, and an OpenCode command folder nobody may write to
     const folder = await temporaryFolder()
     const home = join(folder, 'home')
     const root = await makePackage(folder, 'pkg', { skills: ['alpha'], commands: ['run'] })
+    const written = vi.mocked(process.stderr.write)
+    const locked = join(home, '.config', 'opencode', 'commands')
     await mkdir(join(home, '.claude', 'skills', 'alpha'), { recursive: true })
-    await mkdir(join(home, '.agents'), { recursive: true })
-    await writeFile(join(home, '.agents', 'skills'), 'not a folder\n')
+    await mkdir(locked, { recursive: true })
+    await chmod(locked, 0o500)
+    onTestFinished(() => chmod(locked, 0o700))
 
     // Act
-    const result = await syncClientFiles({ packageRoot: root, home, env: {} })
+    const syncing = syncClientFiles(contextFor(folder, root))
 
     // Assert
-    expect(result.conflicts.map(({ path }) => path)).toStrictEqual([join(home, '.claude', 'skills', 'alpha')])
-    expect(result.failures).toHaveLength(1)
-    expect(result.failures[0]).toContain(join(home, '.agents', 'skills'))
-    expect(result.linked).toStrictEqual([
-      join(home, '.claude', 'commands', 'run.md'),
-      join(home, '.config', 'opencode', 'commands', 'run.md'),
-    ])
+    await expect(syncing).rejects.toThrow(join(locked, 'run.md'))
+    expect(written.mock.calls.map(([line]) => String(line).slice(0, 25))).toContain('WARN  [ClientFiles] Left ')
+    expect(await readFile(join(folder, 'state', 'client-links.json'), 'utf8')).toContain(
+      join(home, '.claude', 'commands', 'run.md')
+    )
   })
 
-  it('should leave a name another server linked first to it, and report the link that is there', async () => {
-    // Arrange
+  it('should leave the links whole when two starts of one server sync at once', async () => {
+    // Arrange - one recorded link to replace after a move, and one link to create, in each folder
     const folder = await temporaryFolder()
     const home = join(folder, 'home')
-    const first = await makePackage(folder, 'first', { skills: ['alpha'] })
-    const second = await makePackage(folder, 'second', { skills: ['alpha'] })
-    await syncClientFiles({ packageRoot: first, home, env: {} })
-
-    // Act
-    const result = await syncClientFiles({ packageRoot: second, home, env: {} })
-
-    // Assert
-    const conflict = (path: string) => ({
-      path,
-      found: `a link to ${join(first, 'skills', 'alpha')}`,
-      wanted: join(second, 'skills', 'alpha'),
-    })
-
-    expect(result).toStrictEqual({
-      ...NO_CHANGE,
-      conflicts: skillFolders(home).map((skills) => conflict(join(skills, 'alpha'))),
-    })
-    expect(await readlink(join(home, '.claude', 'skills', 'alpha'))).toBe(join(first, 'skills', 'alpha'))
-  })
-
-  it('should leave the links whole and its folders clean when two starts of one server sync at once', async () => {
-    // Arrange - one link to create, one own link to replace and one dropped skill's link to remove, in each folder
-    const folder = await temporaryFolder()
-    const home = join(folder, 'home')
-    const root = await makePackage(folder, 'pkg', { skills: ['alpha', 'beta'] })
-
-    for (const skills of skillFolders(home)) {
-      await mkdir(skills, { recursive: true })
-      await symlink(join(root, 'skills', 'alpha'), join(skills, 'beta'))
-      await symlink(join(root, 'skills', 'gamma'), join(skills, 'gamma'))
-    }
-
-    const context = { packageRoot: root, home, env: {} }
+    const before = await makePackage(folder, 'pkg', { skills: ['alpha'] })
+    await syncClientFiles(contextFor(folder, before))
+    await mkdir(join(folder, 'moved'))
+    const root = join(folder, 'moved', 'pkg')
+    await rename(before, root)
+    await mkdir(join(root, 'skills', 'beta'))
+    const context = contextFor(folder, root)
 
     // Act
     const results = await Promise.all([syncClientFiles(context), syncClientFiles(context)])
 
     // Assert
-    expect(results.flatMap(({ conflicts, failures }) => [...conflicts, ...failures])).toStrictEqual([])
+    expect(results.flatMap(({ conflicts }) => conflicts)).toStrictEqual([])
 
     for (const skills of skillFolders(home)) {
       expect((await readdir(skills)).sort()).toStrictEqual(['alpha', 'beta'])
       expect(await readlink(join(skills, 'alpha'))).toBe(join(root, 'skills', 'alpha'))
-      expect(await readlink(join(skills, 'beta'))).toBe(join(root, 'skills', 'beta'))
     }
   })
 
@@ -350,13 +389,11 @@ describe('[client-files] syncClientFiles - linking a package into the clients', 
     // Arrange
     const folder = await temporaryFolder()
     const home = join(folder, 'home')
-    const roots = [
-      await makePackage(folder, 'first', { skills: ['alpha'] }),
-      await makePackage(folder, 'second', { skills: ['alpha'] }),
-    ]
+    const first = await makePackage(folder, 'first', { skills: ['alpha'] })
+    const roots = [first, await makePackage(folder, 'second', { skills: ['alpha'] })]
 
     // Act
-    const results = await Promise.all(roots.map((root) => syncClientFiles({ packageRoot: root, home, env: {} })))
+    const results = await Promise.all(roots.map((root) => syncClientFiles(contextFor(folder, root))))
 
     // Assert - the winner made both links and reported nothing; the other reported both paths
     const winner = results.findIndex(({ conflicts }) => conflicts.length === 0)
@@ -365,86 +402,76 @@ describe('[client-files] syncClientFiles - linking a package into the clients', 
     expect(await Promise.all(paths.map((path) => readlink(path)))).toStrictEqual(
       paths.map(() => join(roots[winner] ?? '', 'skills', 'alpha'))
     )
+
     expect(results[1 - winner]?.conflicts.map(({ path }) => path)).toStrictEqual(paths)
   })
 
-  it('should keep every writer of a folder out while it works, whatever HOME the other writer has', async () => {
-    // Arrange - a dropped skill's broken link in a shared Claude profile, and a claimant of that name with another HOME
+  it('should keep every other sync out while it works, whatever HOME that sync has', async () => {
+    // Arrange - a dropped skill's recorded link in a shared Claude profile, and a claimant with another HOME
     const folder = await temporaryFolder()
     const profile = join(folder, 'profile')
     const env = { CLAUDE_CONFIG_DIR: profile }
     const dropped = await makePackage(folder, 'dropped', { skills: ['alpha'] })
     const claimant = await makePackage(folder, 'claimant', { skills: ['alpha'] })
-    await syncClientFiles({ packageRoot: dropped, home: join(folder, 'home-a'), env })
+    await syncClientFiles(contextFor(folder, dropped, 'home-a', env))
     await rm(join(dropped, 'skills', 'alpha'), { recursive: true })
     let holding!: () => void
     let releasing!: () => void
     const held = new Promise<void>((resolve) => (holding = resolve))
     const release = new Promise<void>((resolve) => (releasing = resolve))
 
-    const cleaning = syncClientFiles({
-      packageRoot: dropped,
-      home: join(folder, 'home-a'),
-      env,
-      onLocked: async () => {
-        holding()
-        await release
-      },
+    vi.mocked(readPrivateFile).mockImplementationOnce(async (...args) => {
+      holding()
+      await release
+
+      return readRecord(...args)
     })
 
+    const cleaning = syncClientFiles(contextFor(folder, dropped, 'home-a', env))
     await held
 
-    // Act - while the cleaner holds its locks, probe the profile folder's lock and start the claimant
-    const probe = new DatabaseSync(join(profile, '.skills.mcp-kit.lock'), { timeout: 0 })
-    const isLocked = tryLock(probe)
-    probe.close()
-    const claiming = syncClientFiles({ packageRoot: claimant, home: join(folder, 'home-b'), env })
-    const linkWhileHeld = await readlink(join(profile, 'skills', 'alpha'))
+    // Act - while the cleaner holds the lock, probe it and start the claimant
+    const isFree = tryLock(join(folder, 'state', 'client-links.lock'))
+    const claiming = syncClientFiles(contextFor(folder, claimant, 'home-b', env))
     releasing()
     const [cleaned, claimed] = await Promise.all([cleaning, claiming])
 
-    // Assert
-    expect(isLocked).toBe(false)
-    expect(linkWhileHeld).toBe(join(dropped, 'skills', 'alpha'))
+    // Assert - the claimant ran only after the cleaner removed the dropped link
+    expect(isFree).toBe(false)
     expect(cleaned.removed).toContain(join(profile, 'skills', 'alpha'))
 
     expect(claimed).toStrictEqual({
       ...NO_CHANGE,
       linked: [join(profile, 'skills', 'alpha'), join(folder, 'home-b', '.agents', 'skills', 'alpha')],
     })
-
-    expect(await readlink(join(profile, 'skills', 'alpha'))).toBe(join(claimant, 'skills', 'alpha'))
   })
 
-  it('should read the package only once it holds its locks, so a skill dropped while it waited is not linked', async () => {
-    // Arrange - the package drops beta while the sync waits for its locks
+  it('should read the package only once it holds the lock, so a skill dropped while it waited is not linked', async () => {
+    // Arrange - the package drops beta while the sync holds the lock
     const folder = await temporaryFolder()
     const home = join(folder, 'home')
     const root = await makePackage(folder, 'pkg', { skills: ['alpha', 'beta'] })
 
-    // Act
-    const result = await syncClientFiles({
-      packageRoot: root,
-      home,
-      env: {},
-      onLocked: () => rm(join(root, 'skills', 'beta'), { recursive: true }),
+    vi.mocked(readPrivateFile).mockImplementationOnce(async (...args) => {
+      await rm(join(root, 'skills', 'beta'), { recursive: true })
+
+      return readRecord(...args)
     })
+
+    // Act
+    const result = await syncClientFiles(contextFor(folder, root))
 
     // Assert
-    expect(result).toStrictEqual({
-      ...NO_CHANGE,
-      linked: [join(home, '.claude', 'skills', 'alpha'), join(home, '.agents', 'skills', 'alpha')],
-    })
+    expect(result).toStrictEqual({ ...NO_CHANGE, linked: skillFolders(home).map((skills) => join(skills, 'alpha')) })
   })
 
-  it('should take a folder lock its holder held when it died, without removing the lock file', async () => {
-    // Arrange - a child process holds the skills folder's lock until it is killed
+  it('should take the lock its holder held when it died, without removing the lock file', async () => {
+    // Arrange - a child process holds the lock until it is killed
     const folder = await temporaryFolder()
-    const home = join(folder, 'home')
     const root = await makePackage(folder, 'pkg', { skills: ['alpha'] })
-    await mkdir(join(home, '.agents', 'skills'), { recursive: true })
-    const lock = join(home, '.agents', '.skills.mcp-kit.lock')
-    const holder = spawn(process.execPath, ['-e', HOLD_LOCK, lock], { stdio: ['ignore', 'pipe', 'ignore'] })
+    const lock = join(folder, 'state', 'client-links.lock')
+    await mkdir(join(folder, 'state'), { mode: 0o700 })
+    const holder = spawn(process.execPath, ['-e', HOLD_LOCK, lock], { stdio: ['pipe', 'pipe', 'ignore'] })
     const exited = once(holder, 'exit')
 
     onTestFinished(async () => {
@@ -457,46 +484,13 @@ describe('[client-files] syncClientFiles - linking a package into the clients', 
     await Promise.race([once(holder.stdout, 'data'), exited.then(() => Promise.reject(new Error('the holder exited')))])
 
     // Act
-    const syncing = syncClientFiles({ packageRoot: root, home, env: {} })
+    const syncing = syncClientFiles(contextFor(folder, root))
     holder.kill('SIGKILL')
     const result = await syncing
 
     // Assert
-    expect(result.linked).toContain(join(home, '.agents', 'skills', 'alpha'))
-    expect(result.failures).toStrictEqual([])
+    expect(result.linked).toContain(join(folder, 'home', '.agents', 'skills', 'alpha'))
     expect((await lstat(lock)).isFile()).toBe(true)
-  })
-
-  it('should decide by what a link reaches, so a linked folder followed by .. in its target is not taken for own', async () => {
-    // Arrange - pkg/skills/shared links into another package; "shared/.." there reaches the other package's skills/
-    const folder = await temporaryFolder()
-    const home = join(folder, 'home')
-    const root = await makePackage(folder, 'pkg', { skills: ['alpha'] })
-    const other = await makePackage(folder, 'other', { skills: ['alpha', 'guide', 'shared'] })
-    await symlink(join(other, 'skills', 'shared'), join(root, 'skills', 'shared'))
-    await mkdir(join(home, '.claude', 'skills'), { recursive: true })
-    await mkdir(join(home, '.agents', 'skills'), { recursive: true })
-    const indirect = (name: string): string => `${root}/skills/shared/../${name}`
-    await symlink(indirect('guide'), join(home, '.agents', 'skills', 'my-guide'))
-    await symlink(indirect('alpha'), join(home, '.claude', 'skills', 'alpha'))
-
-    // Act
-    const result = await syncClientFiles({ packageRoot: root, home, env: {} })
-
-    // Assert - the alias to a live file stays, and the wanted name it really holds for another package is a conflict
-    expect(result).toStrictEqual({
-      ...NO_CHANGE,
-      conflicts: [
-        {
-          path: join(home, '.claude', 'skills', 'alpha'),
-          found: `a link to ${join(other, 'skills', 'alpha')}`,
-          wanted: join(root, 'skills', 'alpha'),
-        },
-      ],
-    })
-
-    expect(await readlink(join(home, '.agents', 'skills', 'my-guide'))).toBe(indirect('guide'))
-    expect(await readlink(join(home, '.claude', 'skills', 'alpha'))).toBe(indirect('alpha'))
   })
 
   it.for<[string, Record<string, string>, string, string]>([
@@ -515,7 +509,7 @@ describe('[client-files] syncClientFiles - linking a package into the clients', 
     const env = Object.fromEntries(Object.entries(variables).map(([name, value]) => [name, join(folder, value)]))
 
     // Act
-    const { linked } = await syncClientFiles({ packageRoot: root, home: join(folder, 'home'), env })
+    const { linked } = await syncClientFiles(contextFor(folder, root, 'home', env))
 
     // Assert
     expect(linked).toContain(join(folder, claudeSkills, 'alpha'))
@@ -530,46 +524,39 @@ describe('[client-files] syncClientFiles - linking a package into the clients', 
     const env = { OPENCODE_CONFIG_DIR: join(folder, 'opencode-config'), XDG_CONFIG_HOME: 'relative' }
 
     // Act
-    const result = await syncClientFiles({ packageRoot: root, home: join(folder, 'home'), env })
+    const { linked } = await syncClientFiles(contextFor(folder, root, 'home', env))
 
     // Assert
-    expect(result.failures).toStrictEqual([])
-    expect(result.linked).toContain(join(folder, 'opencode-config', 'commands', 'run.md'))
+    expect(linked).toContain(join(folder, 'opencode-config', 'commands', 'run.md'))
   })
 
-  it('should take an empty variable as unset, and fail only the folders a relative one names', async () => {
+  it('should take an empty variable as unset, and fail as a whole on a relative one, linking nothing', async () => {
     // Arrange
     const folder = await temporaryFolder()
-    const home = join(folder, 'home')
     const root = await makePackage(folder, 'pkg', { skills: ['alpha'] })
 
     // Act
-    const { linked } = await syncClientFiles({ packageRoot: root, home, env: { CLAUDE_CONFIG_DIR: '' } })
-    const refused = await syncClientFiles({ packageRoot: root, home: folder, env: { CLAUDE_CONFIG_DIR: 'relative' } })
+    const { linked } = await syncClientFiles(contextFor(folder, root, 'home', { CLAUDE_CONFIG_DIR: '' }))
+    const refused = syncClientFiles(contextFor(folder, root, 'other-home', { CLAUDE_CONFIG_DIR: 'relative' }))
 
-    // Assert - the Claude Code skill and command folders fail; ~/.agents/skills is still linked
-    expect(linked).toContain(join(home, '.claude', 'skills', 'alpha'))
-    expect(refused.failures).toStrictEqual([
-      'CLAUDE_CONFIG_DIR is "relative", not an absolute path, so the folder the client reads is unknown',
-      'CLAUDE_CONFIG_DIR is "relative", not an absolute path, so the folder the client reads is unknown',
-    ])
-    expect(refused.linked).toStrictEqual([join(folder, '.agents', 'skills', 'alpha')])
+    // Assert
+    expect(linked).toContain(join(folder, 'home', '.claude', 'skills', 'alpha'))
+    await expect(refused).rejects.toThrow('CLAUDE_CONFIG_DIR is "relative", not an absolute path')
+    expect((await readdir(folder)).sort()).toStrictEqual(['home', 'pkg', 'state'])
   })
 
-  it('should link nothing for a package without skills/ or commands/, leaving the client folders empty', async () => {
+  it('should link nothing for a package without skills/ or commands/', async () => {
     // Arrange
     const folder = await temporaryFolder()
-    const home = join(folder, 'home')
     const root = join(folder, 'pkg')
-    await mkdir(home)
     await mkdir(root)
+    await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'misha-empty' }))
 
     // Act
-    const result = await syncClientFiles({ packageRoot: root, home, env: {} })
+    const result = await syncClientFiles(contextFor(folder, root))
 
     // Assert
     expect(result).toStrictEqual(NO_CHANGE)
-    expect(await readdir(join(home, '.agents', 'skills'))).toStrictEqual([])
-    expect(await readdir(join(home, '.config', 'opencode', 'commands'))).toStrictEqual([])
+    expect(await readdir(join(folder, 'home', '.agents', 'skills'))).toStrictEqual([])
   })
 })

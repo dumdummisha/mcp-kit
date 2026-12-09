@@ -47,7 +47,7 @@ export const serveOverStdio = (createServer, { close } = {}) => {
 };
 // The server's command line: no arguments serves MCP over stdio and then links the package's skills and commands into
 // the clients' folders; a known subcommand runs and exits. `sync` is always known: it links them once and exits 1 on a
-// conflict or a failed folder, so an installer can run it before the first session. Anything else is refused with the usage on stderr and
+// conflict or a failure, so an installer can run it before the first session. Anything else is refused with the usage on stderr and
 // exit status 2, so a mistyped command never starts a server that waits on stdin. A refusal never repeats what was
 // typed, since a person may have pasted a credential as an argument. `context` says where the links go and what they
 // point at, the running server's package and HOME unless given.
@@ -57,9 +57,9 @@ export const runCli = async ({ serve, commands: packageCommands = {} }, args = p
     }
     const sync = async () => syncClientFiles(context ?? (await processSyncContext()));
     const syncCommand = async () => {
-        const { conflicts, failures } = await sync();
-        if (conflicts.length > 0 || failures.length > 0) {
-            throw new Error("Some of the package's links were not made: each taken name and failed folder is named above");
+        const { conflicts } = await sync();
+        if (conflicts.length > 0) {
+            throw new Error("Some of the package's links were not made: each name that is taken is named above");
         }
     };
     const commands = { ...packageCommands, [SYNC_COMMAND]: syncCommand };
@@ -67,7 +67,7 @@ export const runCli = async ({ serve, commands: packageCommands = {} }, args = p
     if (name === undefined) {
         await serve();
         // After serving starts, so discovery never waits on it. The tools do not depend on the links, so a failure is
-        // logged and the server keeps serving, as it does on a conflict or a failed folder, which the sync logs.
+        // logged and the server keeps serving, as it does on a conflict or a failure, which the sync logs.
         await sync().catch((error) => {
             logger.error(`Linking the package's skills and commands failed: ${errorMessage(error)}`);
         });

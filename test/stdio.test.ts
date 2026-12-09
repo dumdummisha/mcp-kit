@@ -185,7 +185,7 @@ describe('[testing] stagePackage', () => {
     const staged = await stagePackage(root, (cleanup) => cleanups.push(cleanup))
 
     // Assert
-    expect((await readdir(staged)).sort()).toStrictEqual(['hooks', 'mcp.json', 'skills'])
+    expect((await readdir(staged)).sort()).toStrictEqual(['hooks', 'mcp.json', 'package.json', 'skills'])
     expect(await readFile(join(staged, 'mcp.json'), 'utf8')).toBe('{"mcpServers":{}}\n')
   })
 
@@ -208,7 +208,7 @@ describe('[testing] stagePackage', () => {
     const staged = await stagePackage(root, (cleanup) => cleanups.push(cleanup))
 
     // Assert
-    expect((await readdir(staged)).sort()).toStrictEqual(['dist', 'profiles', 'rules'])
+    expect((await readdir(staged)).sort()).toStrictEqual(['dist', 'package.json', 'profiles', 'rules'])
     expect(await readdir(join(staged, 'rules'))).toStrictEqual(['worker-rules.md'])
     expect(await readFile(join(staged, 'profiles', 'review.md'), 'utf8')).toBe('# Review\n')
   })

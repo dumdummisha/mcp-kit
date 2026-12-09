@@ -7,7 +7,7 @@ import { Client } from '@modelcontextprotocol/client';
 import { deserializeMessage } from '@modelcontextprotocol/server';
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { z } from 'zod';
-import { CLIENT_FOLDER_VARIABLES } from '../client-files.js';
+import { STATE_FOLDER_VARIABLE, SYNC_VARIABLES } from '../client-files.js';
 import { isPackagePath, statIfPresent } from '../fs.js';
 import { KILL_GRACE_MS, terminateGroup } from '../process-group.js';
 // How much of a stray stdout line an error quotes: one 80-column terminal line, so the message stays readable.
@@ -49,7 +49,12 @@ export const startStdioServer = async ({ executable, args = [], cwd, env = {} },
     home = await mkdtemp(join(tmpdir(), 'mcp-kit-home-'));
     child = spawn(executable, args, {
         cwd,
-        env: { PATH: process.env.PATH ?? '', ...withoutClientFolders(env), HOME: home },
+        env: {
+            PATH: process.env.PATH ?? '',
+            ...withoutSyncVariables(env),
+            [STATE_FOLDER_VARIABLE]: join(home, '.mcp-kit'),
+            HOME: home,
+        },
         stdio: ['pipe', 'pipe', 'inherit'],
         detached: true,
     });
@@ -76,8 +81,8 @@ export const startStdioServer = async ({ executable, args = [], cwd, env = {} },
     return { child, client, exited, home, strayOutput };
 };
 // The build lists a package's tools through this helper with the environment the package declares, which may name a
-// real client folder; without these variables a server's sync can only reach the private HOME.
-const withoutClientFolders = (env) => Object.fromEntries(Object.entries(env).filter(([name]) => !CLIENT_FOLDER_VARIABLES.includes(name)));
+// real client or state folder; without these variables a server's sync can only reach the private HOME.
+const withoutSyncVariables = (env) => Object.fromEntries(Object.entries(env).filter(([name]) => !SYNC_VARIABLES.includes(name)));
 // Splits stdout into lines as the SDK's stdio framing does (newline-delimited, a trailing carriage return dropped) and
 // rejects at the first line that does not parse as a JSON-RPC message. Bytes left without a newline when stdout ends
 // count as a last line: the SDK drops them, and they are output that is not a protocol message.
@@ -112,13 +117,14 @@ const LAYOUT_PARTS = ['dist', 'skills', 'commands', 'hooks', 'mcp.json'];
 const PATTERN_CHARACTERS = /[*?[\]{}!]/u;
 const PackageFilesSchema = z.object({ files: z.array(z.string()).optional() });
 // What a package runs from: what it ships, copied without the sources or node_modules into a temporary folder that the
-// teardown removes. A package ships the entries of its package.json files, so a run-time folder it adds there is staged
-// too; without files, the parts of the layout it has. Returns the staged folder.
+// teardown removes. A package ships its package.json, as npm always does, and the entries of its package.json files, so
+// a run-time folder it adds there is staged too; without files, the parts of the layout it has. Returns the staged
+// folder.
 export const stagePackage = async (root, onCleanup) => {
     const parts = await shippedParts(root);
     const staged = await mkdtemp(join(tmpdir(), 'mcp-kit-staged-'));
     onCleanup(() => rm(staged, { recursive: true, force: true }));
-    for (const part of parts) {
+    for (const part of ['package.json', ...parts]) {
         await cp(join(root, part), join(staged, part), { recursive: true });
     }
     return staged;

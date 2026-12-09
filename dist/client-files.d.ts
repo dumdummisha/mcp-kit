@@ -1,9 +1,10 @@
-export declare const CLIENT_FOLDER_VARIABLES: readonly ['CLAUDE_CONFIG_DIR', 'OPENCODE_CONFIG_DIR', 'XDG_CONFIG_HOME'];
+export declare const STATE_FOLDER_VARIABLE = "MCP_KIT_STATE_DIR";
+export declare const SYNC_VARIABLES: readonly ['CLAUDE_CONFIG_DIR', 'OPENCODE_CONFIG_DIR', 'XDG_CONFIG_HOME', "MCP_KIT_STATE_DIR"];
 export interface ISyncContext {
     packageRoot: string;
     home: string;
     env: NodeJS.ProcessEnv;
-    onLocked?: () => Promise<void>;
+    stateFolder: string;
 }
 export interface IClientFileConflict {
     path: string;
@@ -15,7 +16,6 @@ export interface ISyncResult {
     replaced: string[];
     removed: string[];
     conflicts: IClientFileConflict[];
-    failures: string[];
 }
 export declare const processSyncContext: () => Promise<ISyncContext>;
-export declare const syncClientFiles: ({ packageRoot, home, env, onLocked }: ISyncContext) => Promise<ISyncResult>;
+export declare const syncClientFiles: ({ packageRoot, home, env, stateFolder }: ISyncContext) => Promise<ISyncResult>;

@@ -44,7 +44,8 @@ beforeAll(async () => {
 
   staged = await stagePackage(root, (cleanup) => cleanups.unshift(cleanup))
   // An explicit CommonJS package scope above the staged copy: dist/ must still load as ES modules.
-  await writeFile(join(staged, 'package.json'), JSON.stringify({ type: 'commonjs' }))
+  const shipped = JSON.parse(await readFile(join(staged, 'package.json'), 'utf8')) as Record<string, unknown>
+  await writeFile(join(staged, 'package.json'), JSON.stringify({ ...shipped, type: 'commonjs' }))
 
   return async () => {
     for (const cleanup of cleanups) {
@@ -74,7 +75,8 @@ const runCommand = async (
 ): Promise<{ code: number | null; stderr: string }> => {
   const child = spawn(entry(), args, {
     cwd: staged,
-    env: { ...env, HOME: home, PATH: process.env.PATH ?? '' },
+    // The kit's state folder sits in the test's HOME, so no run reaches the account's own ~/.mcp-kit.
+    env: { ...env, HOME: home, MCP_KIT_STATE_DIR: join(home, '.mcp-kit'), PATH: process.env.PATH ?? '' },
     stdio: ['pipe', 'ignore', 'pipe'],
   })
 
