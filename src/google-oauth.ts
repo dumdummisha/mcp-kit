@@ -339,8 +339,8 @@ const requestToken = (
 
         if (isInvalidClient) {
           throw new PublicToolError(
-            'Google refused the OAuth client this sign-in uses (invalid_client): its secret was reset or the client ' +
-              'was deleted. Sign in again with replaceClient true to set up the current client.',
+            'Google refused the OAuth client used for this request (invalid_client). Sign in again, with ' +
+              'replaceClient true if the configured shared client itself needs correcting.',
             'AUTH_INVALID'
           )
         }

@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { existsSync } from 'node:fs'
-import { chmod, link, mkdir, mkdtemp, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { chmod, link, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -125,6 +125,7 @@ const SLOT_TARGET = z.object({ slot: z.string() })
 // A sign-in with targets of the given shape.
 const targetSignIn = <TTarget>(
   targetSchema: z.ZodType<TTarget>,
+  targetIdentity: (target: TTarget) => string,
   overrides: Partial<ISignInOptions<TTarget, string>>,
   server = nextServer()
 ): ISignIn<TTarget, string> => {
@@ -134,6 +135,7 @@ const targetSignIn = <TTarget>(
     label: 'test key',
     schema: z.string(),
     targetSchema,
+    targetIdentity,
     slot: () => 'test',
     acquire: () => Promise.resolve('value'),
     verify: () => Promise.resolve(null),
@@ -149,7 +151,7 @@ const targetSignIn = <TTarget>(
 const testSignIn = (
   overrides: Partial<ISignInOptions<NoTarget, string>>,
   server = nextServer()
-): ISignIn<NoTarget, string> => targetSignIn(NO_TARGET, overrides, server)
+): ISignIn<NoTarget, string> => targetSignIn(NO_TARGET, () => '', overrides, server)
 
 // A sign-in whose candidate arrives when the test says, and whose next verify can be held at a barrier of its own,
 // heedless of a cancel, as a provider call already sent is, so its commit can arrive after the attempt ended.
@@ -309,7 +311,7 @@ describe('[sign-in] createSignIn - attempts', () => {
 
   it('should name the attempt that superseded an older one, keeping its own result, refuse an unknown id and another target’s id', async () => {
     // Arrange
-    const sites = targetSignIn(SITE_TARGET, { slot: ({ site }) => `site-${site}` })
+    const sites = targetSignIn(SITE_TARGET, ({ site }) => site, { slot: ({ site }) => `site-${site}` })
     const { attempt: acme } = await sites.start({ site: 'acme' }, UNCANCELLED)
     const { attempt: newer } = await sites.start({ site: 'acme' }, UNCANCELLED)
 
@@ -377,12 +379,17 @@ describe('[sign-in] createSignIn - attempts', () => {
   it('should keep another claim’s lock when a claim whose name prefixes it starts', async () => {
     // Arrange - "launch-c-x" starts with "launch-c-", the prefix claim c's launch files once had
     const server = nextServer()
-    const named = targetSignIn(SLOT_TARGET, { slot: ({ slot }) => slot, acquire: untilEnded }, server)
+    const named = targetSignIn(
+      SLOT_TARGET,
+      ({ slot }) => slot,
+      { slot: ({ slot }) => slot, acquire: untilEnded },
+      server
+    )
     const other = await named.start({ slot: 'launch-c-x' }, UNCANCELLED)
 
     // Act
     await named.start({ slot: 'c' }, UNCANCELLED)
-    const again = await targetSignIn(SLOT_TARGET, { slot: ({ slot }) => slot }, server).start(
+    const again = await targetSignIn(SLOT_TARGET, ({ slot }) => slot, { slot: ({ slot }) => slot }, server).start(
       { slot: 'launch-c-x' },
       UNCANCELLED
     )
@@ -630,6 +637,7 @@ describe('[sign-in] createSignIn - shared scope and external credentials', () =>
       label: 'AWS SSO sign-in',
       schema: null,
       targetSchema: NO_TARGET,
+      targetIdentity: () => '',
       slot: () => 'sso-portal',
       acquire: () => Promise.resolve(undefined),
       verify: () => Promise.resolve('dev-profile'),
@@ -716,7 +724,7 @@ describe('[sign-in] createSignIn - state files', () => {
 
   it('should take a slot name up to the longest its lock file name allows, and refuse a longer one', async () => {
     // Arrange - NAME_MAX is 255 bytes and the longest derived name is "<slot>.update.lock-journal"
-    const signIn = targetSignIn(SLOT_TARGET, { slot: ({ slot }) => slot })
+    const signIn = targetSignIn(SLOT_TARGET, ({ slot }) => slot, { slot: ({ slot }) => slot })
     const longest = 'a'.repeat(255 - '.update.lock-journal'.length)
 
     // Act
@@ -759,7 +767,7 @@ describe('[sign-in] storedSignIn and the sign-in error', () => {
 
   it('should name the target in the login call of a sign-in with targets', () => {
     // Arrange
-    const signIn = targetSignIn(SITE_TARGET, { prefix: 'jira', slot: ({ site }) => `site-${site}` })
+    const signIn = targetSignIn(SITE_TARGET, ({ site }) => site, { prefix: 'jira', slot: ({ site }) => `site-${site}` })
 
     // Act
     const error = signIn.required('AUTH_EXPIRED', { site: 'acme' }, 'The Atlassian login expired.')
@@ -774,7 +782,7 @@ describe('[sign-in] storedSignIn and the sign-in error', () => {
 
   it('should refuse a slot that is not a safe file name', async () => {
     // Arrange
-    const signIn = targetSignIn(SITE_TARGET, { slot: ({ site }) => `site-${site}` })
+    const signIn = targetSignIn(SITE_TARGET, ({ site }) => site, { slot: ({ site }) => `site-${site}` })
 
     // Act
     const attempt = signIn.start({ site: '../escape' }, UNCANCELLED)
@@ -921,8 +929,8 @@ describe('[sign-in] createSignIn - review round 2', () => {
     // Arrange - another sign-in object holds claim c1; this one's c1 path is warm, so its join resolves first
     const server = nextServer()
     const sites = { slot: ({ slot }: { slot: string }) => slot, acquire: untilEnded }
-    const remote = targetSignIn(SLOT_TARGET, sites, server)
-    const local = targetSignIn(SLOT_TARGET, sites, server)
+    const remote = targetSignIn(SLOT_TARGET, ({ slot }) => slot, sites, server)
+    const local = targetSignIn(SLOT_TARGET, ({ slot }) => slot, sites, server)
     await remote.start({ slot: 'c1' }, UNCANCELLED)
     await local.start({ slot: 'c1' }, UNCANCELLED)
 
@@ -1072,6 +1080,7 @@ describe('[sign-in] createSignIn - review round 2', () => {
         label: 'AWS SSO sign-in',
         schema: null,
         targetSchema: NO_TARGET,
+        targetIdentity: () => '',
         slot: () => 'sso',
         acquire: () => Promise.resolve(undefined),
         verify: () => Promise.resolve(null),
@@ -1153,6 +1162,7 @@ describe('[sign-in] createSignIn - review round 3', () => {
 
     const signIn = targetSignIn(
       SLOT_TARGET,
+      ({ slot }) => slot,
       {
         ...accounts,
         acquire: async (_target, ctx) => {
@@ -1190,7 +1200,7 @@ describe('[sign-in] createSignIn - review round 3', () => {
     await closing
 
     // Assert
-    const observer = targetSignIn(SLOT_TARGET, accounts, server)
+    const observer = targetSignIn(SLOT_TARGET, ({ slot }) => slot, accounts, server)
 
     for (const slot of ['account-a', 'account-b']) {
       expect((await observer.status({ slot }, {}, UNCANCELLED)).attempt?.phase).toBe('interrupted')
@@ -1237,7 +1247,12 @@ describe('[sign-in] createSignIn - review round 3', () => {
     // Arrange - an attempt of another claim keeps the folder's watch reporting, the claim's files are known, and another
     // connection holds the state database
     const server = nextServer()
-    const sites = targetSignIn(SLOT_TARGET, { slot: ({ slot }) => slot, acquire: untilEnded }, server)
+    const sites = targetSignIn(
+      SLOT_TARGET,
+      ({ slot }) => slot,
+      { slot: ({ slot }) => slot, acquire: untilEnded },
+      server
+    )
     await sites.start({ slot: 'other' }, UNCANCELLED)
     const first = await sites.start({ slot: 'test' }, UNCANCELLED)
     await sites.cancel(first.attempt.attemptId, UNCANCELLED)
@@ -1399,7 +1414,7 @@ describe('[sign-in] createSignIn - review round 4', () => {
 describe('[sign-in] createSignIn - review round 5', () => {
   it('should name the successor of an attempt that another slot of its claim replaced', async () => {
     // Arrange - two sites share one claim (a callback port); site a's attempt ends, then site b's starts
-    const signIn = targetSignIn(SLOT_TARGET, {
+    const signIn = targetSignIn(SLOT_TARGET, ({ slot }) => slot, {
       slot: ({ slot }) => slot,
       claim: () => 'callback-port',
       acquire: untilEnded,
@@ -1516,6 +1531,7 @@ describe('[sign-in] createSignIn - writes after the commit', () => {
       label: 'AWS SSO sign-in',
       schema: null,
       targetSchema: NO_TARGET,
+      targetIdentity: () => '',
       slot: () => 'sso-portal',
       acquire: (_target, ctx) => {
         ctx.afterCommit(async () => void writes.push('ran'))
@@ -1556,6 +1572,7 @@ describe('[sign-in] createSignIn - writes after the commit', () => {
         label: 'AWS SSO sign-in',
         schema: null,
         targetSchema: NO_TARGET,
+        targetIdentity: () => '',
         slot: () => 'sso-portal',
         acquire: () => Promise.resolve(undefined),
         verify: () => Promise.resolve(null),
@@ -1575,6 +1592,7 @@ describe('[sign-in] createSignIn - signed-in targets', () => {
   const siteSignIn = (server = nextServer()): ISignIn<z.infer<typeof SITE_TARGET>, string> =>
     targetSignIn(
       SITE_TARGET,
+      ({ site }) => site,
       {
         prefix: 'jira',
         slot: ({ site }) => `site-${site}`,
@@ -1668,6 +1686,7 @@ describe('[sign-in] createSignIn - signed-in targets', () => {
       label: 'AWS SSO sign-in',
       schema: null,
       targetSchema: NO_TARGET,
+      targetIdentity: () => '',
       slot: () => 'sso-portal',
       acquire: () => Promise.resolve(undefined),
       verify: () => Promise.resolve('dev-profile'),
@@ -1692,6 +1711,7 @@ describe('[sign-in] createSignIn - signed-in targets', () => {
 
     const accounts = targetSignIn(
       z.object({ account: z.string() }),
+      ({ account }) => account,
       { prefix: 'mail', slot: ({ account }) => `account-${account}` },
       server
     )
@@ -1702,6 +1722,7 @@ describe('[sign-in] createSignIn - signed-in targets', () => {
       label: 'AWS SSO sign-in',
       schema: null,
       targetSchema: NO_TARGET,
+      targetIdentity: () => '',
       slot: () => 'sso-portal',
       acquire: () => Promise.resolve(undefined),
       verify: () => Promise.resolve(null),
@@ -1726,7 +1747,7 @@ describe('[sign-in] createSignIn - signed-in targets', () => {
 
   it('should list the target of the attempt that stored the credential, not of a later refused one on its slot', async () => {
     // Arrange - two accounts share the one active slot; the second is refused
-    const signIn = targetSignIn(z.object({ account: z.string() }), {
+    const signIn = targetSignIn(z.object({ account: z.string() }), ({ account }) => account, {
       slot: () => 'active',
       verify: (_candidate, { account }) =>
         account === 'b' ? Promise.reject(new PublicToolError('Refused.', 'AUTH_INVALID')) : Promise.resolve(account),
@@ -1748,7 +1769,7 @@ describe('[sign-in] createSignIn - signed-in targets', () => {
     ['a field the schema does not keep', { at: 'noon', extra: 'x' }],
   ] as const)('should refuse to start with a target holding %s, starting nothing', async ([, target]) => {
     // Arrange - a schema that keeps any value of `at`, and drops any other field
-    const signIn = targetSignIn(z.object({ at: z.unknown() }), { slot: () => 'at' })
+    const signIn = targetSignIn(z.object({ at: z.unknown() }), () => 'at', { slot: () => 'at' })
 
     // Act
     const starting = signIn.start(target, UNCANCELLED)
@@ -1762,19 +1783,33 @@ describe('[sign-in] createSignIn - signed-in targets', () => {
     expect((await signIn.status({ at: 'noon' }, {}, UNCANCELLED)).attempt).toBeNull()
   })
 
-  it('should refuse a state database an earlier kit wrote, naming what to do, and read none of it', async () => {
-    // Arrange - schema 2, as fireflies-mcp, aws-mcp and database-mcp hold from the kit before this one
+  // A state database at `version` holding `sql`, made private as the kit makes its own.
+  const plantedState = async (sql: string, version: number) => {
     const server = nextServer()
     const folder = join(home.path, `.${server}`, 'sign-in')
     const path = join(folder, 'state.sqlite')
     await mkdir(folder, { recursive: true, mode: 0o700 })
     await chmod(join(home.path, `.${server}`), 0o700)
-    const earlier = new DatabaseSync(path)
-    earlier.exec(`CREATE TABLE credentials (slot TEXT PRIMARY KEY, value TEXT NOT NULL, attempt TEXT NOT NULL,
-      version INTEGER NOT NULL); INSERT INTO credentials VALUES ('test', '"${MARKER}"', 'old', 1);
-      PRAGMA user_version = 2;`)
-    earlier.close()
+    const planted = new DatabaseSync(path)
+    planted.exec(`${sql}; PRAGMA user_version = ${version};`)
+    planted.close()
     await chmod(path, 0o600)
+
+    return { server, folder, path }
+  }
+
+  it('should refuse a state database an earlier kit wrote, naming what to do, while its writer holds it, changing none of it', async () => {
+    // Arrange - schema 2, as fireflies-mcp, aws-mcp and database-mcp hold from the kit before this one, its writer lock held
+    const { server, folder, path } = await plantedState(
+      `CREATE TABLE credentials (slot TEXT PRIMARY KEY, value TEXT NOT NULL, attempt TEXT NOT NULL,
+      version INTEGER NOT NULL); INSERT INTO credentials VALUES ('test', '"${MARKER}"', 'old', 1)`,
+      2
+    )
+
+    const writer = new DatabaseSync(path)
+    writer.exec('BEGIN IMMEDIATE')
+    onTestFinished(() => writer.close())
+    const before = await readFile(path)
     const signIn = testSignIn({}, server)
 
     // Act
@@ -1791,6 +1826,38 @@ describe('[sign-in] createSignIn - signed-in targets', () => {
     )
 
     await expect(reading).rejects.not.toThrow(MARKER)
+    expect(writer.isTransaction).toBe(true)
+    expect(await readFile(path)).toStrictEqual(before)
+    expect(existsSync(join(folder, 'attempts'))).toBe(false)
+  })
+
+  it.for([
+    [
+      'a newer kit wrote',
+      'CREATE TABLE later (x)',
+      4,
+      'holds sign-in state of schema 4, from a newer mcp-kit; this kit reads only schema 3. Run the newer release of the server that wrote it; this one does not read it.',
+    ],
+    [
+      'this kit did not make',
+      'CREATE TABLE planted (x)',
+      0,
+      'holds a database this kit did not make. Stop every MCP server that uses',
+    ],
+  ] as const)('should refuse a state database %s, adding nothing to it', async ([, sql, version, refusal]) => {
+    // Arrange
+    const { server, path } = await plantedState(sql, version)
+    const signIn = testSignIn({}, server)
+
+    // Act
+    const reading = signIn.credential({}, UNCANCELLED)
+
+    // Assert
+    await expect(reading).rejects.toThrow(`${path} ${refusal}`)
+
+    const db = new DatabaseSync(path, { readOnly: true })
+    onTestFinished(() => db.close())
+    expect({ ...db.prepare('SELECT COUNT(*) AS tables FROM sqlite_master').get() }).toStrictEqual({ tables: 1 })
   })
 })
 
@@ -1799,7 +1866,7 @@ describe('[sign-in] createSignIn - logout with targets on one slot', () => {
 
   // Slack-style: every account shares the one active slot. Account a signs in at once; any other waits in the browser.
   const activeAccount = (): ISignIn<z.infer<typeof ACCOUNT_TARGET>, string> =>
-    targetSignIn(ACCOUNT_TARGET, {
+    targetSignIn(ACCOUNT_TARGET, ({ account }) => account, {
       prefix: 'slack',
       slot: () => 'active',
       acquire: (target, ctx) => (target.account === 'a' ? Promise.resolve('token-a') : untilEnded(target, ctx)),
@@ -1819,8 +1886,7 @@ describe('[sign-in] createSignIn - logout with targets on one slot', () => {
     expect(loggedOut).toStrictEqual({
       forgotten: false,
       revoke: 'Sign out of Slack in the browser.',
-      notSignedIn:
-        'Not signed in as {"account":"b"}: the stored test key is another target\'s, so nothing was forgotten.',
+      notSignedIn: "Not signed in as this target: the stored test key is another target's, so nothing was forgotten.",
     })
 
     expect(
@@ -1846,6 +1912,37 @@ describe('[sign-in] createSignIn - logout with targets on one slot', () => {
     expect(
       (await signIn.status({ account: 'b' }, { attemptId: pending.attempt.attemptId }, UNCANCELLED)).attempt?.phase
     ).toBe('pending')
+
+    expect(await signIn.signedInTargets(UNCANCELLED)).toStrictEqual([])
+  })
+
+  it('should forget a credential and cancel its pending login when the logout omits a field the login took', async () => {
+    // Arrange - email-style: the login names a provider, the logout only the address, which is the identity
+    let logins = 0
+    const signIn = targetSignIn(
+      z.object({ account: z.string(), provider: z.string().optional() }),
+      ({ account }) => account,
+      {
+        prefix: 'email',
+        slot: ({ account }) => account,
+        acquire: (target, ctx) => (logins++ === 0 ? Promise.resolve('token') : untilEnded(target, ctx)),
+        revoke: () => 'Revoke the app password.',
+      }
+    )
+
+    await signIn.start({ account: 'ada@example.com', provider: 'gmail' }, UNCANCELLED)
+    const pending = await signIn.start({ account: 'ada@example.com', provider: 'gmail' }, UNCANCELLED)
+
+    // Act
+    const loggedOut = await signIn.logout?.({ account: 'ada@example.com' }, UNCANCELLED)
+
+    // Assert
+    expect(loggedOut).toStrictEqual({ forgotten: true, revoke: 'Revoke the app password.' })
+
+    expect(
+      (await signIn.status({ account: 'ada@example.com' }, { attemptId: pending.attempt.attemptId }, UNCANCELLED))
+        .attempt
+    ).toMatchObject({ phase: 'cancelled', outcome: 'Logged out.' })
 
     expect(await signIn.signedInTargets(UNCANCELLED)).toStrictEqual([])
   })

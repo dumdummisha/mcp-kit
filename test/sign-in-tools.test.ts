@@ -183,6 +183,7 @@ describe('[sign-in-tools] registerSignInTools', () => {
       label: 'Atlassian sign-in',
       schema: z.string(),
       targetSchema: z.object({ site: z.string() }),
+      targetIdentity: ({ site }) => site,
       slot: ({ site }) => `site-${site}`,
       claim: () => 'callback-port',
       acquire: (_target, ctx) =>
@@ -243,6 +244,7 @@ describe('[sign-in-tools] registerSignInTools', () => {
       label: 'wiki sign-in',
       schema: z.string(),
       targetSchema: z.object({ site: z.string() }),
+      targetIdentity: ({ site }) => site,
       slot: ({ site }) => {
         targets.push(site)
 
@@ -286,6 +288,7 @@ describe('[sign-in-tools] registerSignInTools', () => {
       label: 'CRM key',
       schema: z.string(),
       targetSchema: NO_TARGET,
+      targetIdentity: () => '',
       slot: () => 'key',
       acquire: () => Promise.resolve('pasted'),
       verify: () => Promise.reject(new ToolError(`The CRM said: unknown key ${MARKER}`, 'AUTH_INVALID')),
@@ -334,6 +337,7 @@ describe('[sign-in-tools] registerSignInTools', () => {
         label: 'CRM token',
         schema: z.string(),
         targetSchema: NO_TARGET,
+        targetIdentity: () => '',
         slot: () => 'token',
         acquire: () => Promise.resolve('stored-token'),
         verify: () => Promise.resolve(null),
@@ -401,6 +405,7 @@ describe('[sign-in-tools] registerSignInTools', () => {
         label: 'wiki sign-in',
         schema: z.string(),
         targetSchema: z.record(z.string(), z.string()),
+        targetIdentity: () => '',
         slot: () => 'wiki',
         acquire: () => Promise.resolve('token'),
         verify: () => Promise.resolve(null),
@@ -440,6 +445,7 @@ describe('[sign-in-tools] registerSignInTools', () => {
         scope,
         schema: z.string(),
         targetSchema: z.object({ profile: z.string() }),
+        targetIdentity: ({ profile }) => profile,
         slot: () => 'sso-portal',
         acquire: pendingUntilEnded,
         verify: () => Promise.resolve(null),
@@ -487,6 +493,7 @@ describe('[sign-in-tools] registerSignInTools', () => {
       label: 'CRM key',
       schema: z.string(),
       targetSchema: NO_TARGET,
+      targetIdentity: () => '',
       slot: () => 'key',
       acquire: () => Promise.resolve('value'),
       verify: () => Promise.resolve(null),
@@ -530,6 +537,7 @@ describe('[sign-in-tools] registerSignInTools', () => {
       const signIn = createSignIn<TTarget, string>({
         serverInfo,
         targetSchema,
+        targetIdentity: () => 'gmail',
         prefix: 'mail',
         label: 'Gmail sign-in',
         schema: z.string(),
@@ -598,6 +606,7 @@ describe('[sign-in-tools] registerSignInTools', () => {
       label: 'CRM sign-in',
       schema: z.string(),
       targetSchema: z.object({ replaceClient: z.boolean() }),
+      targetIdentity: ({ replaceClient }) => String(replaceClient),
       slot: (target) => {
         targets.push(target)
 

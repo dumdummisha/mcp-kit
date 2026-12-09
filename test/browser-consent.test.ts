@@ -49,6 +49,7 @@ const consentSignIn = (port: number, redirectHost: string): ISignIn<NoTarget, IC
     label: 'test consent',
     schema: z.object({ code: z.string(), redirectUri: z.string(), verifier: z.string() }),
     targetSchema: NO_TARGET,
+    targetIdentity: () => '',
     slot: () => 'test',
     acquire: (_target, ctx) =>
       browserConsent(ctx, {

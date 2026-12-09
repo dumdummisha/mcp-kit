@@ -203,8 +203,8 @@ const requestToken = (client, grant, { timeoutMs, signal }) => fetchWithDeadline
             throw new PublicToolError('Google authorization expired or was revoked (invalid_grant).', 'AUTH_INVALID');
         }
         if (isInvalidClient) {
-            throw new PublicToolError('Google refused the OAuth client this sign-in uses (invalid_client): its secret was reset or the client ' +
-                'was deleted. Sign in again with replaceClient true to set up the current client.', 'AUTH_INVALID');
+            throw new PublicToolError('Google refused the OAuth client used for this request (invalid_client). Sign in again, with ' +
+                'replaceClient true if the configured shared client itself needs correcting.', 'AUTH_INVALID');
         }
         throw new PublicToolError(`Google token request failed (${response.status}${code === null ? '' : ` ${code}`})`, 'EXTERNAL_API_ERROR');
     }

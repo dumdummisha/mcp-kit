@@ -144,6 +144,10 @@ export interface ISignInOptions<TTarget, TCredential> {
   // whose JSON must read back through this schema unchanged; start refuses any other. NO_TARGET for a sign-in without
   // targets.
   readonly targetSchema: z.ZodType<TTarget>
+  // The target's public identity, which logout compares to tell whose a stored credential or a live attempt is: the
+  // normalized address for email, the account id for Slack. Fields outside it (a provider the first login took) do not
+  // count. No default: every registration states it.
+  readonly targetIdentity: (target: TTarget) => string
   // The credential's slot for a target, for example "site-acme".
   readonly slot: (target: TTarget) => string
   // What an attempt for the target claims, when targets share it (a fixed callback port); the slot otherwise.
@@ -177,8 +181,8 @@ export interface ISignIn<TTarget, TCredential> {
   // attempt of the claim starts while that group exists. Neither establishes what an external program left in its own
   // cache (a CLI killed mid-write can leave it unreadable), which the kit neither checks nor restores.
   readonly cancel: (attemptId: string, signal: AbortSignal) => Promise<IAttemptView>
-  // Forgets the target's credential and cancels its attempt in flight, both only when they are this target's: with
-  // several targets on one slot, another target's are left as they are and `notSignedIn` says so.
+  // Forgets the target's credential and cancels its attempt in flight, both only when they are this target's (by
+  // targetIdentity): with several targets on one slot, another target's are left as they are and `notSignedIn` says so.
   readonly logout:
     | ((
         target: TTarget,
@@ -287,6 +291,7 @@ export const createSignIn = <TTarget, TCredential>({
   scope,
   schema,
   targetSchema,
+  targetIdentity,
   slot: slotOf,
   claim: claimOf = slotOf,
   acquire,
@@ -578,17 +583,17 @@ export const createSignIn = <TTarget, TCredential>({
     signal: AbortSignal,
     replaceClient: boolean
   ): Promise<IStartResult> => {
+    // Checked first, so a refused target holds nothing.
+    const json = storedTarget(target)
     const { slot, claim } = names(target)
 
     // Subscribed before the attempt exists, so no cancel of it goes unseen; a failure here leaves no attempt behind.
     const subscription = await subscribe(state, whileOpen(signal))
 
-    const elected = await state
-      .elect(claim, slot, prefix, storedTarget(target), whileOpen(signal))
-      .catch((error: unknown) => {
-        subscription.release()
-        throw error
-      })
+    const elected = await state.elect(claim, slot, prefix, json, whileOpen(signal)).catch((error: unknown) => {
+      subscription.release()
+      throw error
+    })
 
     if ('holder' in elected) {
       subscription.release()
@@ -849,11 +854,13 @@ export const createSignIn = <TTarget, TCredential>({
         ? undefined
         : (target, signal) =>
             admit(target, signal, async (state) => {
+              const identity = targetIdentity(target)
+
               const isTarget = (json: string): boolean => {
                 try {
                   const read = targetSchema.safeParse(JSON.parse(json))
 
-                  return read.success && isDeepStrictEqual(read.data, target)
+                  return read.success && targetIdentity(read.data) === identity
                 } catch {
                   return false
                 }
@@ -866,7 +873,7 @@ export const createSignIn = <TTarget, TCredential>({
                 ? {
                     forgotten: false,
                     revoke: revoke(target),
-                    notSignedIn: `Not signed in as ${JSON.stringify(target)}: the stored ${label} is another target's, so nothing was forgotten.`,
+                    notSignedIn: `Not signed in as this target: the stored ${label} is another target's, so nothing was forgotten.`,
                   }
                 : { forgotten: ended === 'forgotten', revoke: revoke(target) }
             }),
@@ -975,6 +982,8 @@ export const storedSignIn = ({
     label,
     schema: z.string(),
     targetSchema: NO_TARGET,
+    // Its one target has one identity.
+    targetIdentity: () => '',
     slot: () => slot,
     acquire: (_target, ctx) => acquire(ctx),
     verify: (secret, _target, signal) => verify(secret, signal),

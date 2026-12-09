@@ -458,6 +458,7 @@ const harvestSignIn = (check: (value: string) => unknown): ISignIn<NoTarget, Har
     label: 'Harvest sign-in',
     schema: HarvestKeySchema,
     targetSchema: NO_TARGET,
+    targetIdentity: () => '',
     slot: () => 'token',
     acquire: (_target, ctx) =>
       secretFields({

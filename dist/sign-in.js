@@ -52,7 +52,7 @@ const OUTCOMES = {
 };
 const AUTH_STATES = { AUTH_MISSING: 'missing', AUTH_EXPIRED: 'expired', AUTH_INVALID: 'refused' };
 const authCode = (code) => Object.hasOwn(AUTH_STATES, code) ? code : null;
-export const createSignIn = ({ serverInfo, prefix, label, scope, schema, targetSchema, slot: slotOf, claim: claimOf = slotOf, acquire, verify, check, revoke, client, }) => {
+export const createSignIn = ({ serverInfo, prefix, label, scope, schema, targetSchema, targetIdentity, slot: slotOf, claim: claimOf = slotOf, acquire, verify, check, revoke, client, }) => {
     const folder = assertSignInName(scope ?? serverInfo.name, 'scope');
     if (schema === null && revoke !== undefined) {
         throw new Error(`The ${label} keeps no credential (schema null), so it has no logout: leave revoke out`);
@@ -266,12 +266,12 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, targetS
         return parse(target, stored.value, shape);
     };
     const begin = async (state, target, signal, replaceClient) => {
+        // Checked first, so a refused target holds nothing.
+        const json = storedTarget(target);
         const { slot, claim } = names(target);
         // Subscribed before the attempt exists, so no cancel of it goes unseen; a failure here leaves no attempt behind.
         const subscription = await subscribe(state, whileOpen(signal));
-        const elected = await state
-            .elect(claim, slot, prefix, storedTarget(target), whileOpen(signal))
-            .catch((error) => {
+        const elected = await state.elect(claim, slot, prefix, json, whileOpen(signal)).catch((error) => {
             subscription.release();
             throw error;
         });
@@ -473,10 +473,11 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, targetS
         logout: revoke === undefined
             ? undefined
             : (target, signal) => admit(target, signal, async (state) => {
+                const identity = targetIdentity(target);
                 const isTarget = (json) => {
                     try {
                         const read = targetSchema.safeParse(JSON.parse(json));
-                        return read.success && isDeepStrictEqual(read.data, target);
+                        return read.success && targetIdentity(read.data) === identity;
                     }
                     catch {
                         return false;
@@ -488,7 +489,7 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, targetS
                     ? {
                         forgotten: false,
                         revoke: revoke(target),
-                        notSignedIn: `Not signed in as ${JSON.stringify(target)}: the stored ${label} is another target's, so nothing was forgotten.`,
+                        notSignedIn: `Not signed in as this target: the stored ${label} is another target's, so nothing was forgotten.`,
                     }
                     : { forgotten: ended === 'forgotten', revoke: revoke(target) };
             }),
@@ -557,6 +558,8 @@ export const storedSignIn = ({ serverInfo, prefix, slot, label, acquire, verify,
         label,
         schema: z.string(),
         targetSchema: NO_TARGET,
+        // Its one target has one identity.
+        targetIdentity: () => '',
         slot: () => slot,
         acquire: (_target, ctx) => acquire(ctx),
         verify: (secret, _target, signal) => verify(secret, signal),

@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -117,6 +117,7 @@ const googleServer = (prefix: string, scope: string): ISignIn<NoTarget, IGoogleG
     label: 'Google sign-in',
     schema: GoogleGrantSchema,
     targetSchema: NO_TARGET,
+    targetIdentity: () => '',
     slot: () => 'google',
     acquire: async (_target, ctx) =>
       signInWithGoogle(ctx, { client: await client.forAttempt(ctx), scopes: SCOPES, timeoutMs: TOKEN_TIMEOUT_MS }),
@@ -326,8 +327,8 @@ describe('[owner-client] googleOwnerClient', () => {
     expect(failed.status.attempt).toMatchObject({
       phase: 'refused',
       outcome:
-        'Google refused the OAuth client this sign-in uses (invalid_client): its secret was reset or the client was ' +
-        'deleted. Sign in again with replaceClient true to set up the current client.',
+        'Google refused the OAuth client used for this request (invalid_client). Sign in again, with replaceClient ' +
+        'true if the configured shared client itself needs correcting.',
     })
 
     expect(failed.html).toContain(
@@ -491,6 +492,40 @@ describe('[owner-client] googleOwnerClient', () => {
     expect(grant.client).toStrictEqual(CLIENT_B)
     expect(during).toStrictEqual({ client: CLIENT_A, version: 1 })
     expect(await sharedClient(scope)).toStrictEqual({ client: CLIENT_B, version: 2 })
+  })
+
+  it('should refuse a sign-in whose shared client store an earlier kit wrote, naming that store and what to do', async () => {
+    // Arrange - this server's own state is new; the scope's shared client store holds schema 2, a secret in its row
+    const browser = mockGoogleBrowser(onTestFinished)
+    fakeGoogle()
+    const scope = next('google-client')
+    const folder = join(home.path, `.${scope}`, 'sign-in')
+    const path = join(folder, 'state.sqlite')
+    await mkdir(folder, { recursive: true, mode: 0o700 })
+    await chmod(join(home.path, `.${scope}`), 0o700)
+    const earlier = new DatabaseSync(path)
+    earlier.exec(`CREATE TABLE credentials (slot TEXT PRIMARY KEY, value TEXT NOT NULL, attempt TEXT NOT NULL,
+      version INTEGER NOT NULL); INSERT INTO credentials VALUES ('oauth-client', '${JSON.stringify(CLIENT_A)}', 'old', 1);
+      PRAGMA user_version = 2;`)
+    earlier.close()
+    await chmod(path, 0o600)
+    const signIn = googleServer('workspace', scope)
+
+    // Act
+    const started = await signIn.start({}, UNCANCELLED)
+    const { attempt } = await settled(signIn, started.attempt.attemptId)
+
+    // Assert
+    expect(attempt).toMatchObject({
+      phase: 'refused',
+      outcome: expect.stringContaining(
+        `${path} holds sign-in state of schema 2, from an earlier mcp-kit; this kit reads only schema 3 and does not ` +
+          `migrate it. Stop every MCP server that uses ${folder}, move ${path} aside, then sign in again.`
+      ),
+    })
+
+    expect(JSON.stringify(attempt)).not.toContain('SECRET')
+    expect(browser.opened).toStrictEqual([])
   })
 
   it('should refuse replaceClient for a sign-in that sets up no client, starting nothing', async () => {

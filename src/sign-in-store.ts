@@ -219,7 +219,6 @@ export const openSignInStore = async (scope: string, signal: AbortSignal): Promi
   // The parent first: a folder another account can replace makes any check of what is inside it worthless.
   await ensurePrivateDirectory(stateDirectory(scope), options)
   await ensurePrivateDirectory(directory, options)
-  await ensurePrivateDirectory(join(directory, 'attempts'), options)
 
   const prepared = new Set<string>()
 
@@ -244,12 +243,27 @@ export const openSignInStore = async (scope: string, signal: AbortSignal): Promi
   }
 
   const statePath = await prepare('state.sqlite')
+
+  // Read-only first: a database this kit does not read is refused before anything here writes to it or beside it, and a
+  // writer holding its lock does not delay that.
+  await retryBusy(() => {
+    const preflight = new DatabaseSync(statePath, { readOnly: true, timeout: 0 })
+
+    try {
+      assertNotWriteAheadLog(preflight, statePath, options)
+      schemaOf(preflight, statePath)
+    } finally {
+      preflight.close()
+    }
+  }, signal)
+
+  await ensurePrivateDirectory(join(directory, 'attempts'), options)
   const db = new DatabaseSync(statePath, { timeout: 0 })
 
   try {
     await retryBusy(() => {
       assertRollbackJournal(db, statePath, options)
-      ensureSchema(db, statePath, options)
+      ensureSchema(db, statePath)
     }, signal)
   } catch (error) {
     db.close()
@@ -693,9 +707,8 @@ const assertAbsent = async (path: string, options: IPrivateFileOptions): Promise
   }
 }
 
-// Refuses a database in write-ahead log mode (persistent in its header, read once page 1 is read) and sets rollback
-// journal mode on this connection, so every committed write creates and deletes its journal in the folder.
-const assertRollbackJournal = (db: DatabaseSync, path: string, options: IPrivateFileOptions): void => {
+// Refuses a database in write-ahead log mode (persistent in its header, read once page 1 is read).
+const assertNotWriteAheadLog = (db: DatabaseSync, path: string, options: IPrivateFileOptions): void => {
   db.prepare('PRAGMA user_version').get()
   const { journal_mode: mode } = z.object({ journal_mode: z.string() }).parse(db.prepare('PRAGMA journal_mode').get())
 
@@ -706,39 +719,69 @@ const assertRollbackJournal = (db: DatabaseSync, path: string, options: IPrivate
       options.recovery
     )
   }
+}
 
+// Sets rollback journal mode on this connection, so every committed write creates and deletes its journal in the folder.
+const assertRollbackJournal = (db: DatabaseSync, path: string, options: IPrivateFileOptions): void => {
+  assertNotWriteAheadLog(db, path, options)
   db.exec('PRAGMA journal_mode = DELETE')
 }
 
-// Creates the schema in a new database, keeps a current one, and refuses any other: an earlier kit's (schema 1 or 2), or
-// a file this kit did not make. Read again under the write lock, since another process may create it first.
-const ensureSchema = (db: DatabaseSync, path: string, options: IPrivateFileOptions): void => {
-  const version = (): number =>
-    z.object({ user_version: z.number() }).parse(db.prepare('PRAGMA user_version').get()).user_version
+// What the database holds: this kit's schema, or nothing yet (no tables). Anything else is refused, naming the file and
+// what to do: an earlier kit's schema (1 or 2), a newer kit's, or tables this kit did not make.
+const schemaOf = (db: DatabaseSync, path: string): 'current' | 'empty' => {
+  const { user_version: version } = z
+    .object({ user_version: z.number() })
+    .parse(db.prepare('PRAGMA user_version').get())
+  const moveAside = (): string =>
+    `Stop every MCP server that uses ${dirname(path)}, move ${path} aside, then sign in again.`
+  const refused = { path, kind: 'file' } as const
 
-  const refuse = (found: number): never => {
+  if (version === SCHEMA_VERSION) {
+    return 'current'
+  }
+
+  if (version > SCHEMA_VERSION) {
     throw new UnsafePrivateFileError(
-      { path, kind: 'file' },
-      `holds sign-in state of schema ${found}, from an earlier mcp-kit; this kit reads only schema ${SCHEMA_VERSION} ` +
-        'and does not migrate it',
-      () => `Stop every MCP server that uses ${dirname(path)}, move ${path} aside, then sign in again.`
+      refused,
+      `holds sign-in state of schema ${version}, from a newer mcp-kit; this kit reads only schema ${SCHEMA_VERSION}`,
+      () => 'Run the newer release of the server that wrote it; this one does not read it.'
     )
   }
 
-  if (version() === SCHEMA_VERSION) {
+  if (version > 0) {
+    throw new UnsafePrivateFileError(
+      refused,
+      `holds sign-in state of schema ${version}, from an earlier mcp-kit; this kit reads only schema ${SCHEMA_VERSION} ` +
+        'and does not migrate it',
+      moveAside
+    )
+  }
+
+  const { tables } = z
+    .object({ tables: z.number() })
+    .parse(db.prepare('SELECT COUNT(*) AS tables FROM sqlite_master').get())
+
+  if (version < 0 || tables > 0) {
+    throw new UnsafePrivateFileError(refused, 'holds a database this kit did not make', moveAside)
+  }
+
+  return 'empty'
+}
+
+// Creates the schema in a new database and keeps a current one, deciding again under the write lock, since another
+// process may create it first.
+const ensureSchema = (db: DatabaseSync, path: string): void => {
+  if (schemaOf(db, path) === 'current') {
     return
   }
 
   db.exec('BEGIN IMMEDIATE')
 
   try {
-    const found = version()
-
-    if (found === 0) {
+    if (schemaOf(db, path) === 'empty') {
       db.exec(SCHEMA)
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
-    } else if (found !== SCHEMA_VERSION) {
-      refuse(found)
     }
 
     db.exec('COMMIT')

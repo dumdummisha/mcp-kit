@@ -74,6 +74,7 @@ const googleSignIn = (address?: string): ISignIn<NoTarget, IGoogleGrant> => {
     label: 'Google sign-in',
     schema: GoogleGrantSchema,
     targetSchema: NO_TARGET,
+    targetIdentity: () => '',
     slot: () => 'google',
     acquire: (_target, ctx) =>
       signInWithGoogle(ctx, {
@@ -378,8 +379,8 @@ describe('[google-oauth] refreshGoogleToken', () => {
 
       // Assert
       const problem =
-        'Google refused the OAuth client this sign-in uses (invalid_client): its secret was reset or the client was ' +
-        'deleted. Sign in again with replaceClient true to set up the current client.'
+        'Google refused the OAuth client used for this request (invalid_client). Sign in again, with replaceClient ' +
+        'true if the configured shared client itself needs correcting.'
 
       await expect(refreshed).rejects.toThrow(`${problem} STOP`)
       await expect(refreshed).rejects.toThrow(/call workspace_login;/u)

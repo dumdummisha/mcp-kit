@@ -136,6 +136,7 @@ const parentFor = (server: string) => {
     label: 'test key',
     schema: z.string(),
     targetSchema: NO_TARGET,
+    targetIdentity: () => '',
     slot: () => 'test',
     acquire: () => Promise.resolve(value),
     verify: (candidate) => Promise.resolve(`identity-${candidate}`),
@@ -240,6 +241,7 @@ describe('[sign-in] Attempts - across processes', () => {
       label: 'test key',
       schema: z.string(),
       targetSchema: NO_TARGET,
+      targetIdentity: () => '',
       slot: () => 'test',
       acquire: (_target, ctx) =>
         new Promise((_resolve, reject) => {
@@ -522,6 +524,7 @@ describe('[sign-in] Attempts - across processes', () => {
       label: 'test grant',
       schema: GrantSchema,
       targetSchema: NO_TARGET,
+      targetIdentity: () => '',
       slot: () => 'test',
       acquire: async (_target, ctx) => ({ client: await client.forAttempt(ctx), token: 'token-2' }),
       verify: () => Promise.resolve(null),

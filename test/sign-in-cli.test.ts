@@ -87,6 +87,7 @@ const cliSignIn = async ({ openExit = '0', skipBrowser = '', script = FAKE_CLI }
     label: 'AWS SSO sign-in',
     schema: null,
     targetSchema: NO_TARGET,
+    targetIdentity: () => '',
     slot: () => 'portal',
     acquire: async (_target, ctx) => {
       await runSignInCli(ctx, {

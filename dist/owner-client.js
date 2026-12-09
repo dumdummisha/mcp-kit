@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { PublicToolError, ToolError } from './errors.js';
 import { loadOnce } from './load-once.js';
+import { UnsafePrivateFileError } from './private-files.js';
 import { secretFields } from './secret-page.js';
 import { assertSignInName, openSignInStore } from './sign-in-store.js';
 // The OAuth client the owner registers with a provider (a Google Desktop client, an Atlassian 3LO app), kept in the
@@ -25,7 +26,14 @@ export const ownerClient = ({ scope, label, schema, consolePage, redirectUri, de
         if (shutdown.signal.aborted) {
             return Promise.reject(new ToolError(`The ${label} is shutting down.`, 'ABORTED'));
         }
-        const running = store.load().then(work);
+        // A store refused as unsafe or from an earlier kit names its file and the recovery, public text the attempt shows;
+        // any other failure stays private.
+        const running = store
+            .load()
+            .then(work)
+            .catch((error) => {
+            throw error instanceof UnsafePrivateFileError ? new PublicToolError(error.message, 'AUTH_INVALID') : error;
+        });
         const forget = () => void inFlight.delete(running);
         inFlight.add(running);
         running.then(forget, forget);
