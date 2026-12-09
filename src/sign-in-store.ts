@@ -244,20 +244,8 @@ export const openSignInStore = async (scope: string, signal: AbortSignal): Promi
 
   const statePath = await prepare('state.sqlite')
 
-  // Read-only first: a database this kit does not read is refused before anything here writes to it or beside it, and a
-  // writer holding its lock does not delay that.
-  await retryBusy(() => {
-    const preflight = new DatabaseSync(statePath, { readOnly: true, timeout: 0 })
-
-    try {
-      assertNotWriteAheadLog(preflight, statePath, options)
-      schemaOf(preflight, statePath)
-    } finally {
-      preflight.close()
-    }
-  }, signal)
-
-  await ensurePrivateDirectory(join(directory, 'attempts'), options)
+  // Writable, so SQLite rolls back a hot journal a killed writer left before the first read. The schema is settled before
+  // anything is written beside the database.
   const db = new DatabaseSync(statePath, { timeout: 0 })
 
   try {
@@ -265,6 +253,8 @@ export const openSignInStore = async (scope: string, signal: AbortSignal): Promi
       assertRollbackJournal(db, statePath, options)
       ensureSchema(db, statePath)
     }, signal)
+
+    await ensurePrivateDirectory(join(directory, 'attempts'), options)
   } catch (error) {
     db.close()
     throw error
@@ -707,8 +697,9 @@ const assertAbsent = async (path: string, options: IPrivateFileOptions): Promise
   }
 }
 
-// Refuses a database in write-ahead log mode (persistent in its header, read once page 1 is read).
-const assertNotWriteAheadLog = (db: DatabaseSync, path: string, options: IPrivateFileOptions): void => {
+// Refuses a database in write-ahead log mode (persistent in its header, read once page 1 is read) and sets rollback
+// journal mode on this connection, so every committed write creates and deletes its journal in the folder.
+const assertRollbackJournal = (db: DatabaseSync, path: string, options: IPrivateFileOptions): void => {
   db.prepare('PRAGMA user_version').get()
   const { journal_mode: mode } = z.object({ journal_mode: z.string() }).parse(db.prepare('PRAGMA journal_mode').get())
 
@@ -719,11 +710,7 @@ const assertNotWriteAheadLog = (db: DatabaseSync, path: string, options: IPrivat
       options.recovery
     )
   }
-}
 
-// Sets rollback journal mode on this connection, so every committed write creates and deletes its journal in the folder.
-const assertRollbackJournal = (db: DatabaseSync, path: string, options: IPrivateFileOptions): void => {
-  assertNotWriteAheadLog(db, path, options)
   db.exec('PRAGMA journal_mode = DELETE')
 }
 
@@ -769,13 +756,10 @@ const schemaOf = (db: DatabaseSync, path: string): 'current' | 'empty' => {
   return 'empty'
 }
 
-// Creates the schema in a new database and keeps a current one, deciding again under the write lock, since another
-// process may create it first.
+// Reads the version and the tables in one snapshot under the write lock, so another process's first start cannot land
+// between them, and creates the schema only in an empty database. A writer of an earlier kit holding its lock delays the
+// refusal until it lets go.
 const ensureSchema = (db: DatabaseSync, path: string): void => {
-  if (schemaOf(db, path) === 'current') {
-    return
-  }
-
   db.exec('BEGIN IMMEDIATE')
 
   try {

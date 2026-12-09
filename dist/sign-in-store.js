@@ -117,25 +117,15 @@ export const openSignInStore = async (scope, signal) => {
         return path;
     };
     const statePath = await prepare('state.sqlite');
-    // Read-only first: a database this kit does not read is refused before anything here writes to it or beside it, and a
-    // writer holding its lock does not delay that.
-    await retryBusy(() => {
-        const preflight = new DatabaseSync(statePath, { readOnly: true, timeout: 0 });
-        try {
-            assertNotWriteAheadLog(preflight, statePath, options);
-            schemaOf(preflight, statePath);
-        }
-        finally {
-            preflight.close();
-        }
-    }, signal);
-    await ensurePrivateDirectory(join(directory, 'attempts'), options);
+    // Writable, so SQLite rolls back a hot journal a killed writer left before the first read. The schema is settled before
+    // anything is written beside the database.
     const db = new DatabaseSync(statePath, { timeout: 0 });
     try {
         await retryBusy(() => {
             assertRollbackJournal(db, statePath, options);
             ensureSchema(db, statePath);
         }, signal);
+        await ensurePrivateDirectory(join(directory, 'attempts'), options);
     }
     catch (error) {
         db.close();
@@ -457,17 +447,14 @@ const assertAbsent = async (path, options) => {
         throw new UnsafePrivateFileError({ path, kind: 'file' }, 'is a write-ahead log file; the sign-in state runs only in rollback journal mode', options.recovery);
     }
 };
-// Refuses a database in write-ahead log mode (persistent in its header, read once page 1 is read).
-const assertNotWriteAheadLog = (db, path, options) => {
+// Refuses a database in write-ahead log mode (persistent in its header, read once page 1 is read) and sets rollback
+// journal mode on this connection, so every committed write creates and deletes its journal in the folder.
+const assertRollbackJournal = (db, path, options) => {
     db.prepare('PRAGMA user_version').get();
     const { journal_mode: mode } = z.object({ journal_mode: z.string() }).parse(db.prepare('PRAGMA journal_mode').get());
     if (mode === 'wal') {
         throw new UnsafePrivateFileError({ path, kind: 'file' }, 'is in write-ahead log mode; the sign-in state runs only in rollback journal mode', options.recovery);
     }
-};
-// Sets rollback journal mode on this connection, so every committed write creates and deletes its journal in the folder.
-const assertRollbackJournal = (db, path, options) => {
-    assertNotWriteAheadLog(db, path, options);
     db.exec('PRAGMA journal_mode = DELETE');
 };
 // What the database holds: this kit's schema, or nothing yet (no tables). Anything else is refused, naming the file and
@@ -496,12 +483,10 @@ const schemaOf = (db, path) => {
     }
     return 'empty';
 };
-// Creates the schema in a new database and keeps a current one, deciding again under the write lock, since another
-// process may create it first.
+// Reads the version and the tables in one snapshot under the write lock, so another process's first start cannot land
+// between them, and creates the schema only in an empty database. A writer of an earlier kit holding its lock delays the
+// refusal until it lets go.
 const ensureSchema = (db, path) => {
-    if (schemaOf(db, path) === 'current') {
-        return;
-    }
     db.exec('BEGIN IMMEDIATE');
     try {
         if (schemaOf(db, path) === 'empty') {

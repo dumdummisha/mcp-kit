@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import { existsSync } from 'node:fs'
 import { chmod, link, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
@@ -23,7 +23,7 @@ import {
   storedSignIn,
 } from '../src/sign-in.js'
 import { openSignInStore } from '../src/sign-in-store.js'
-import { LOCK_RETRY_MS } from '../src/sqlite-lock.js'
+import { isBusy, LOCK_RETRY_MS } from '../src/sqlite-lock.js'
 
 // The module reads the home folder through node:os; this file's home is a private temporary folder, so no test touches
 // the user's own state. A test can run a step of its own once an attempt's pending write has committed.
@@ -1798,7 +1798,7 @@ describe('[sign-in] createSignIn - signed-in targets', () => {
     return { server, folder, path }
   }
 
-  it('should refuse a state database an earlier kit wrote, naming what to do, while its writer holds it, changing none of it', async () => {
+  it('should refuse a state database an earlier kit wrote, naming what to do, once its writer lets go, changing none of it', async () => {
     // Arrange - schema 2, as fireflies-mcp, aws-mcp and database-mcp hold from the kit before this one, its writer lock held
     const { server, folder, path } = await plantedState(
       `CREATE TABLE credentials (slot TEXT PRIMARY KEY, value TEXT NOT NULL, attempt TEXT NOT NULL,
@@ -1806,15 +1806,18 @@ describe('[sign-in] createSignIn - signed-in targets', () => {
       2
     )
 
+    // Read before the lock: closing another descriptor of the file would drop this process's lock on it.
+    const before = await readFile(path)
     const writer = new DatabaseSync(path)
     writer.exec('BEGIN IMMEDIATE')
-    onTestFinished(() => writer.close())
-    const before = await readFile(path)
     const signIn = testSignIn({}, server)
 
-    // Act
+    // Act - the writer lets go once the kit has met its lock
     const reading = signIn.credential({}, UNCANCELLED)
     const listing = signIn.signedInTargets(UNCANCELLED)
+    await new Promise((resolve) => setImmediate(resolve))
+    writer.exec('ROLLBACK')
+    writer.close()
 
     // Assert
     await expect(reading).rejects.toMatchObject({ code: 'AUTH_INVALID' })
@@ -1826,7 +1829,6 @@ describe('[sign-in] createSignIn - signed-in targets', () => {
     )
 
     await expect(reading).rejects.not.toThrow(MARKER)
-    expect(writer.isTransaction).toBe(true)
     expect(await readFile(path)).toStrictEqual(before)
     expect(existsSync(join(folder, 'attempts'))).toBe(false)
   })
@@ -1858,6 +1860,85 @@ describe('[sign-in] createSignIn - signed-in targets', () => {
     const db = new DatabaseSync(path, { readOnly: true })
     onTestFinished(() => db.close())
     expect({ ...db.prepare('SELECT COUNT(*) AS tables FROM sqlite_master').get() }).toStrictEqual({ tables: 1 })
+  })
+
+  it('should not take a database another first start initialises while this one reads it for one it did not make', async () => {
+    // Arrange - the kit's schema as another process's first start writes it, attempted just as this start reads the
+    // tables, after it read the version
+    const reference = nextServer()
+    ;(await openSignInStore(reference, UNCANCELLED)).close()
+    const made = new DatabaseSync(join(home.path, `.${reference}`, 'sign-in', 'state.sqlite'), { readOnly: true })
+    const schema = made
+      .prepare('SELECT sql FROM sqlite_master WHERE sql IS NOT NULL')
+      .all()
+      .map(({ sql }) => `${String(sql)};`)
+      .join('\n')
+    made.close()
+    const server = nextServer()
+    const path = join(home.path, `.${server}`, 'sign-in', 'state.sqlite')
+    const competing: string[] = []
+    const prepare = DatabaseSync.prototype.prepare
+
+    const spy = vi.spyOn(DatabaseSync.prototype, 'prepare').mockImplementation(function (this: DatabaseSync, sql) {
+      if (sql.includes('sqlite_master') && competing.length === 0) {
+        const other = new DatabaseSync(path, { timeout: 0 })
+
+        try {
+          other.exec(`BEGIN IMMEDIATE; ${schema} PRAGMA user_version = 3; COMMIT;`)
+          competing.push('initialised')
+        } catch (error) {
+          competing.push(isBusy(error) ? 'waited' : String(error))
+        } finally {
+          other.close()
+        }
+      }
+
+      return prepare.call(this, sql)
+    })
+
+    onTestFinished(() => spy.mockRestore())
+
+    // Act - this start, then the other once the lock is free
+    const first = await testSignIn({}, server).start({}, UNCANCELLED)
+    const second = await testSignIn({}, server).start({}, UNCANCELLED)
+
+    // Assert
+    expect(competing).toStrictEqual(['waited'])
+    expect(first.attempt.phase).toBe('signed_in')
+    expect(second.attempt.phase).toBe('signed_in')
+  })
+
+  it('should roll back what a writer killed mid-commit left, keeping the last committed credential', async () => {
+    // Arrange - a stored credential, then a writer killed with its transaction spilled into the database: 4,000,000 bytes
+    // outgrow SQLite's default page cache of 2,000 KiB (PRAGMA cache_size = -2000), so pages are written before commit
+    const server = nextServer()
+    const path = join(home.path, `.${server}`, 'sign-in', 'state.sqlite')
+    const stored = testSignIn({}, server)
+    await stored.start({}, UNCANCELLED)
+    await stored.close()
+    const committed = await readFile(path)
+
+    const killed = spawnSync(process.execPath, [
+      '-e',
+      "const { DatabaseSync } = require('node:sqlite'); const db = new DatabaseSync(process.argv[1]); " +
+        'db.exec(`BEGIN IMMEDIATE; UPDATE credentials SET value = \'"torn"\'; CREATE TABLE torn (x); ' +
+        'INSERT INTO torn VALUES (zeroblob(4000000));`); ' +
+        "process.kill(process.pid, 'SIGKILL')",
+      path,
+    ])
+
+    const hot = existsSync(`${path}-journal`)
+    const torn = await readFile(path)
+
+    // Act
+    const credential = await testSignIn({}, server).credential({}, UNCANCELLED)
+
+    // Assert
+    expect(killed.signal).toBe('SIGKILL')
+    expect(hot).toBe(true)
+    expect(torn).not.toStrictEqual(committed)
+    expect(credential).toBe('value')
+    expect(existsSync(`${path}-journal`)).toBe(false)
   })
 })
 
