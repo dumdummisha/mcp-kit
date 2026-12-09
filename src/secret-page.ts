@@ -74,7 +74,7 @@ export const secretPage = ({ label, issuerPage }: ISecretPageOptions): ((ctx: IA
         const secret = await openEnvelope(body, ctx.attemptId, key, additionalData)
 
         // A foreign, replayed or damaged envelope leaves the attempt waiting for the right one; of two right ones, the
-        // listener takes the first and answers the other 409.
+        // listener takes the first answered and refuses the other: 409 when it was read whole by then, else it is cut.
         return secret === null || secret === '' ? { status: 400 } : { status: 204, result: secret }
       },
     })

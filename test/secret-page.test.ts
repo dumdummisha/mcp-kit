@@ -29,7 +29,19 @@ afterAll(() => rm(home.path, { recursive: true, force: true }))
 
 const UNCANCELLED = new AbortController().signal
 const ISSUER = 'https://notes.example/settings/keys'
+// What the losing envelope of two sent at once gets (src/loopback.ts): 409 when the listener had read it whole before the
+// winner ended the attempt; otherwise its connection is closed, which the client reads as a reset (Node's "socket hang
+// up" carries the same code). Never 204: one envelope is accepted.
+const LOSER_OUTCOMES: readonly (number | string)[] = [409, 'ECONNRESET']
 let serverCount = 0
+
+const errorCode = (error: unknown): string => {
+  if (typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string') {
+    return error.code
+  }
+
+  throw error
+}
 
 const deferred = <T>(): { promise: Promise<T>; resolve: (value: T) => void } => {
   let resolve = (_value: T): void => undefined
@@ -223,7 +235,7 @@ describe('[secret-page] secretPage', () => {
     expect(Object.keys(envelope)).toStrictEqual(['attempt', 'iv', 'ciphertext'])
   })
 
-  it('should take one of two right envelopes sent at once, answering the other 409, and verify it once', async () => {
+  it('should take one of two right envelopes sent at once, refusing or cutting the other, and verify it once', async () => {
     // Arrange
     const browser = mockOpeningBrowser(onTestFinished)
     const verified: string[] = []
@@ -231,12 +243,15 @@ describe('[secret-page] secretPage', () => {
     const { attemptId, html } = await startPage(signIn, browser.opened)
     const { url, seal } = readSecretPage(html)
     const body = JSON.stringify(await seal('key-789'))
+    const sendOrCut = (): Promise<number | string> => send(url, { body }).catch((error: unknown) => errorCode(error))
 
     // Act
-    const statuses = await Promise.all([send(url, { body }), send(url, { body })])
+    const outcomes = await Promise.all([sendOrCut(), sendOrCut()])
 
-    // Assert
-    expect(statuses.toSorted()).toStrictEqual([204, 409])
+    // Assert - which one wins and whether the listener had read the loser whole by then is the scheduler's choice
+    const [winner, loser] = outcomes.toSorted()
+    expect(winner).toBe(204)
+    expect(LOSER_OUTCOMES).toContain(loser)
     expect(await untilSettled(signIn, attemptId)).toBe('signed_in')
     expect(verified).toStrictEqual(['key-789'])
   })
