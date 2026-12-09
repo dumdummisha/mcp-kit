@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readlink, realpath, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readlink, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -73,9 +73,10 @@ describe('[serve] runCli - the server command line', () => {
   })
 
   it('should keep serving and log one line when linking fails', async () => {
-    // Arrange
+    // Arrange - the package folder is gone
     const written = captureStderr()
-    const context = { ...(await syncContext()), env: { CLAUDE_CONFIG_DIR: 'relative' } }
+    const context = await syncContext()
+    await rm(context.packageRoot, { recursive: true })
     const serve = vi.fn()
 
     // Act
@@ -85,8 +86,8 @@ describe('[serve] runCli - the server command line', () => {
     expect(serve).toHaveBeenCalledOnce()
     expect(process.exitCode).toBe(undefined)
     expect(written).toStrictEqual([
-      'ERROR [Cli] Linking the package\'s skills and commands failed: CLAUDE_CONFIG_DIR is "relative", not an ' +
-        'absolute path, so the folder the client reads is unknown\n',
+      `ERROR [Cli] Linking the package's skills and commands failed: ENOENT: no such file or directory, realpath ` +
+        `'${context.packageRoot}'\n`,
     ])
   })
 
@@ -114,9 +115,33 @@ describe('[serve] runCli - the server command line', () => {
     )
     expect(written.at(-1)).toBe(
       isTaken
-        ? "Some of the package's links were not made: each name that is taken is named above\n"
+        ? "Some of the package's links were not made: each taken name and failed folder is named above\n"
         : `INFO  [ClientFiles] Linked ${join(context.home, '.agents', 'skills', 'guide')}\n`
     )
+  })
+
+  it('should name a taken name and a client folder it could not use, and exit 1 from sync', async () => {
+    // Arrange - a hand-made skill folder in ~/.claude/skills, and a file where ~/.agents/skills should be
+    const written = captureStderr()
+    const context = await syncContext()
+    await mkdir(join(context.home, '.claude', 'skills', 'guide'), { recursive: true })
+    await mkdir(join(context.home, '.agents'), { recursive: true })
+    await writeFile(join(context.home, '.agents', 'skills'), 'not a folder\n')
+
+    // Act
+    await runCli({ serve: vi.fn() }, ['sync'], context)
+
+    // Assert
+    expect(process.exitCode).toBe(1)
+    expect(written).toStrictEqual([
+      expect.stringMatching(
+        `^WARN  \\[ClientFiles\\] Left ${join(context.home, '.claude', 'skills', 'guide')} as it is`
+      ),
+      expect.stringMatching(
+        `^ERROR \\[ClientFiles\\] Linking into a client folder failed: .*${join(context.home, '.agents', 'skills')}`
+      ),
+      "Some of the package's links were not made: each taken name and failed folder is named above\n",
+    ])
   })
 
   it("should refuse a package command named sync, the kit's own", async () => {

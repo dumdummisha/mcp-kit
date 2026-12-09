@@ -10,6 +10,7 @@ import { deserializeMessage } from '@modelcontextprotocol/server'
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio'
 import { z } from 'zod'
 
+import { CLIENT_FOLDER_VARIABLES } from '../client-files.js'
 import { isPackagePath, statIfPresent } from '../fs.js'
 import { KILL_GRACE_MS, terminateGroup } from '../process-group.js'
 import { type CleanupRegistrar } from './in-memory.js'
@@ -25,7 +26,8 @@ export interface IStdioServerOptions {
   // The child's working directory: the staged folder, so nothing it reads resolves from the source checkout.
   cwd: string
   // Added to the child's environment, which otherwise holds only HOME and PATH. HOME is the helper's own private
-  // temporary folder, so it may not be set here.
+  // temporary folder, so it may not be set here. The variables that move the clients' folders (CLAUDE_CONFIG_DIR,
+  // OPENCODE_CONFIG_DIR, XDG_CONFIG_HOME) are dropped, so the links a server makes on start stay in that HOME.
   env?: Record<string, string>
 }
 
@@ -87,7 +89,7 @@ export const startStdioServer = async (
 
   child = spawn(executable, args, {
     cwd,
-    env: { PATH: process.env.PATH ?? '', ...env, HOME: home },
+    env: { PATH: process.env.PATH ?? '', ...withoutClientFolders(env), HOME: home },
     stdio: ['pipe', 'pipe', 'inherit'],
     detached: true,
   })
@@ -120,6 +122,13 @@ export const startStdioServer = async (
 
   return { child, client, exited, home, strayOutput }
 }
+
+// The build lists a package's tools through this helper with the environment the package declares, which may name a
+// real client folder; without these variables a server's sync can only reach the private HOME.
+const withoutClientFolders = (env: Record<string, string>): Record<string, string> =>
+  Object.fromEntries(
+    Object.entries(env).filter(([name]) => !(CLIENT_FOLDER_VARIABLES as readonly string[]).includes(name))
+  )
 
 // Splits stdout into lines as the SDK's stdio framing does (newline-delimited, a trailing carriage return dropped) and
 // rejects at the first line that does not parse as a JSON-RPC message. Bytes left without a newline when stdout ends

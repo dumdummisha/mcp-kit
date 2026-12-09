@@ -1,3 +1,4 @@
+export declare const CLIENT_FOLDER_VARIABLES: readonly ['CLAUDE_CONFIG_DIR', 'OPENCODE_CONFIG_DIR', 'XDG_CONFIG_HOME'];
 export interface ISyncContext {
     packageRoot: string;
     home: string;
@@ -13,6 +14,7 @@ export interface ISyncResult {
     replaced: string[];
     removed: string[];
     conflicts: IClientFileConflict[];
+    failures: string[];
 }
 export declare const processSyncContext: () => Promise<ISyncContext>;
 export declare const syncClientFiles: ({ packageRoot, home, env }: ISyncContext) => Promise<ISyncResult>;

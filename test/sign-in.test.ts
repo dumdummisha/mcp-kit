@@ -20,7 +20,8 @@ import {
   type NoTarget,
   storedSignIn,
 } from '../src/sign-in.js'
-import { LOCK_RETRY_MS, openSignInStore } from '../src/sign-in-store.js'
+import { openSignInStore } from '../src/sign-in-store.js'
+import { LOCK_RETRY_MS } from '../src/sqlite-lock.js'
 
 // The module reads the home folder through node:os; this file's home is a private temporary folder, so no test touches
 // the user's own state. A test can run a step of its own once an attempt's pending write has committed.

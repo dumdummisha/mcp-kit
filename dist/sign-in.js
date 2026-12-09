@@ -6,7 +6,8 @@ import { PublicToolError, ToolError } from './errors.js';
 import { loadOnce } from './load-once.js';
 import { Logger } from './logger.js';
 import { UnsafePrivateFileError, writePrivateFile } from './private-files.js';
-import { assertSignInName, isLivePhase, LOCK_RETRY_MS, openSignInStore, } from './sign-in-store.js';
+import { assertSignInName, isLivePhase, openSignInStore, } from './sign-in-store.js';
+import { LOCK_RETRY_MS } from './sqlite-lock.js';
 import { sleep } from './format.js';
 import { runSubprocess } from './subprocess.js';
 // A sign-in runs as an attempt, owned by the process that started it and seen by every other: `start` claims the

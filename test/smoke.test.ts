@@ -2,7 +2,7 @@
 // stdio. Run it with `pnpm test:smoke`.
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { cp, mkdir, mkdtemp, readFile, readlink, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -171,6 +171,33 @@ describe('built package over stdio, from a staged copy of dist/, skills/, comman
         join(packageFolder, 'commands', 'fixture-run.md')
       )
     })
+  })
+
+  it('should keep its links in the private HOME when it is started with variables naming other client folders', async () => {
+    // Arrange - the would-be outside destinations are a folder of the test's own, never a real profile
+    const outside = await mkdtemp(join(staged, 'outside-'))
+
+    // Act
+    const { client, home } = await start({
+      CLAUDE_CONFIG_DIR: join(outside, 'claude'),
+      OPENCODE_CONFIG_DIR: join(outside, 'opencode'),
+      XDG_CONFIG_HOME: join(outside, 'xdg'),
+    })
+
+    await client.listTools()
+
+    // Assert - within vitest's default waitFor timeout, as above
+    await vi.waitFor(async () => {
+      expect(await readlink(join(home, '.claude', 'skills', 'fixture-guide'))).toBe(
+        join(await realpath(staged), 'skills', 'fixture-guide')
+      )
+
+      expect(await readlink(join(home, '.config', 'opencode', 'commands', 'fixture-run.md'))).toBe(
+        join(await realpath(staged), 'commands', 'fixture-run.md')
+      )
+    })
+
+    expect(await readdir(outside)).toStrictEqual([])
   })
 
   it.for<[string, boolean, number]>([

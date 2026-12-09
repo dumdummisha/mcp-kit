@@ -1,6 +1,5 @@
 import { type FSWatcher } from 'node:fs';
 import { z } from 'zod';
-export declare const LOCK_RETRY_MS = 10;
 export declare const LIVE_PHASES: readonly ['starting', 'pending'];
 declare const STORED_PHASES: readonly ["starting", "pending", "signed_in", "refused", "cancelled", "interrupted", "failed"];
 export type StoredPhase = (typeof STORED_PHASES)[number];

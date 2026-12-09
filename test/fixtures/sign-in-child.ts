@@ -21,7 +21,7 @@ import { IPV4_LOOPBACK, serveLoopback } from '../../src/loopback.js'
 import { KILL_GRACE_MS } from '../../src/process-group.js'
 import { createSignIn, type IAttemptContext, type NoTarget } from '../../src/sign-in.js'
 import { runSignInCli } from '../../src/sign-in-cli.js'
-import { LOCK_RETRY_MS } from '../../src/sign-in-store.js'
+import { LOCK_RETRY_MS } from '../../src/sqlite-lock.js'
 
 const [mode = '', server = ''] = process.argv.slice(2)
 const folder = join(homedir(), `.${server}`, 'sign-in')

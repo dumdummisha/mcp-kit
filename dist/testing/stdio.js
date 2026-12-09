@@ -7,6 +7,7 @@ import { Client } from '@modelcontextprotocol/client';
 import { deserializeMessage } from '@modelcontextprotocol/server';
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { z } from 'zod';
+import { CLIENT_FOLDER_VARIABLES } from '../client-files.js';
 import { isPackagePath, statIfPresent } from '../fs.js';
 import { KILL_GRACE_MS, terminateGroup } from '../process-group.js';
 // How much of a stray stdout line an error quotes: one 80-column terminal line, so the message stays readable.
@@ -48,7 +49,7 @@ export const startStdioServer = async ({ executable, args = [], cwd, env = {} },
     home = await mkdtemp(join(tmpdir(), 'mcp-kit-home-'));
     child = spawn(executable, args, {
         cwd,
-        env: { PATH: process.env.PATH ?? '', ...env, HOME: home },
+        env: { PATH: process.env.PATH ?? '', ...withoutClientFolders(env), HOME: home },
         stdio: ['pipe', 'pipe', 'inherit'],
         detached: true,
     });
@@ -74,6 +75,9 @@ export const startStdioServer = async ({ executable, args = [], cwd, env = {} },
     await Promise.race([client.connect(new StdioServerTransport(child.stdout, child.stdin)), strayOutput]);
     return { child, client, exited, home, strayOutput };
 };
+// The build lists a package's tools through this helper with the environment the package declares, which may name a
+// real client folder; without these variables a server's sync can only reach the private HOME.
+const withoutClientFolders = (env) => Object.fromEntries(Object.entries(env).filter(([name]) => !CLIENT_FOLDER_VARIABLES.includes(name)));
 // Splits stdout into lines as the SDK's stdio framing does (newline-delimited, a trailing carriage return dropped) and
 // rejects at the first line that does not parse as a JSON-RPC message. Bytes left without a newline when stdout ends
 // count as a last line: the SDK drops them, and they are output that is not a protocol message.
