@@ -9,13 +9,11 @@ import { z } from 'zod'
 import {
   fitted,
   KILL_GRACE_MS,
-  loadServedSkills,
   NO_TARGET,
   registerSignInTools,
   runCli,
   secretPage,
   serveOverStdio,
-  skillsDirectory,
   spawnGroup,
   storedSignIn,
   textResult,
@@ -48,9 +46,7 @@ setInterval(() => undefined, 1000)
 require('node:fs').writeFileSync(require('node:path').join(process.env.HOME, 'deaf-pid'), String(process.pid))`
 
 await runCli({
-  serve: async () => {
-    const skills = await loadServedSkills(skillsDirectory(import.meta.url))
-
+  serve: () => {
     // FIXTURE_GROUP=deaf starts a process group its close stops with the kit's kill grace, which shutdown skips.
     const group =
       process.env.FIXTURE_GROUP === 'deaf'
@@ -70,9 +66,7 @@ await runCli({
 
     serveOverStdio(
       () => {
-        const server = new McpServer(SERVER_INFO, {
-          instructions: `Fixture server. Guide: skill://fixture-guide/SKILL.md`,
-        })
+        const server = new McpServer(SERVER_INFO, { instructions: 'Fixture server.' })
 
         server.registerTool(
           'fixture_echo',
@@ -102,7 +96,6 @@ await runCli({
         }
 
         registerSignInTools(server, signIn, NO_TARGET)
-        skills?.attach(server)
 
         return server
       },

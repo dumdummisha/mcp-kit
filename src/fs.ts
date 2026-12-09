@@ -9,12 +9,15 @@ import { hasErrorCode } from './errors.js'
 export const isPackagePath = (path: string): boolean =>
   path === posix.normalize(path) && !posix.isAbsolute(path) && path !== '.' && path !== '..' && !path.startsWith('../')
 
-// The stats of an optional path, or undefined when nothing is there; any other failure is thrown.
-export const statIfPresent = (path: string): Promise<Stats | undefined> =>
-  stat(path).catch((error: unknown) => {
+// What a read of an optional path gives, or undefined when nothing is there; any other failure is thrown.
+export const ifPresent = <TValue>(read: Promise<TValue>): Promise<TValue | undefined> =>
+  read.catch((error: unknown) => {
     if (hasErrorCode(error, 'ENOENT')) {
       return undefined
     }
 
     throw error
   })
+
+// The stats of an optional path, or undefined when nothing is there; any other failure is thrown.
+export const statIfPresent = (path: string): Promise<Stats | undefined> => ifPresent(stat(path))

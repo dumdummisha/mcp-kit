@@ -3,6 +3,7 @@ import { chmod, cp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/pro
 import { createRequire } from 'node:module'
 import { join, sep } from 'node:path'
 
+import { loadSkills } from '@modelcontextprotocol/server/ext/skills/node'
 import { type Metafile } from 'esbuild'
 import { z } from 'zod'
 
@@ -10,7 +11,6 @@ import { errorMessage } from '../errors.js'
 import { sleep } from '../format.js'
 import { isPackagePath, statIfPresent } from '../fs.js'
 import { KILL_GRACE_MS, within } from '../process-group.js'
-import { loadServedSkills } from '../skills.js'
 
 // The entry every package's bin runs; dist/ holds it and nothing that needs node_modules.
 export const ENTRY_SOURCE = 'src/cli.ts'
@@ -200,7 +200,7 @@ export const buildPackage = async (root: string): Promise<void> => {
   const shipped = await runtimePackages(root, declared)
   const hooks = declaredHooks(packageJson)
 
-  await loadServedSkills(join(root, 'skills'))
+  await assertSkills(join(root, 'skills'))
   await assertHooks(join(root, HOOKS_FOLDER))
   await assertMcpJson(join(root, 'mcp.json'))
 
@@ -548,6 +548,23 @@ const assertHooks = async (path: string): Promise<void> => {
   if (stats !== undefined && !stats.isDirectory()) {
     throw new Error(`${path} is not a folder; hooks/ holds the package's hook scripts and plugins`)
   }
+}
+
+// The clients list a skill by the name and description in its SKILL.md, so each skill is checked strictly by the
+// SDK's Agent Skills loader (a name that matches its folder, a description): one that fails stops the build instead of
+// being linked into the clients' folders.
+const assertSkills = async (path: string): Promise<void> => {
+  const stats = await statIfPresent(path)
+
+  if (stats === undefined) {
+    return
+  }
+
+  if (!stats.isDirectory()) {
+    throw new Error(`${path} is not a folder; skills/ holds one folder per skill`)
+  }
+
+  await loadSkills(path, { strict: true })
 }
 
 // An entry is a file of the package, and its bundle a .js file of its own under one of ENTRY_FOLDERS.

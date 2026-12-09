@@ -2,12 +2,12 @@
 // stdio. Run it with `pnpm test:smoke`.
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readFile, readlink, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { STDIO_DEFAULT_MAX_BUFFER_SIZE } from '@modelcontextprotocol/server'
-import { beforeAll, describe, expect, it, onTestFinished } from 'vitest'
+import { beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { buildPackage, writeLaunchDescriptor } from '../src/build/index.js'
 import { submitSecretPage } from '../src/testing/browsers.js'
@@ -16,7 +16,6 @@ import { type IStdioServer, stagePackage, startStdioServer } from '../src/testin
 
 const KIT_ROOT = fileURLToPath(new URL('..', import.meta.url))
 const FIXTURE = fileURLToPath(new URL('fixtures/package', import.meta.url))
-const SKILL_URI = 'skill://fixture-guide/SKILL.md'
 
 // Antigravity, the strictest measured client, sends SIGKILL about 300 ms after closing stdin (develop-mcp-servers,
 // clients.md), so every shutdown path finishes within that.
@@ -100,7 +99,7 @@ const runCommand = async (
   return { code, stderr }
 }
 
-describe('built package over stdio, from a staged copy of dist/, skills/ and hooks/', () => {
+describe('built package over stdio, from a staged copy of dist/, skills/, commands/ and hooks/', () => {
   it('should build an executable entry with its shebang first', async () => {
     expect((await readFile(entry(), 'utf8')).split('\n', 1)[0]).toBe('#!/usr/bin/env node')
     expect((await stat(entry())).mode & 0o777).toBe(0o755)
@@ -142,14 +141,15 @@ describe('built package over stdio, from a staged copy of dist/, skills/ and hoo
     expect(output).toBe('stop hook ran')
   })
 
-  it('should answer discovery on 2026-07-28, list its tools, call one and serve its skill', async () => {
+  it('should answer discovery on 2026-07-28, list its tools, call one and link its skill and command', async () => {
     // Act
-    const { client } = await start()
+    const { client, home } = await start()
     const { tools } = await client.listTools()
     const echoed = await client.callTool({ name: 'fixture_echo', arguments: { text: 'hello' } })
-    const { contents } = await client.readResource({ uri: SKILL_URI })
 
     // Assert
+    const packageFolder = await realpath(staged)
+
     expect(client.getNegotiatedProtocolVersion()).toBe('2026-07-28')
     expect(tools.map((tool) => tool.name)).toStrictEqual([
       'fixture_echo',
@@ -161,13 +161,37 @@ describe('built package over stdio, from a staged copy of dist/, skills/ and hoo
     ])
     expect(firstText(echoed)).toBe('{"text":"hello"}')
 
-    expect(contents).toStrictEqual([
-      {
-        uri: SKILL_URI,
-        mimeType: 'text/markdown',
-        text: await readFile(join(FIXTURE, 'skills', 'fixture-guide', 'SKILL.md'), 'utf8'),
-      },
-    ])
+    // The links are made after serving starts, so the poll waits for them, within vitest's default waitFor timeout.
+    await vi.waitFor(async () => {
+      expect(await readlink(join(home, '.agents', 'skills', 'fixture-guide'))).toBe(
+        join(packageFolder, 'skills', 'fixture-guide')
+      )
+
+      expect(await readlink(join(home, '.config', 'opencode', 'commands', 'fixture-run.md'))).toBe(
+        join(packageFolder, 'commands', 'fixture-run.md')
+      )
+    })
+  })
+
+  it.for<[string, boolean, number]>([
+    ['0 once every link is made', false, 0],
+    ['1 when a name is taken', true, 1],
+  ])('should link its files once with the sync command and exit %s', async ([, isTaken, status]) => {
+    // Arrange
+    const home = await mkdtemp(join(staged, 'home-'))
+
+    if (isTaken) {
+      await mkdir(join(home, '.claude', 'skills', 'fixture-guide'), { recursive: true })
+    }
+
+    // Act
+    const result = await runCommand(['sync'], home, '')
+
+    // Assert
+    expect(result.code).toBe(status)
+    expect(await readlink(join(home, '.agents', 'skills', 'fixture-guide'))).toBe(
+      join(await realpath(staged), 'skills', 'fixture-guide')
+    )
   })
 
   it.for<[string, (server: IStdioServer) => void, boolean]>([

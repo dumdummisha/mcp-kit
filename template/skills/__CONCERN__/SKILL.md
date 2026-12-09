@@ -5,4 +5,4 @@ description: How to use the __SERVER_NAME__ MCP server's tools well. Read before
 
 # __SERVER_NAME__
 
-The usage guide this server serves to agents: its workflow, how calls behave, what each failure means and every limit.
+The usage guide the server links into every client's skill folders when it starts: its workflow, how calls behave, what each failure means and every limit.

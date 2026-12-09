@@ -1,21 +1,16 @@
 import { readFileSync } from 'node:fs'
 
-import { loadServedSkills } from '@dumdummisha/mcp-kit'
 import { connectInMemory, toolNameProblem } from '@dumdummisha/mcp-kit/testing'
 import { describe, expect, it, onTestFinished } from 'vitest'
 
-import { createServer, SERVER_INFO, SKILL_URI, SKILLS_DIRECTORY } from '../src/server.js'
+import { createServer, SERVER_INFO } from '../src/server.js'
 
 const PACKAGE = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
   name: string
   version: string
 }
 
-// The catalog as shipped, loaded once like the CLI does.
-const skills = await loadServedSkills(SKILLS_DIRECTORY)
-
-const connect = (mode: 'auto' | 'legacy' = 'auto') =>
-  connectInMemory(() => createServer(skills), onTestFinished, { mode })
+const connect = (mode: 'auto' | 'legacy' = 'auto') => connectInMemory(createServer, onTestFinished, { mode })
 
 describe('[server] MCP surface', () => {
   it('should serve protocol 2026-07-28 as the package, with brief instructions', async () => {
@@ -26,14 +21,6 @@ describe('[server] MCP surface', () => {
     expect(SERVER_INFO.name).toBe(PACKAGE.name)
     // 512 characters is the part of the instructions every client keeps.
     expect(client.getInstructions()?.length).toBeLessThanOrEqual(512)
-  })
-
-  it('should name the guide in the instructions exactly when the package serves it', async () => {
-    const withGuide = await connect()
-    const withoutGuide = await connectInMemory(() => createServer(undefined), onTestFinished)
-
-    expect(withGuide.getInstructions()?.includes(SKILL_URI)).toBe(skills !== undefined)
-    expect(withoutGuide.getInstructions()).not.toContain(SKILL_URI)
   })
 
   it('should name every tool within 63 characters as mcp__<server>__<tool>, in lowercase [a-z0-9_]', async () => {

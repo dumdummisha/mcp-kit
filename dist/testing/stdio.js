@@ -103,7 +103,7 @@ const watchProtocolOutput = (stdout) => new Promise((_, reject) => {
 });
 // The parts of the layout (C1) a package without package.json files ships, each optional: a package with no server and
 // no bundle has no dist/.
-const LAYOUT_PARTS = ['dist', 'skills', 'hooks', 'mcp.json'];
+const LAYOUT_PARTS = ['dist', 'skills', 'commands', 'hooks', 'mcp.json'];
 // A files entry npm expands as a pattern (a glob, or a negation that starts with !), which a plain copy cannot follow.
 const PATTERN_CHARACTERS = /[*?[\]{}!]/u;
 const PackageFilesSchema = z.object({ files: z.array(z.string()).optional() });

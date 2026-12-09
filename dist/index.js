@@ -22,7 +22,6 @@ export { secretPage } from './secret-page.js';
 export { BROWSER_COMMAND, AttemptTeardownError, createSignIn, NO_TARGET, SignInRequiredError, storedSignIn, } from './sign-in.js';
 export { runSignInCli } from './sign-in-cli.js';
 export { registerSignInTools } from './sign-in-tools.js';
-export { loadServedSkills, skillsDirectory } from './skills.js';
 export { assertMigrationsNumbered, assertSupportedSchema, migrateSqlite, rollBackOpenTransaction, } from './sqlite-migrations.js';
 export { runSubprocess, stderrDetail } from './subprocess.js';
 export { hasContent, removeTempPath, tempPath } from './temp-file.js';

@@ -159,7 +159,7 @@ const watchProtocolOutput = (stdout: Readable): Promise<never> =>
 
 // The parts of the layout (C1) a package without package.json files ships, each optional: a package with no server and
 // no bundle has no dist/.
-const LAYOUT_PARTS = ['dist', 'skills', 'hooks', 'mcp.json'] as const
+const LAYOUT_PARTS = ['dist', 'skills', 'commands', 'hooks', 'mcp.json'] as const
 
 // A files entry npm expands as a pattern (a glob, or a negation that starts with !), which a plain copy cannot follow.
 const PATTERN_CHARACTERS = /[*?[\]{}!]/u
