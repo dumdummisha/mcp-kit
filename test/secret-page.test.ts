@@ -175,7 +175,8 @@ describe('[secret-page] secretPage', () => {
     )
 
     expect(html).toContain('<meta name="referrer" content="no-referrer">')
-    expect(html).not.toMatch(/<form|<iframe|<img|src=/u)
+    // A src attribute follows whitespace; the page's random base64 key can end in "src=" but holds no whitespace.
+    expect(html).not.toMatch(/<form|<iframe|<img|\ssrc=/u)
     // The page cannot read the answer of its no-cors request, so its advice sends the human back to the agent.
     expect(script).toContain('if (new TextEncoder().encode(secret).length > Number(config.maxSecretBytes))')
     expect(script).toContain('This page could not encrypt the value; nothing was sent.')
