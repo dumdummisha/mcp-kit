@@ -479,15 +479,17 @@ describe('[sign-in] createSignIn - close', () => {
 
 describe('[sign-in] createSignIn - update', () => {
   it('should serialize two updates of one credential, each seeing the other’s result', async () => {
-    // Arrange
+    // Arrange - the first update holds the slot between its read and its save; updates are serialized, not queued in
+    // call order, so the test waits for it to hold before the second starts
     const { signIn, signInWith } = lateSignIn()
     await signInWith('0')
     const gate = deferred<void>()
+    const exchanged = deferred<void>()
 
-    // Act
     const first = signIn.update(
       {},
       async (current) => {
+        exchanged.resolve()
         await gate.promise
 
         return String(Number(current) + 1)
@@ -495,8 +497,11 @@ describe('[sign-in] createSignIn - update', () => {
       UNCANCELLED
     )
 
+    await exchanged.promise
+
+    // Act - the second starts while the first holds the slot, and has two lock retries to reach the held lock
     const second = signIn.update({}, (current) => Promise.resolve(String(Number(current) + 1)), UNCANCELLED)
-    await new Promise((resolve) => setTimeout(resolve))
+    await sleep(LOCK_RETRY_MS * 2)
     gate.resolve()
 
     // Assert
@@ -925,6 +930,9 @@ describe('[sign-in] createSignIn - review round 2', () => {
     const server = nextServer()
     const holder = lateSignIn(server)
     await holder.signInWith('old')
+    const waiting = testSignIn({}, server)
+    // Its state is open and its lock file checked, so the update below waits on the lock itself.
+    await waiting.update({}, (current) => Promise.resolve(current), UNCANCELLED)
     const gate = deferred<void>()
     const exchanged = deferred<void>()
 
@@ -940,9 +948,6 @@ describe('[sign-in] createSignIn - review round 2', () => {
     )
 
     await exchanged.promise
-    const waiting = testSignIn({}, server)
-    // Its state is open, so the update below waits on the lock, not on opening it.
-    await waiting.status({}, {}, UNCANCELLED)
     const updating = waiting.update({}, (current) => Promise.resolve(current), UNCANCELLED)
     await sleep(LOCK_RETRY_MS * 2)
 
