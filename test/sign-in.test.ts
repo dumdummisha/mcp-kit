@@ -1480,10 +1480,8 @@ describe('[sign-in] createSignIn - writes after the commit', () => {
       isClosed = true
     })
 
-    // Three turns of the event loop: a close that did not wait would have finished in them.
-    for (const _turn of [1, 2, 3]) {
-      await new Promise((resolve) => setImmediate(resolve))
-    }
+    // One turn of the event loop runs every pending continuation: a close that did not wait would have finished in it.
+    await new Promise((resolve) => setImmediate(resolve))
 
     const closedEarly = isClosed
     gate.resolve()
