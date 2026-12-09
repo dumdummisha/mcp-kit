@@ -62,6 +62,7 @@ export interface ISignInStore {
     readonly cancel: (id: string, outcome: string, signal: AbortSignal) => Promise<IAttempt | null>;
     readonly logout: (slot: string, signal: AbortSignal) => Promise<boolean>;
     readonly read: (slot: string, signal: AbortSignal) => Promise<IStoredCredential | null>;
+    readonly signedIn: (signal: AbortSignal) => Promise<string[]>;
     readonly replace: (slot: string, read: IStoredCredential, value: string) => Promise<boolean>;
     readonly put: (slot: string, read: IStoredCredential | null, value: string, attempt: string, signal?: AbortSignal) => Promise<boolean>;
     readonly updateLock: (slot: string, signal: AbortSignal) => Promise<ILock>;

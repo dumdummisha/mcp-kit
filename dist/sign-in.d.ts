@@ -75,6 +75,7 @@ export interface ISignIn<TTarget, TCredential> {
         readonly forgotten: boolean;
         readonly revoke: string;
     }>) | undefined;
+    readonly signedInTargets: (signal: AbortSignal) => Promise<TTarget[]>;
     readonly credential: (target: TTarget, signal: AbortSignal) => Promise<TCredential>;
     readonly update: (target: TTarget, refresh: (current: TCredential) => Promise<TCredential>, signal: AbortSignal) => Promise<TCredential>;
     readonly required: (code: AuthErrorCode, target: TTarget, problem: string) => SignInRequiredError;

@@ -176,6 +176,10 @@ export interface ISignIn<TTarget, TCredential> {
   readonly logout:
     | ((target: TTarget, signal: AbortSignal) => Promise<{ readonly forgotten: boolean; readonly revoke: string }>)
     | undefined
+  // The targets holding a stored credential, as the login took them (its target schema's parsed value), ordered by slot,
+  // from local state alone and with nothing of the credentials; none for a sign-in that keeps no credential (schema
+  // null). A logout removes its target.
+  readonly signedInTargets: (signal: AbortSignal) => Promise<TTarget[]>
   // The stored credential, read on every call so a new sign-in takes effect at once. Throws the sign-in error when none
   // is stored.
   readonly credential: (target: TTarget, signal: AbortSignal) => Promise<TCredential>
@@ -821,6 +825,11 @@ export const createSignIn = <TTarget, TCredential>({
 
               return { forgotten, revoke: revoke(target) }
             }),
+    signedInTargets: (signal) =>
+      admit(undefined, signal, async (state) =>
+        // Each JSON is a target this sign-in stringified when the login took it.
+        (await state.signedIn(whileOpen(signal))).map((target) => JSON.parse(target) as TTarget)
+      ),
     credential: (target, signal) => admit(target, signal, (state) => credentialIn(state, target, signal)),
     update: (target, refresh, signal) =>
       admit(target, signal, async (state) => {

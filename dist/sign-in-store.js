@@ -348,6 +348,12 @@ export const openSignInStore = async (scope, signal) => {
             const found = db.prepare('SELECT value, attempt, version FROM credentials WHERE slot = ?').get(slot);
             return found === undefined ? null : CredentialRowSchema.parse(found);
         }, signal),
+        signedIn: (signal) => transaction(() => db
+            .prepare(`SELECT attempts.target AS target FROM credentials
+                JOIN attempts ON attempts.id = credentials.attempt AND attempts.slot = credentials.slot
+                ORDER BY credentials.slot`)
+            .all()
+            .map((row) => z.object({ target: z.string() }).parse(row).target), signal),
         replace: (slot, read, value) => transaction(() => db
             .prepare('UPDATE credentials SET value = ?, version = version + 1 WHERE slot = ? AND attempt = ? AND version = ?')
             .run(value, slot, read.attempt, read.version).changes === 1),

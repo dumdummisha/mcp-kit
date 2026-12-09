@@ -460,6 +460,9 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, slot: s
                 checkOwned(state);
                 return { forgotten, revoke: revoke(target) };
             }),
+        signedInTargets: (signal) => admit(undefined, signal, async (state) => 
+        // Each JSON is a target this sign-in stringified when the login took it.
+        (await state.signedIn(whileOpen(signal))).map((target) => JSON.parse(target))),
         credential: (target, signal) => admit(target, signal, (state) => credentialIn(state, target, signal)),
         update: (target, refresh, signal) => admit(target, signal, async (state) => {
             const shape = storedShape();

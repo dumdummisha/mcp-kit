@@ -154,6 +154,9 @@ export interface ISignInStore {
   // Forgets the slot's credential and cancels its live attempt in one transaction; true when a credential was stored.
   readonly logout: (slot: string, signal: AbortSignal) => Promise<boolean>
   readonly read: (slot: string, signal: AbortSignal) => Promise<IStoredCredential | null>
+  // The target JSON of every slot holding a credential, from the attempt that committed it, ordered by slot. A row
+  // another write put in a slot of no attempt of its own (an owner's OAuth client published in this scope) is none.
+  readonly signedIn: (signal: AbortSignal) => Promise<string[]>
   // Fenced on the attempt that made the credential and the version read: false when a commit, a logout or another update
   // came first.
   readonly replace: (slot: string, read: IStoredCredential, value: string) => Promise<boolean>
@@ -532,6 +535,19 @@ export const openSignInStore = async (scope: string, signal: AbortSignal): Promi
 
         return found === undefined ? null : CredentialRowSchema.parse(found)
       }, signal),
+    signedIn: (signal) =>
+      transaction(
+        () =>
+          db
+            .prepare(
+              `SELECT attempts.target AS target FROM credentials
+                JOIN attempts ON attempts.id = credentials.attempt AND attempts.slot = credentials.slot
+                ORDER BY credentials.slot`
+            )
+            .all()
+            .map((row) => z.object({ target: z.string() }).parse(row).target),
+        signal
+      ),
     replace: (slot, read, value) =>
       transaction(
         () =>

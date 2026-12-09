@@ -1552,3 +1552,121 @@ describe('[sign-in] createSignIn - writes after the commit', () => {
     )
   })
 })
+
+describe('[sign-in] createSignIn - signed-in targets', () => {
+  interface ISite {
+    readonly site: string
+  }
+
+  // A sign-in per Atlassian-style site, whose stored token carries a marker that must never be listed.
+  const siteSignIn = (server = nextServer()): ISignIn<ISite, string> =>
+    testSignIn<ISite>(
+      {
+        prefix: 'jira',
+        slot: ({ site }) => `site-${site}`,
+        acquire: ({ site }) => Promise.resolve(`token-${site}-${MARKER}`),
+        revoke: () => 'Remove the app at the provider.',
+      },
+      server
+    )
+
+  it('should list no target before any sign-in', async () => {
+    // Arrange
+    const signIn = siteSignIn()
+
+    // Act
+    const targets = await signIn.signedInTargets(UNCANCELLED)
+
+    // Assert
+    expect(targets).toStrictEqual([])
+  })
+
+  it('should list every target holding a credential, as the login took it, with nothing of the credential', async () => {
+    // Arrange - acme signs in twice, so its credential's newest attempt names it once
+    const signIn = siteSignIn()
+
+    for (const site of ['zeta', 'acme', 'acme']) {
+      await signIn.start({ site }, UNCANCELLED)
+    }
+
+    // Act
+    const targets = await signIn.signedInTargets(UNCANCELLED)
+
+    // Assert
+    expect(targets).toStrictEqual([{ site: 'acme' }, { site: 'zeta' }])
+    expect(JSON.stringify(targets)).not.toContain(MARKER)
+  })
+
+  it('should drop a target once it is logged out', async () => {
+    // Arrange
+    const signIn = siteSignIn()
+    await signIn.start({ site: 'acme' }, UNCANCELLED)
+    await signIn.start({ site: 'zeta' }, UNCANCELLED)
+
+    // Act
+    await signIn.logout?.({ site: 'acme' }, UNCANCELLED)
+    const targets = await signIn.signedInTargets(UNCANCELLED)
+
+    // Assert
+    expect(targets).toStrictEqual([{ site: 'zeta' }])
+  })
+
+  it('should list only its own server’s targets', async () => {
+    // Arrange - two servers, each with its own state
+    const jira = siteSignIn()
+    const other = siteSignIn()
+    await jira.start({ site: 'acme' }, UNCANCELLED)
+    await other.start({ site: 'zeta' }, UNCANCELLED)
+
+    // Act
+    const listed = [await jira.signedInTargets(UNCANCELLED), await other.signedInTargets(UNCANCELLED)]
+
+    // Assert
+    expect(listed).toStrictEqual([[{ site: 'acme' }], [{ site: 'zeta' }]])
+  })
+
+  it('should not list an owner client published in the same scope as a target', async () => {
+    // Arrange - the attempt that signed acme in also published the scope's OAuth client, as the Atlassian app is
+    const server = nextServer()
+    const signIn = siteSignIn(server)
+    const { attempt } = await signIn.start({ site: 'acme' }, UNCANCELLED)
+    const store = await openSignInStore(server, UNCANCELLED)
+    onTestFinished(() => store.close())
+    await store.put(
+      'oauth-client',
+      null,
+      JSON.stringify({ clientId: 'app-1', clientSecret: MARKER }),
+      attempt.attemptId
+    )
+
+    // Act
+    const targets = await signIn.signedInTargets(UNCANCELLED)
+
+    // Assert
+    expect(targets).toStrictEqual([{ site: 'acme' }])
+  })
+
+  it('should list nothing for a sign-in that keeps no credential', async () => {
+    // Arrange
+    const signIn = createSignIn<NoTarget, undefined>({
+      serverInfo: { name: nextServer(), version: '0.0.0' },
+      prefix: 'db_sso',
+      label: 'AWS SSO sign-in',
+      schema: null,
+      slot: () => 'sso-portal',
+      acquire: () => Promise.resolve(undefined),
+      verify: () => Promise.resolve('dev-profile'),
+      check: () => Promise.resolve('dev-profile'),
+    })
+
+    onTestFinished(() => signIn.close())
+    const { attempt } = await signIn.start({}, UNCANCELLED)
+
+    // Act
+    const targets = await signIn.signedInTargets(UNCANCELLED)
+
+    // Assert
+    expect(attempt.phase).toBe('signed_in')
+    expect(targets).toStrictEqual([])
+  })
+})
