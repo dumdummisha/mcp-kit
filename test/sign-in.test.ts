@@ -1793,3 +1793,60 @@ describe('[sign-in] createSignIn - signed-in targets', () => {
     await expect(reading).rejects.not.toThrow(MARKER)
   })
 })
+
+describe('[sign-in] createSignIn - logout with targets on one slot', () => {
+  const ACCOUNT_TARGET = z.object({ account: z.string() })
+
+  // Slack-style: every account shares the one active slot. Account a signs in at once; any other waits in the browser.
+  const activeAccount = (): ISignIn<z.infer<typeof ACCOUNT_TARGET>, string> =>
+    targetSignIn(ACCOUNT_TARGET, {
+      prefix: 'slack',
+      slot: () => 'active',
+      acquire: (target, ctx) => (target.account === 'a' ? Promise.resolve('token-a') : untilEnded(target, ctx)),
+      revoke: () => 'Sign out of Slack in the browser.',
+    })
+
+  it('should keep another target’s credential, and cancel only the named target’s attempt', async () => {
+    // Arrange - a is stored; b's attempt waits on the same slot
+    const signIn = activeAccount()
+    await signIn.start({ account: 'a' }, UNCANCELLED)
+    const pending = await signIn.start({ account: 'b' }, UNCANCELLED)
+
+    // Act
+    const loggedOut = await signIn.logout?.({ account: 'b' }, UNCANCELLED)
+
+    // Assert
+    expect(loggedOut).toStrictEqual({
+      forgotten: false,
+      revoke: 'Sign out of Slack in the browser.',
+      notSignedIn:
+        'Not signed in as {"account":"b"}: the stored test key is another target\'s, so nothing was forgotten.',
+    })
+
+    expect(
+      (await signIn.status({ account: 'b' }, { attemptId: pending.attempt.attemptId }, UNCANCELLED)).attempt
+    ).toMatchObject({ phase: 'cancelled', outcome: 'Logged out.' })
+
+    expect(await signIn.credential({ account: 'a' }, UNCANCELLED)).toBe('token-a')
+    expect(await signIn.signedInTargets(UNCANCELLED)).toStrictEqual([{ account: 'a' }])
+  })
+
+  it('should forget the named target’s credential and leave another target’s attempt on the slot waiting', async () => {
+    // Arrange - a is stored; b's attempt waits on the same slot
+    const signIn = activeAccount()
+    await signIn.start({ account: 'a' }, UNCANCELLED)
+    const pending = await signIn.start({ account: 'b' }, UNCANCELLED)
+
+    // Act
+    const loggedOut = await signIn.logout?.({ account: 'a' }, UNCANCELLED)
+
+    // Assert
+    expect(loggedOut).toStrictEqual({ forgotten: true, revoke: 'Sign out of Slack in the browser.' })
+
+    expect(
+      (await signIn.status({ account: 'b' }, { attemptId: pending.attempt.attemptId }, UNCANCELLED)).attempt?.phase
+    ).toBe('pending')
+
+    expect(await signIn.signedInTargets(UNCANCELLED)).toStrictEqual([])
+  })
+})

@@ -160,8 +160,15 @@ export interface ISignInStore {
   readonly finish: (attempt: IAttempt, end: AttemptEnd | (() => AttemptEnd), lock: ILock) => Promise<boolean>
   // Cancels a live attempt whose owner still holds the claim; one whose owner died reads as interrupted instead.
   readonly cancel: (id: string, outcome: string, signal: AbortSignal) => Promise<IAttempt | null>
-  // Forgets the slot's credential and cancels its live attempt in one transaction; true when a credential was stored.
-  readonly logout: (slot: string, signal: AbortSignal) => Promise<boolean>
+  // In one transaction: cancels the slot's live attempts of the registration whose target `isTarget` accepts, and
+  // forgets the slot's credential only when the attempt that stored it is the registration's, for such a target.
+  // Several targets can share one slot, so another target's credential or attempt is left as it is ('other').
+  readonly logout: (
+    slot: string,
+    registration: string,
+    isTarget: (json: string) => boolean,
+    signal: AbortSignal
+  ) => Promise<'forgotten' | 'absent' | 'other'>
   // The target JSON of every slot holding a credential the registration's attempt committed, ordered by slot. A row
   // another write put in a slot of no attempt of its own (an owner's OAuth client published in this scope) is none.
   readonly signedIn: (registration: string, signal: AbortSignal) => Promise<string[]>
@@ -530,14 +537,38 @@ export const openSignInStore = async (scope: string, signal: AbortSignal): Promi
         return findIn(id)
       }, signal)
     },
-    logout: (slot, signal) =>
+    logout: (slot, registration, isTarget, signal) =>
       transaction(() => {
-        db.prepare(
-          `UPDATE attempts SET phase = 'cancelled', outcome = 'Logged out.'
-            WHERE slot = ? AND phase IN ('starting', 'pending')`
-        ).run(slot)
+        const live = db
+          .prepare(`SELECT * FROM attempts WHERE slot = ? AND phase IN ('starting', 'pending')`)
+          .all(slot)
+          .map((found) => AttemptRowSchema.parse(found))
 
-        return db.prepare('DELETE FROM credentials WHERE slot = ?').run(slot).changes === 1
+        for (const attempt of live.filter((found) => found.registration === registration && isTarget(found.target))) {
+          db.prepare(`UPDATE attempts SET phase = 'cancelled', outcome = 'Logged out.' WHERE id = ?`).run(attempt.id)
+        }
+
+        const stored = db
+          .prepare(
+            `SELECT attempts.registration AS registration, attempts.target AS target FROM credentials
+              LEFT JOIN attempts ON attempts.id = credentials.attempt AND attempts.slot = credentials.slot
+              WHERE credentials.slot = ?`
+          )
+          .get(slot)
+
+        if (stored === undefined) {
+          return 'absent'
+        }
+
+        const owner = z.object({ registration: z.string().nullable(), target: z.string().nullable() }).parse(stored)
+
+        if (owner.registration !== registration || owner.target === null || !isTarget(owner.target)) {
+          return 'other'
+        }
+
+        db.prepare('DELETE FROM credentials WHERE slot = ?').run(slot)
+
+        return 'forgotten'
       }, signal),
     read: (slot, signal) =>
       transaction(() => {

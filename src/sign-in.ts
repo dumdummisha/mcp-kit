@@ -177,8 +177,13 @@ export interface ISignIn<TTarget, TCredential> {
   // attempt of the claim starts while that group exists. Neither establishes what an external program left in its own
   // cache (a CLI killed mid-write can leave it unreadable), which the kit neither checks nor restores.
   readonly cancel: (attemptId: string, signal: AbortSignal) => Promise<IAttemptView>
+  // Forgets the target's credential and cancels its attempt in flight, both only when they are this target's: with
+  // several targets on one slot, another target's are left as they are and `notSignedIn` says so.
   readonly logout:
-    | ((target: TTarget, signal: AbortSignal) => Promise<{ readonly forgotten: boolean; readonly revoke: string }>)
+    | ((
+        target: TTarget,
+        signal: AbortSignal
+      ) => Promise<{ readonly forgotten: boolean; readonly revoke: string; readonly notSignedIn?: string }>)
     | undefined
   // The targets of this sign-in (its prefix) holding a stored credential, read through its target schema, ordered by
   // slot, from local state alone and with nothing of the credentials; none for a sign-in that keeps no credential
@@ -844,10 +849,26 @@ export const createSignIn = <TTarget, TCredential>({
         ? undefined
         : (target, signal) =>
             admit(target, signal, async (state) => {
-              const forgotten = await state.logout(names(target).slot, whileOpen(signal))
+              const isTarget = (json: string): boolean => {
+                try {
+                  const read = targetSchema.safeParse(JSON.parse(json))
+
+                  return read.success && isDeepStrictEqual(read.data, target)
+                } catch {
+                  return false
+                }
+              }
+
+              const ended = await state.logout(names(target).slot, prefix, isTarget, whileOpen(signal))
               checkOwned(state)
 
-              return { forgotten, revoke: revoke(target) }
+              return ended === 'other'
+                ? {
+                    forgotten: false,
+                    revoke: revoke(target),
+                    notSignedIn: `Not signed in as ${JSON.stringify(target)}: the stored ${label} is another target's, so nothing was forgotten.`,
+                  }
+                : { forgotten: ended === 'forgotten', revoke: revoke(target) }
             }),
     signedInTargets: (signal) =>
       admit(undefined, signal, async (state) => {

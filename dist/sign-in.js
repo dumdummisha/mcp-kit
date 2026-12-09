@@ -473,9 +473,24 @@ export const createSignIn = ({ serverInfo, prefix, label, scope, schema, targetS
         logout: revoke === undefined
             ? undefined
             : (target, signal) => admit(target, signal, async (state) => {
-                const forgotten = await state.logout(names(target).slot, whileOpen(signal));
+                const isTarget = (json) => {
+                    try {
+                        const read = targetSchema.safeParse(JSON.parse(json));
+                        return read.success && isDeepStrictEqual(read.data, target);
+                    }
+                    catch {
+                        return false;
+                    }
+                };
+                const ended = await state.logout(names(target).slot, prefix, isTarget, whileOpen(signal));
                 checkOwned(state);
-                return { forgotten, revoke: revoke(target) };
+                return ended === 'other'
+                    ? {
+                        forgotten: false,
+                        revoke: revoke(target),
+                        notSignedIn: `Not signed in as ${JSON.stringify(target)}: the stored ${label} is another target's, so nothing was forgotten.`,
+                    }
+                    : { forgotten: ended === 'forgotten', revoke: revoke(target) };
             }),
         signedInTargets: (signal) => admit(undefined, signal, async (state) => {
             if (schema === null) {

@@ -342,10 +342,28 @@ export const openSignInStore = async (scope, signal) => {
                 return findIn(id);
             }, signal);
         },
-        logout: (slot, signal) => transaction(() => {
-            db.prepare(`UPDATE attempts SET phase = 'cancelled', outcome = 'Logged out.'
-            WHERE slot = ? AND phase IN ('starting', 'pending')`).run(slot);
-            return db.prepare('DELETE FROM credentials WHERE slot = ?').run(slot).changes === 1;
+        logout: (slot, registration, isTarget, signal) => transaction(() => {
+            const live = db
+                .prepare(`SELECT * FROM attempts WHERE slot = ? AND phase IN ('starting', 'pending')`)
+                .all(slot)
+                .map((found) => AttemptRowSchema.parse(found));
+            for (const attempt of live.filter((found) => found.registration === registration && isTarget(found.target))) {
+                db.prepare(`UPDATE attempts SET phase = 'cancelled', outcome = 'Logged out.' WHERE id = ?`).run(attempt.id);
+            }
+            const stored = db
+                .prepare(`SELECT attempts.registration AS registration, attempts.target AS target FROM credentials
+              LEFT JOIN attempts ON attempts.id = credentials.attempt AND attempts.slot = credentials.slot
+              WHERE credentials.slot = ?`)
+                .get(slot);
+            if (stored === undefined) {
+                return 'absent';
+            }
+            const owner = z.object({ registration: z.string().nullable(), target: z.string().nullable() }).parse(stored);
+            if (owner.registration !== registration || owner.target === null || !isTarget(owner.target)) {
+                return 'other';
+            }
+            db.prepare('DELETE FROM credentials WHERE slot = ?').run(slot);
+            return 'forgotten';
         }, signal),
         read: (slot, signal) => transaction(() => {
             const found = db.prepare('SELECT value, attempt, version FROM credentials WHERE slot = ?').get(slot);

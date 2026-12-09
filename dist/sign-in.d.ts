@@ -75,6 +75,7 @@ export interface ISignIn<TTarget, TCredential> {
     readonly logout: ((target: TTarget, signal: AbortSignal) => Promise<{
         readonly forgotten: boolean;
         readonly revoke: string;
+        readonly notSignedIn?: string;
     }>) | undefined;
     readonly signedInTargets: (signal: AbortSignal) => Promise<TTarget[]>;
     readonly credential: (target: TTarget, signal: AbortSignal) => Promise<TCredential>;
