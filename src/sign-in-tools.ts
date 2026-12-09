@@ -53,6 +53,16 @@ export const registerSignInTools = <TShape extends z.ZodRawShape, TCredential>(
     }
   }
 
+  const startInput = (args: Target): { fields: Target; replaceClient: boolean } => {
+    if (client === undefined) {
+      return { fields: args, replaceClient: false }
+    }
+
+    const { replaceClient = false, ...fields } = args as Target & z.infer<typeof START_OPTIONS>
+
+    return { fields: fields as Target, replaceClient }
+  }
+
   // Every result is a few hundred bytes, far below what one response carries.
   const tooLarge = (): string => 'The sign-in result is too large to send.'
 
@@ -111,9 +121,10 @@ export const registerSignInTools = <TShape extends z.ZodRawShape, TCredential>(
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     fitted(serverInfo, tooLarge, async (args, ctx) => {
-      // As for status: the SDK parsed the target's fields and the start options once, with the extended schema.
-      const { replaceClient = false, ...fields } = args as Target & z.infer<typeof START_OPTIONS>
-      const started = await signIn.start(fields as Target, ctx.mcpReq.signal, { replaceClient })
+      // As for status: the SDK parsed the target's fields and, for a sign-in with a client, the start options once,
+      // with the extended schema. Without a client the parsed target goes on unchanged, whatever fields it has.
+      const { fields, replaceClient } = startInput(args)
+      const started = await signIn.start(fields, ctx.mcpReq.signal, { replaceClient })
 
       // Only an attempt this call started sets up a new client.
       const unreplaced =
@@ -121,7 +132,7 @@ export const registerSignInTools = <TShape extends z.ZodRawShape, TCredential>(
           ? ` replaceClient applied to nothing: this call ${started.outcome === 'busy' ? 'found another sign-in busy' : 'joined an attempt in flight'}; end that attempt with ${cancel}, then call ${login} with replaceClient again.`
           : ''
 
-      return textResult({ ...started, next: next(started, fields as Target) + unreplaced })
+      return textResult({ ...started, next: next(started, fields) + unreplaced })
     })
   )
 

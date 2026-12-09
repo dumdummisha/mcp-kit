@@ -36,6 +36,13 @@ export const registerSignInTools = (server, signIn, target) => {
             throw new Error(`The ${label} target cannot have a field named ${field}: ${tool} takes it as its own input`);
         }
     }
+    const startInput = (args) => {
+        if (client === undefined) {
+            return { fields: args, replaceClient: false };
+        }
+        const { replaceClient = false, ...fields } = args;
+        return { fields: fields, replaceClient };
+    };
     // Every result is a few hundred bytes, far below what one response carries.
     const tooLarge = () => 'The sign-in result is too large to send.';
     // What the caller does next, in calls it can make: status takes this call's own target fields.
@@ -77,8 +84,9 @@ export const registerSignInTools = (server, signIn, target) => {
         inputSchema: target.extend(client === undefined ? {} : START_OPTIONS.shape),
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     }, fitted(serverInfo, tooLarge, async (args, ctx) => {
-        // As for status: the SDK parsed the target's fields and the start options once, with the extended schema.
-        const { replaceClient = false, ...fields } = args;
+        // As for status: the SDK parsed the target's fields and, for a sign-in with a client, the start options once,
+        // with the extended schema. Without a client the parsed target goes on unchanged, whatever fields it has.
+        const { fields, replaceClient } = startInput(args);
         const started = await signIn.start(fields, ctx.mcpReq.signal, { replaceClient });
         // Only an attempt this call started sets up a new client.
         const unreplaced = replaceClient && started.outcome !== 'started'

@@ -578,4 +578,45 @@ describe('[sign-in-tools] registerSignInTools', () => {
 
     expect(registering).toThrow('The Gmail sign-in target cannot have a field named replaceClient: mail_login takes it')
   })
+
+  it('should pass a target field named replaceClient through unchanged for a sign-in without an owner client', async () => {
+    // Arrange - the field is the package's own target, not a start option
+    const serverInfo = nextServer()
+    const targets: unknown[] = []
+
+    const signIn = createSignIn<{ replaceClient: boolean }, string>({
+      serverInfo,
+      prefix: 'crm',
+      label: 'CRM sign-in',
+      schema: z.string(),
+      slot: (target) => {
+        targets.push(target)
+
+        return 'crm'
+      },
+      acquire: () => Promise.resolve('token'),
+      verify: () => Promise.resolve(null),
+      check: () => Promise.resolve(null),
+    })
+
+    onTestFinished(() => signIn.close())
+
+    const mcp = await connectInMemory(() => {
+      const server = new McpServer(serverInfo)
+      registerSignInTools(server, signIn, z.object({ replaceClient: z.boolean() }))
+
+      return server
+    }, onTestFinished)
+
+    // Act
+    const login = (await call(mcp, 'crm_login', { replaceClient: true })) as {
+      outcome: string
+      attempt: { target: string }
+    }
+
+    // Assert
+    expect(login.outcome).toBe('started')
+    expect(login.attempt.target).toBe('{"replaceClient":true}')
+    expect(targets).toContainEqual({ replaceClient: true })
+  })
 })
