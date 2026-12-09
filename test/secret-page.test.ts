@@ -558,6 +558,41 @@ describe('[secret-page] secretFields', () => {
     }
   )
 
+  it('should await a check that rejects, ending the attempt with a fixed text and no unhandled rejection', async () => {
+    // Arrange - a check that rejects later, quoting the value in an ordinary error
+    const browser = mockOpeningBrowser(onTestFinished)
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown): void => void unhandled.push(reason)
+    process.on('unhandledRejection', onUnhandled)
+    onTestFinished(() => void process.off('unhandledRejection', onUnhandled))
+
+    const signIn = harvestSignIn(async (value) => {
+      await new Promise((resolve) => setImmediate(resolve))
+      throw new Error(`cannot parse ${value}`)
+    })
+
+    const { attempt } = await signIn.start({}, UNCANCELLED)
+    const html = await readFile(browser.opened[0] ?? '', 'utf8')
+
+    // Act
+    const submitted = await submitSecretPage(html, { accountId: 'SENTINEL-41', token: 'pat-SECRET-91' })
+    const phase = await untilSettled(signIn, attempt.attemptId)
+    const status = await signIn.status({}, { attemptId: attempt.attemptId }, UNCANCELLED)
+    // A turn of the event loop, in which Node would report a rejection nothing handled.
+    await new Promise((resolve) => setImmediate(resolve))
+
+    // Assert
+    expect({ status: submitted.status, phase, outcome: status.attempt?.outcome }).toStrictEqual({
+      status: 422,
+      phase: 'failed',
+      outcome: 'The Harvest account ID given is not valid.',
+    })
+
+    expect(JSON.stringify(status)).not.toMatch(/SENTINEL|SECRET/u)
+    expect(unhandled).toStrictEqual([])
+    await expect(signIn.credential({}, UNCANCELLED)).rejects.toMatchObject({ code: 'AUTH_MISSING' })
+  })
+
   it('should keep waiting when an envelope leaves a field empty, misses one or adds one, then take the right one', async () => {
     // Arrange - envelopes a page that skipped its own checks would send
     const browser = mockOpeningBrowser(onTestFinished)

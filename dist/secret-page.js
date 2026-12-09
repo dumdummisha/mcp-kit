@@ -79,8 +79,13 @@ export const secretFields = ({ title, issuerPage, details = [], approve, fields,
                     fields.some(({ name, isOptional = false }) => !isOptional && values[name] === '')) {
                     return { status: 400 };
                 }
-                const refusal = fields.map((field) => refusalOf(field, values[field.name])).find((error) => error !== null);
-                return refusal === undefined ? { status: 204, result: values } : { status: 422, error: refusal };
+                for (const field of fields) {
+                    const refusal = await refusalOf(field, values[field.name]);
+                    if (refusal !== null) {
+                        return { status: 422, error: refusal };
+                    }
+                }
+                return { status: 204, result: values };
             },
         });
         const raw = Buffer.from(await webcrypto.subtle.exportKey('raw', key)).toString('base64');
@@ -112,12 +117,12 @@ export const maxSecretBytes = (attemptId) => {
     return Math.floor((MAX_ENVELOPE_BYTES - frame) / 4) * 3 - TAG_BYTES;
 };
 // The error that ends the attempt for a value its field's check refuses, or null; an empty value is never checked.
-const refusalOf = ({ label, check }, value) => {
+const refusalOf = async ({ label, check }, value) => {
     if (value === '' || check === undefined) {
         return null;
     }
     try {
-        check(value);
+        await check(value);
         return null;
     }
     catch (error) {

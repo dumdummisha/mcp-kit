@@ -55,9 +55,9 @@ export interface ISecretField<TName extends string> {
   // The human may leave it empty (one of two ways to give a value): it then arrives as ''. The page sends nothing while
   // a field that is not optional is empty, or while every field is.
   readonly isOptional?: boolean
-  // Runs on a value the human gave (never on an empty one) once the envelope is open, before the attempt takes it. A
-  // PublicToolError it throws ends the attempt as failed with its message, which must never quote the value; any other
-  // throw ends it with a fixed text naming the field.
+  // Runs on a value the human gave (never on an empty one) once the envelope is open, and is awaited before the attempt
+  // takes it. A PublicToolError it throws or rejects with ends the attempt as failed with its message, which must never
+  // quote the value; any other failure ends it with a fixed text naming the field.
   readonly check?: (value: string) => unknown
 }
 
@@ -142,9 +142,15 @@ export const secretFields = <TName extends string>({
           return { status: 400 }
         }
 
-        const refusal = fields.map((field) => refusalOf(field, values[field.name])).find((error) => error !== null)
+        for (const field of fields) {
+          const refusal = await refusalOf(field, values[field.name])
 
-        return refusal === undefined ? { status: 204, result: values } : { status: 422, error: refusal }
+          if (refusal !== null) {
+            return { status: 422, error: refusal }
+          }
+        }
+
+        return { status: 204, result: values }
       },
     })
 
@@ -184,13 +190,16 @@ export const maxSecretBytes = (attemptId: string): number => {
 }
 
 // The error that ends the attempt for a value its field's check refuses, or null; an empty value is never checked.
-const refusalOf = <TName extends string>({ label, check }: ISecretField<TName>, value: string): Error | null => {
+const refusalOf = async <TName extends string>(
+  { label, check }: ISecretField<TName>,
+  value: string
+): Promise<Error | null> => {
   if (value === '' || check === undefined) {
     return null
   }
 
   try {
-    check(value)
+    await check(value)
 
     return null
   } catch (error) {
