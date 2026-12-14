@@ -8,8 +8,12 @@ import { skipKillGrace } from './process-group.js'
 
 const logger = new Logger('Cli')
 
-// The subcommand every server gets, which links the package's skills and commands once, as every start does.
+// The subcommands every server gets: `serve` serves without linking the package's skills and commands, for an app that
+// runs the server as its own child and must leave the clients' folders alone; `sync` links them once, as every start
+// with no arguments does.
+const SERVE_COMMAND = 'serve'
 const SYNC_COMMAND = 'sync'
+const KIT_COMMANDS = [SERVE_COMMAND, SYNC_COMMAND]
 
 // Modern protocol only: a client that offers only the 2025 initialize handshake is refused.
 export const SERVE_OPTIONS = { legacy: 'reject' } as const
@@ -77,25 +81,29 @@ export interface ICliCommandWithArguments {
 }
 
 export interface ICliOptions {
-  // Runs when the server is started with no arguments, as every MCP client starts it.
+  // Runs when the server is started with no arguments, as an MCP client the user connects starts it, or with `serve`.
   serve: () => void | Promise<void>
   // Subcommands a person runs in a terminal, such as `login`.
   commands?: Record<string, (() => Promise<void>) | ICliCommandWithArguments>
 }
 
 // The server's command line: no arguments serves MCP over stdio and then links the package's skills and commands into
-// the clients' folders; a known subcommand runs and exits. `sync` is always known: it links them once and exits 1 on a
-// conflict or a failure, so an installer can run it before the first session. Anything else is refused with the usage on stderr and
-// exit status 2, so a mistyped command never starts a server that waits on stdin. A refusal never repeats what was
-// typed, since a person may have pasted a credential as an argument. `context` says where the links go and what they
-// point at, the running server's package and HOME unless given.
+// the clients' folders; a known subcommand runs and exits. `serve` and `sync` are always known: `serve` serves as no
+// arguments does and links nothing, so a launch that names it never writes into the clients' folders or the kit's link
+// record; `sync` links them once and exits 1 on a conflict or a failure, so an installer can run it before the first
+// session. Anything else is refused with the usage on stderr and exit status 2, so a mistyped command never starts a
+// server that waits on stdin. A refusal never repeats what was typed, since a person may have pasted a credential as an
+// argument. `context` says where the links go and what they point at, the running server's package and HOME unless
+// given.
 export const runCli = async (
   { serve, commands: packageCommands = {} }: ICliOptions,
   args = process.argv.slice(2),
   context?: ISyncContext
 ): Promise<void> => {
-  if (Object.hasOwn(packageCommands, SYNC_COMMAND)) {
-    throw new Error(`${SYNC_COMMAND} is the kit's own subcommand; give the package's command another name`)
+  for (const kitCommand of KIT_COMMANDS) {
+    if (Object.hasOwn(packageCommands, kitCommand)) {
+      throw new Error(`${kitCommand} is the kit's own subcommand; give the package's command another name`)
+    }
   }
 
   const sync = async (): Promise<ISyncResult> => syncClientFiles(context ?? (await processSyncContext()))
@@ -111,6 +119,34 @@ export const runCli = async (
   const commands: NonNullable<ICliOptions['commands']> = { ...packageCommands, [SYNC_COMMAND]: syncCommand }
   const [name, ...rest] = args
 
+  const refuse = (reason: string): void => {
+    const usage = [
+      '(no arguments) serve MCP over stdio and link the skills and commands into the clients',
+      ...Object.entries(packageCommands).map(([known, entry]) =>
+        typeof entry === 'function' ? known : `${known} ${entry.usage}`
+      ),
+      `${SERVE_COMMAND} (serve MCP over stdio, linking nothing)`,
+      `${SYNC_COMMAND} (link the skills and commands once)`,
+    ].join('; ')
+
+    process.stderr.write(`${reason} Usage: ${usage}\n`)
+    process.exitCode = 2
+  }
+
+  // `serve` starts the server exactly as no arguments does, outside the subcommands' error handling below, so a start
+  // that fails ends the process the same way with or without the links.
+  if (name === SERVE_COMMAND) {
+    if (rest.length > 0) {
+      refuse(`The ${SERVE_COMMAND} command takes no arguments.`)
+
+      return
+    }
+
+    await serve()
+
+    return
+  }
+
   if (name === undefined) {
     await serve()
 
@@ -125,18 +161,6 @@ export const runCli = async (
 
   // Only the caller's own entries are commands: an inherited name such as toString or __proto__ is unknown.
   const command = Object.hasOwn(commands, name) ? commands[name] : undefined
-
-  const refuse = (reason: string): void => {
-    const usage = [
-      '(no arguments) serve MCP over stdio',
-      ...Object.entries(commands).map(([known, entry]) =>
-        typeof entry === 'function' ? known : `${known} ${entry.usage}`
-      ),
-    ].join('; ')
-
-    process.stderr.write(`${reason} Usage: ${usage}\n`)
-    process.exitCode = 2
-  }
 
   if (command === undefined) {
     refuse('Unknown command.')

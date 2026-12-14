@@ -57,8 +57,8 @@ beforeAll(async () => {
 const entry = (): string => join(staged, 'dist', 'cli.js')
 
 // The staged bin runs as an executable from the staged folder, as a client runs an installed package.
-const start = (env: Record<string, string> = {}): Promise<IStdioServer> =>
-  startStdioServer({ executable: entry(), cwd: staged, env }, onTestFinished)
+const start = (env: Record<string, string> = {}, args: string[] = []): Promise<IStdioServer> =>
+  startStdioServer({ executable: entry(), args, cwd: staged, env }, onTestFinished)
 
 const firstText = (result: Awaited<ReturnType<IStdioServer['client']['callTool']>>): string => {
   const [block] = result.content
@@ -200,6 +200,23 @@ describe('built package over stdio, from a staged copy of dist/, skills/, comman
     })
 
     expect(await readdir(outside)).toStrictEqual([])
+  })
+
+  it('should serve with the serve command and leave its HOME without client folders or kit state', async () => {
+    // Arrange
+    const server = await start({}, ['serve'])
+
+    // Act - a full session, then the exit, after which the process can write nothing more
+    const { tools } = await server.client.listTools()
+    const echoed = await server.client.callTool({ name: 'fixture_echo', arguments: { text: 'hello' } })
+    server.child.stdin.end()
+    const exit = await server.exited
+
+    // Assert - the fixture's close writes $HOME/closed; a sync would have added .claude, .agents, .config and .mcp-kit
+    expect(tools.map((tool) => tool.name)).toContain('fixture_echo')
+    expect(firstText(echoed)).toBe('{"text":"hello"}')
+    expect(exit).toStrictEqual([0, null])
+    expect(await readdir(server.home)).toStrictEqual(['closed'])
   })
 
   it.for<[string, boolean, number]>([
