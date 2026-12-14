@@ -93,6 +93,41 @@ describe('[serve] runCli - the server command line', () => {
     ])
   })
 
+  it('should serve with the serve command and write nothing into the clients or the kit state', async () => {
+    // Arrange - a home that already exists, so the check is that nothing appears in it, not that it was never made
+    const written = captureStderr()
+    const context = await syncContext()
+    await mkdir(context.home)
+    const serve = vi.fn()
+    const login = vi.fn()
+
+    // Act
+    await runCli({ serve, commands: { login } }, ['serve'], context)
+
+    // Assert
+    expect(serve).toHaveBeenCalledOnce()
+    expect(login).not.toHaveBeenCalled()
+    expect(process.exitCode).toBe(undefined)
+    expect(written).toStrictEqual([])
+    expect(await readdir(context.home)).toStrictEqual([])
+    expect(await readdir(join(context.stateFolder, '..'))).toStrictEqual(['home', 'pkg'])
+  })
+
+  it.for<[string[]]>([[[]], [['serve']]])(
+    'should let a failed start reject with %j, as an uncaught error',
+    async ([args]) => {
+      // Arrange
+      const written = captureStderr()
+      const context = await syncContext()
+      const serve = vi.fn(() => Promise.reject(new Error('The port is taken.')))
+
+      // Act + Assert
+      await expect(runCli({ serve }, args, context)).rejects.toThrow('The port is taken.')
+      expect(process.exitCode).toBe(undefined)
+      expect(written).toStrictEqual([])
+    }
+  )
+
   it.for<[string, boolean, number | undefined]>([
     ['links every name', false, undefined],
     ['finds a name taken', true, 1],
@@ -136,10 +171,15 @@ describe('[serve] runCli - the server command line', () => {
     expect(await readdir(join(context.home, '.claude', 'skills'))).toStrictEqual([])
   })
 
-  it("should refuse a package command named sync, the kit's own", async () => {
-    await expect(runCli({ serve: vi.fn(), commands: { sync: () => Promise.resolve() } }, ['sync'])).rejects.toThrow(
-      "sync is the kit's own subcommand"
+  it.for<[string]>([['serve'], ['sync']])("should refuse a package command named %s, the kit's own", async ([name]) => {
+    // Arrange
+    const serve = vi.fn()
+
+    // Act + Assert
+    await expect(runCli({ serve, commands: { [name]: () => Promise.resolve() } }, [name])).rejects.toThrow(
+      `${name} is the kit's own subcommand`
     )
+    expect(serve).not.toHaveBeenCalled()
   })
 
   it('should run a known subcommand instead of serving', async () => {
@@ -160,6 +200,8 @@ describe('[serve] runCli - the server command line', () => {
     [['hasOwnProperty'], 'Unknown command.'],
     [['sk-pasted-secret'], 'Unknown command.'],
     [['login', 'sk-pasted-secret'], 'The login command takes no arguments.'],
+    [['serve', 'sk-pasted-secret'], 'The serve command takes no arguments.'],
+    [['sync', 'sk-pasted-secret'], 'The sync command takes no arguments.'],
   ])('should refuse %j with the usage alone and exit status 2', async ([args, reason]) => {
     // Arrange
     const written = captureStderr()
@@ -174,7 +216,8 @@ describe('[serve] runCli - the server command line', () => {
     expect(login).not.toHaveBeenCalled()
     expect(process.exitCode).toBe(2)
     expect(written).toStrictEqual([
-      `${reason} Usage: (no arguments) serve MCP over stdio; login; connect <site>; sync\n`,
+      `${reason} Usage: (no arguments) serve MCP over stdio and link the skills and commands into the clients; ` +
+        'login; connect <site>; serve (serve MCP over stdio, linking nothing); sync (link the skills and commands once)\n',
     ])
   })
 
