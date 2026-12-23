@@ -8,7 +8,7 @@ import { type Readable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 
 import { build } from 'esbuild'
-import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { type IDetachedLaunch, spawnedIdentity, startDetached } from '../src/detached.js'
 import { errorMessage } from '../src/errors.js'
@@ -35,7 +35,17 @@ import {
   win32,
 } from '../src/win32.js'
 
+vi.mock('node:child_process', async (importOriginal) => {
+  const childProcess = await importOriginal<typeof import('node:child_process')>()
+
+  return { ...childProcess, spawn: vi.fn(childProcess.spawn) }
+})
+
 const isWindows = process.platform === 'win32'
+
+// What a detached start says of an output slot it refuses.
+const OUTPUT_REFUSAL = (name: string): string =>
+  `The ${name} slot of a detached start takes 'ignore' or a descriptor from 0 to 2147483647.`
 
 // The right AssignProcessToJobObject needs, which the kit itself never uses (winnt.h).
 const PROCESS_SET_QUOTA = 0x100
@@ -278,15 +288,43 @@ describe('[detached] startDetached', () => {
     })
   })
 
-  it.for<[string, readonly unknown[]]>([
-    ['an output pipe, whose reader no caller gets', ['ignore', 'pipe', 'ignore']],
-    ['an inherited slot', ['inherit', 'ignore', 'ignore']],
-    ['a fourth slot', ['ignore', 'ignore', 'ignore', 'ignore']],
-  ])('should refuse a stdio with %s before starting anything', async ([, stdio]) => {
-    // Arrange - a host that would run on, owned should it start
+  it.for<[string, readonly unknown[], string]>([
+    ['an output pipe, whose reader no caller gets', ['ignore', 'pipe', 'ignore'], OUTPUT_REFUSAL('stdout')],
+    [
+      'an inherited slot',
+      ['inherit', 'ignore', 'ignore'],
+      "The stdin slot of a detached start takes 'pipe', 'ignore' or a descriptor from 0 to 2147483647.",
+    ],
+    [
+      'a fourth slot',
+      ['ignore', 'ignore', 'ignore', 'ignore'],
+      'A detached start takes exactly three stdio slots: stdin, stdout and stderr.',
+    ],
+    // Node makes a pipe of a negative number, and of a missing slot, for slots 0 to 2
+    ['a negative descriptor', ['ignore', -1, 'ignore'], OUTPUT_REFUSAL('stdout')],
+    // a hole on purpose: Array.prototype.every skips it, and spreading the array turns it into undefined
+    ['a missing output slot', ['ignore', , 'ignore'], OUTPUT_REFUSAL('stdout')],
+  ])('should refuse a stdio with %s before starting anything', async ([, stdio, message]) => {
+    // Arrange - a host that would run on, owned should it start; every spawn, and on Windows every create, counted
     const root = await fixtureRoot()
     const host = join(root, 'host.mjs')
     writeFileSync(host, SLEEPER)
+    vi.mocked(spawn).mockClear()
+    let creates = 0
+
+    if (isWindows) {
+      const real = win32()
+
+      onTestFinished(
+        replaceWin32Calls({
+          CreateProcessW: (...args) => {
+            creates += 1
+
+            return real.CreateProcessW(...args)
+          },
+        })
+      )
+    }
 
     // Act
     const refusal = await startDetached({
@@ -305,9 +343,11 @@ describe('[detached] startDetached', () => {
     )
 
     // Assert
-    expect(refusal).toStrictEqual(
-      expect.objectContaining({ code: 'VALIDATION_ERROR', message: expect.stringContaining('three stdio slots') })
-    )
+    expect({ refusal, spawns: vi.mocked(spawn).mock.calls.length, creates }).toStrictEqual({
+      refusal: expect.objectContaining({ code: 'VALIDATION_ERROR', message }) as unknown,
+      spawns: 0,
+      creates: 0,
+    })
   })
 })
 

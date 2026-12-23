@@ -15,6 +15,7 @@ export interface IWindowsTiming {
     readonly graceMs: number;
 }
 export declare const WINDOWS_COMMAND_LINE_LIMIT = 32767;
+export declare const MAX_FD = 2147483647;
 export declare const ownedTree: (pid: number) => WindowsChild | undefined;
 export declare class WindowsChild extends EventEmitter {
     readonly pid: number;

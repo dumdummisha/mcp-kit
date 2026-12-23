@@ -48,8 +48,8 @@ const CREATED_SUSPEND_COUNT = 1;
 // which the C runtime returns for an unattached standard descriptor and which DuplicateHandle would take as the current
 // thread's pseudo-handle (libuv 1.52.1, src/win/process-stdio.c, uv__duplicate_handle).
 const NO_HANDLE = new Set([INVALID_HANDLE_VALUE, 0, -2]);
-// The largest descriptor uv_get_osfhandle takes: it takes a C int.
-const MAX_FD = 0x7fff_ffff;
+// The largest descriptor uv_get_osfhandle takes: it takes a C int. A detached start holds every system to it.
+export const MAX_FD = 0x7fff_ffff;
 // The trees this process owns, by the pid of the program that leads each, so terminateGroup finds a Job by the id POSIX
 // would signal. A tree leaves the map when its registration retires, and only that tree's entry is removed. Its leader's
 // process handle stays open until then (and until its exit is recorded), so the pid cannot name another process while

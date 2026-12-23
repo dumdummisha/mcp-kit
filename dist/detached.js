@@ -8,7 +8,7 @@ import { ToolError } from './errors.js';
 import { KILL_GRACE_MS } from './process-group.js';
 import { inspectProcess } from './process-identity.js';
 import { HEADLESS_SPAWN, launchEnvironment, resolveProgram } from './program.js';
-import { launchDetachedWindows } from './windows-launch.js';
+import { launchDetachedWindows, MAX_FD } from './windows-launch.js';
 const isWindows = process.platform === 'win32';
 // Starts the program detached and reads its identity. Rejects with the spawn error when it cannot start. A program whose
 // identity cannot be read is ended and the start rejects, since no caller could judge it later. A stdio that is not
@@ -38,13 +38,23 @@ export const startDetached = async ({ program, args, cwd, env, stdio }) => {
         throw error;
     }
 };
-// The type allows only these, but a JavaScript caller is not held to it: an output pipe would be opened with no reader
-// handed back, and a slot past the third would be inherited by the program.
+const SLOT_NAMES = ['stdin', 'stdout', 'stderr'];
+// The type allows only these, but a JavaScript caller is not held to it, and Node makes a pipe of slot 0, 1 or 2 when it
+// is missing or a negative number (Node 24, lib/internal/child_process.js, getValidStdio): an output pipe would be
+// opened with no reader handed back, and a slot past the third would be inherited by the program. Each slot is read by
+// its index, so a hole is checked too, and a descriptor is a C int (MAX_FD), as the Windows launch takes it. The
+// message names the slot, never the value.
 const assertDetachedStdio = (stdio) => {
-    const isSlot = (slot, index) => slot === 'ignore' || typeof slot === 'number' || (index === 0 && slot === 'pipe');
-    if (!Array.isArray(stdio) || stdio.length !== 3 || !stdio.every(isSlot)) {
-        throw new ToolError(`A detached start takes three stdio slots: stdin 'pipe', 'ignore' or a descriptor, stdout and stderr 'ignore' ` +
-            `or a descriptor; it was given ${JSON.stringify(stdio)}.`, 'VALIDATION_ERROR');
+    if (!Array.isArray(stdio) || stdio.length !== 3) {
+        throw new ToolError('A detached start takes exactly three stdio slots: stdin, stdout and stderr.', 'VALIDATION_ERROR');
+    }
+    for (const [index, name] of SLOT_NAMES.entries()) {
+        const slot = stdio[index];
+        const isDescriptor = typeof slot === 'number' && Number.isInteger(slot) && slot >= 0 && slot <= MAX_FD;
+        if (slot !== 'ignore' && !isDescriptor && !(index === 0 && slot === 'pipe')) {
+            throw new ToolError(`The ${name} slot of a detached start takes ${index === 0 ? "'pipe', " : ''}'ignore' or a descriptor ` +
+                `from 0 to ${MAX_FD}.`, 'VALIDATION_ERROR');
+        }
     }
 };
 // The identity a POSIX detached start hands back, from the inspection at its spawn handoff: a running process only. One
