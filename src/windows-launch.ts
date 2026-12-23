@@ -1,8 +1,10 @@
 // Starting a program on Windows with its whole tree owned from its first instruction: CreateProcessW creates it
 // suspended, directly inside a new Job Object (PROC_THREAD_ATTRIBUTE_JOB_LIST), inheriting only its own stdio handles
 // (PROC_THREAD_ATTRIBUTE_HANDLE_LIST), with a hidden console its descendants share (CREATE_NO_WINDOW). The Job ends
-// every member when its last handle closes (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) and allows no breakaway, so no
-// descendant starts outside it and none outlives this process. The caller resumes the program at once (an owned tree)
+// every member when its last handle closes (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE). It allows explicit breakaway only
+// (JOB_OBJECT_LIMIT_BREAKAWAY_OK, never the silent kind): a descendant leaves it only by asking to when it is created
+// (CREATE_BREAKAWAY_FROM_JOB, as startDetached does), as a POSIX process leaves its group with setsid; every other
+// descendant starts inside it and none outlives this process. The caller resumes the program at once (an owned tree)
 // or after it has registered the identity (a gated launch).
 //
 // Streams: each piped slot is a pair from the runtime's own libuv (uv_pipe, exported by the running executable): the
@@ -15,7 +17,7 @@ import { Socket } from 'node:net'
 import { performance } from 'node:perf_hooks'
 import { type Readable, type Writable } from 'node:stream'
 
-import { ToolError } from './errors.js'
+import { errorMessage, ToolError } from './errors.js'
 import { sleep } from './format.js'
 import { environmentKey } from './program.js'
 import { FORCED_EXIT_CODE } from './windows-identity.js'
@@ -25,18 +27,19 @@ import {
   CREATE_SUSPENDED,
   CREATE_UNICODE_ENVIRONMENT,
   DUPLICATE_SAME_ACCESS,
-  ERROR_ACCESS_DENIED,
   ERROR_INSUFFICIENT_BUFFER,
   errnoOf,
   EXTENDED_STARTUPINFO_PRESENT,
   fileTimeText,
   type IFileTime,
   type IJobAccounting,
+  type IJobLimits,
   INVALID_HANDLE_VALUE,
   type IProcessInformation,
   type IWin32,
   JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
   JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+  JOB_OBJECT_LIMIT_BREAKAWAY_OK,
   JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
   PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
   PROC_THREAD_ATTRIBUTE_JOB_LIST,
@@ -447,12 +450,7 @@ export const launchWindows = (launch: IWindowsLaunch, timing: IWindowsTiming): W
       stderr: adoptHostEnd(slots[2], 'read', held),
     }
 
-    held.info = createSuspended(api, launch, commandLine, environment, {
-      job: held.job,
-      slots,
-      flags: 0,
-      refusal: (code) => spawnError(launch, code),
-    })
+    held.info = createProcess(api, launch, commandLine, environment, { job: held.job, slots, flags: CREATE_SUSPENDED })
     const start = creationTime(api, held.info.hProcess)
     closeChildEnds(slots, held)
 
@@ -468,17 +466,22 @@ export const launchWindows = (launch: IWindowsLaunch, timing: IWindowsTiming): W
   }
 }
 
-// Starts a program meant to outlive this process outside every Job this process is in: created suspended, with
-// CREATE_BREAKAWAY_FROM_JOB and in no Job of the kit's, inheriting only its stdio handles. Before it may run it must be
-// in no Job at all (IsProcessInJob with no Job named): a process just created and still suspended can only be in Jobs it
-// inherited from this process, since nothing else holds a handle to it yet. Its identity is read, then it is resumed and
-// this process keeps no handle to it. A start Windows refuses because a Job of this process allows no breakaway, and a
-// failed verification, refuse the launch with a ToolError; a program that was created is terminated first and waited
-// for up to graceMs (it is suspended at its first instruction, so its end is the kernel's work alone).
+// Starts a program meant to outlive this process: created running and hidden, in no Job of the kit's, inheriting only
+// its stdio handles, and asking to leave the Jobs this process is in (CREATE_BREAKAWAY_FROM_JOB) whenever the Job it sits
+// in directly allows that, or it is in none. Windows then takes the program out of that Job and out of each Job above it
+// that allows breakaway, up to the first that does not (Microsoft, "Nested Jobs"). A Job that allows no breakaway (an
+// environment's, such as a CI runner's; the kit's own allow it) keeps the program: that is the environment's policy,
+// the start goes ahead, and isInJob says so. The identity is read from the process handle the create returned, which
+// pins the pid, before that handle closes; this process keeps no handle to the program. A start that fails after the
+// program was created ends it once, through that handle, and says whether its end was proven within graceMs.
 export const launchDetachedWindows = (
   launch: IWindowsLaunch,
   graceMs: number
-): { readonly identity: { readonly pid: number; readonly start: string }; readonly stdin: Socket | null } => {
+): {
+  readonly identity: { readonly pid: number; readonly start: string }
+  readonly stdin: Socket | null
+  readonly isInJob: boolean
+} => {
   const api = win32()
   const commandLine = commandLineOf(launch.program, launch.args)
   const environment = environmentBlock(launch.env)
@@ -488,56 +491,72 @@ export const launchDetachedWindows = (
   try {
     const slots = launch.stdio.map((slot, index) => openSlot(api, slot, index, held))
     const stdin = adoptHostEnd(slots[0], 'write', held)
-
-    held.info = createSuspended(api, launch, commandLine, environment, {
+    const flags = mayBreakAway(api) ? CREATE_BREAKAWAY_FROM_JOB : 0
+    const { hProcess, hThread, dwProcessId } = createProcess(api, launch, commandLine, environment, {
       job: null,
       slots,
-      flags: CREATE_BREAKAWAY_FROM_JOB,
-      refusal: (code) =>
-        code === ERROR_ACCESS_DENIED
-          ? new ToolError(
-              `Windows refused to start ${launch.program} outside the Job this process runs in (Windows error ` +
-                `${code}): that Job allows no breakaway, so a program started from here would end with it.`,
-              'INTERNAL_ERROR'
-            )
-          : spawnError(launch, code),
+      flags,
     })
 
-    const { hProcess, hThread, dwProcessId } = held.info
-    const inJob = [0]
+    try {
+      closeChildEnds(slots, held)
+      const identity = { pid: dwProcessId, start: creationTime(api, hProcess) }
 
-    if (api.IsProcessInJob(hProcess, 0, inJob) === 0 || inJob[0] !== 0) {
-      const reason =
-        inJob[0] === 0
-          ? `IsProcessInJob failed with Windows error ${api.GetLastError()}`
-          : 'it was created inside a Job of this process although breakaway was asked for'
-
-      api.TerminateProcess(hProcess, FORCED_EXIT_CODE)
-      api.WaitForSingleObject(hProcess, graceMs)
+      return { identity, stdin, isInJob: isInAnyJob(api, hProcess) }
+    } catch (error) {
       throw new ToolError(
-        `${launch.program} was not started: it is not proven outside the Jobs of this process (${reason}), so it ` +
-          `could end with them; its process ${dwProcessId} was ended before it ran.`,
-        'INTERNAL_ERROR'
+        `${launch.program} was started as process ${dwProcessId}, but ${errorMessage(error)}; ` +
+          `${endStarted(api, hProcess, graceMs)}.`,
+        'INTERNAL_ERROR',
+        { cause: error }
       )
+    } finally {
+      api.CloseHandle(hThread)
+      api.CloseHandle(hProcess)
     }
-
-    const start = creationTime(api, hProcess)
-    closeChildEnds(slots, held)
-    const previous = api.ResumeThread(hThread)
-
-    if (previous !== CREATED_SUSPEND_COUNT) {
-      throw new Win32Error('ResumeThread', previous === RESUME_FAILED ? api.GetLastError() : 0)
-    }
-
-    api.CloseHandle(hThread)
-    api.CloseHandle(hProcess)
-    held.info = null
-
-    return { identity: { pid: dwProcessId, start }, stdin }
   } catch (error) {
     releaseHeld(api, held)
     throw error
   }
+}
+
+// Whether a program started from here may ask to leave this process's Jobs: when this process is in no Job, where the
+// request changes nothing, or when the Job it sits in directly sets JOB_OBJECT_LIMIT_BREAKAWAY_OK, which
+// CREATE_BREAKAWAY_FROM_JOB requires (Microsoft, "Process Creation Flags"). That Job's limits are read without a handle
+// to it: QueryInformationJobObject with no Job named reads the immediate Job of the calling process.
+const mayBreakAway = (api: IWin32): boolean => {
+  if (!isInAnyJob(api, api.GetCurrentProcess())) {
+    return true
+  }
+
+  const limits: IJobLimits = { BasicLimitInformation: { LimitFlags: 0 } }
+
+  if (api.QueryJobObjectLimits(0, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, limits, api.sizes.extendedLimit, null) === 0) {
+    throw new Win32Error('QueryInformationJobObject', api.GetLastError())
+  }
+
+  return (limits.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_BREAKAWAY_OK) !== 0
+}
+
+// Whether the process is in any Job (IsProcessInJob with no Job named).
+const isInAnyJob = (api: IWin32, process: number): boolean => {
+  const result = [0]
+
+  if (api.IsProcessInJob(process, 0, result) === 0) {
+    throw new Win32Error('IsProcessInJob', api.GetLastError())
+  }
+
+  return result[0] !== 0
+}
+
+// Ends a started program once and says whether its end was proven: a wait on its own handle, bounded by graceMs.
+const endStarted = (api: IWin32, process: number, graceMs: number): string => {
+  api.TerminateProcess(process, FORCED_EXIT_CODE)
+  const waited = api.WaitForSingleObject(process, graceMs)
+
+  return waited === WAIT_OBJECT_0
+    ? 'it was ended'
+    : `it was told to end, which was not proven within ${graceMs} ms (WaitForSingleObject returned ${waited})`
 }
 
 interface ISlot {
@@ -637,7 +656,7 @@ const createJob = (api: IWin32): number => {
     api.SetInformationJobObject(
       job,
       JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
-      { BasicLimitInformation: { LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE } },
+      { BasicLimitInformation: { LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK } },
       api.sizes.extendedLimit
     ) !== 0
 
@@ -654,24 +673,22 @@ interface ICreation {
   // The Job the program is created in (PROC_THREAD_ATTRIBUTE_JOB_LIST), or null for none.
   readonly job: number | null
   readonly slots: readonly ISlot[]
-  // Creation flags beside CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT and
-  // CREATE_NO_WINDOW, which every launch takes.
+  // Creation flags beside CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT and CREATE_NO_WINDOW, which every
+  // launch takes.
   readonly flags: number
-  // The error for a start Windows refused, from its Windows error code.
-  readonly refusal: (windowsCode: number) => Error
 }
 
-// Creates the program suspended. The handles it inherits are made inheritable here and closed again before this returns,
+// Creates the program; a start Windows refuses is Node's kind of spawn error. The handles it inherits are made inheritable here and closed again before this returns,
 // in one synchronous stretch: no other JavaScript of this process runs meanwhile, so no spawn of its can inherit them
 // (Node's own spawn passes every inheritable handle). A spawn from another thread of this process can; the contract
 // states that limit. The attribute list and the arrays it points to are Koffi's own memory, which Windows reads until
 // the list is deleted and no garbage collection moves or frees; each is freed after the list is deleted.
-const createSuspended = (
+const createProcess = (
   api: IWin32,
-  launch: Pick<IWindowsLaunch, 'program' | 'cwd'>,
+  launch: Pick<IWindowsLaunch, 'program' | 'args' | 'cwd'>,
   commandLine: Buffer,
   environment: Buffer,
-  { job, slots, flags, refusal }: ICreation
+  { job, slots, flags }: ICreation
 ): IProcessInformation => {
   const inheritable: number[] = []
   const memory: unknown[] = []
@@ -725,7 +742,7 @@ const createSuspended = (
         null,
         null,
         1,
-        CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | flags,
+        CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | flags,
         environment,
         launch.cwd,
         {
@@ -741,7 +758,7 @@ const createSuspended = (
       ) !== 0
 
     if (!isCreated || info.hProcess === undefined || info.hThread === undefined || info.dwProcessId === undefined) {
-      throw refusal(api.GetLastError())
+      throw spawnError(launch, api.GetLastError())
     }
 
     return { hProcess: info.hProcess, hThread: info.hThread, dwProcessId: info.dwProcessId, dwThreadId: 0 }

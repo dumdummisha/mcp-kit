@@ -38,6 +38,7 @@ export const STARTF_USESTDHANDLES = 0x100
 export const SW_HIDE = 0
 export const PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x2_0002
 export const PROC_THREAD_ATTRIBUTE_JOB_LIST = 0x2_000d
+export const JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x800
 export const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 export const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1
 export const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
@@ -62,6 +63,10 @@ export interface IFileTime {
 
 export interface IJobAccounting {
   ActiveProcesses: number
+}
+
+export interface IJobLimits {
+  BasicLimitInformation: { LimitFlags: number }
 }
 
 export interface IProcessEntry32 {
@@ -106,6 +111,15 @@ export interface IWin32 {
   readonly CreateJobObjectW: (attributes: null, name: null) => number
   readonly SetInformationJobObject: (job: number, infoClass: number, info: object, length: number) => number
   readonly QueryInformationJobObject: (
+    job: number,
+    infoClass: number,
+    info: object,
+    length: number,
+    returned: null
+  ) => number
+  // QueryInformationJobObject for JobObjectExtendedLimitInformation; a job of 0 (NULL) reads the Job this process sits in
+  // directly (Microsoft, QueryInformationJobObject, hJob).
+  readonly QueryJobObjectLimits: (
     job: number,
     infoClass: number,
     info: object,
@@ -338,6 +352,7 @@ const bind = (koffi: KoffiModule): IWin32 => {
       dword,
       out(dword),
     ]),
+    QueryJobObjectLimits: k('QueryInformationJobObject', bool, [handle, 'int', out(extendedLimit), dword, out(dword)]),
     TerminateJobObject: k('TerminateJobObject', bool, [handle, dword]),
     IsProcessInJob: k('IsProcessInJob', bool, [handle, handle, out(bool)]),
     CreateToolhelp32Snapshot: k('CreateToolhelp32Snapshot', handle, [dword, dword]),

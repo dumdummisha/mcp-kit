@@ -16,7 +16,9 @@ import { sleep } from '../src/format.js'
 import { GROUP_POLL_MS, KILL_GRACE_MS, spawnGroup } from '../src/process-group.js'
 import { endProcess, inspectProcess, type IProcessIdentity, probeProcess } from '../src/process-identity.js'
 import {
+  type IWin32,
   JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+  JOB_OBJECT_LIMIT_BREAKAWAY_OK,
   JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
   PROCESS_QUERY_LIMITED_INFORMATION,
   PROCESS_TERMINATE,
@@ -26,9 +28,7 @@ import {
 
 const isWindows = process.platform === 'win32'
 
-// A Job limit and an access right the kit itself never uses (winnt.h): a Job whose members may start processes outside
-// it, and the right AssignProcessToJobObject needs.
-const JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x800
+// The right AssignProcessToJobObject needs, which the kit itself never uses (winnt.h).
 const PROCESS_SET_QUOTA = 0x100
 
 // A host that runs until it is ended.
@@ -90,30 +90,56 @@ const until = async (check: () => boolean, timeoutMs: number): Promise<boolean> 
   return true
 }
 
+// What the kit child answers in its detached mode: the host it started detached and whether that host is in a Job, the
+// host it started the ordinary way, or the refusal.
+interface IStarted {
+  readonly identity?: IProcessIdentity
+  readonly isInJob?: boolean
+  readonly ordinary?: IProcessIdentity | null
+  readonly error?: string
+}
+
 // The first JSON line the kit child writes.
-const answerOf = async (stdout: Readable): Promise<{ identity?: IProcessIdentity; error?: string }> => {
+const answerOf = async (stdout: Readable): Promise<IStarted> => {
   const [chunk] = (await once(stdout, 'data')) as [Buffer]
 
-  return JSON.parse(chunk.toString()) as { identity?: IProcessIdentity; error?: string }
+  return JSON.parse(chunk.toString()) as IStarted
+}
+
+// Takes ownership of every host the kit child started, before anything is asserted, and gives the detached one's
+// identity; a refusal fails the case once nothing is left to own.
+const ownStarted = (started: IStarted): IProcessIdentity => {
+  for (const identity of [started.identity, started.ordinary]) {
+    if (identity !== undefined && identity !== null) {
+      ownHost(identity)
+    }
+  }
+
+  if (started.identity === undefined) {
+    throw new Error(`The kit child started no detached host: ${started.error ?? JSON.stringify(started)}`)
+  }
+
+  return started.identity
+}
+
+const isEnded = (identity: IProcessIdentity | null | undefined): boolean =>
+  identity !== null && identity !== undefined && probeProcess(identity) === 'gone'
+
+// Whether the process is in the Job, checked against that Job's own handle, and whether it is in any Job at all.
+const jobMembership = (api: IWin32, job: number, pid: number): { isInTestJob: boolean; isInAnyJob: boolean } => {
+  const handle = api.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+  const inTestJob = [1]
+  const inAnyJob = [0]
+  api.IsProcessInJob(handle, job, inTestJob)
+  api.IsProcessInJob(handle, 0, inAnyJob)
+  api.CloseHandle(handle)
+
+  return { isInTestJob: inTestJob[0] !== 0, isInAnyJob: inAnyJob[0] !== 0 }
 }
 
 describe('[detached] startDetached', () => {
   it('should start a program that runs on its own, its identity read and its stdin a pipe the caller writes', async () => {
-    // Arrange - a host that records what its stdin gives once it ends, then runs on. On Windows the check that it left
-    // every Job of this process reports that it did: the CI runner holds each step in a Job no descendant can leave, so
-    // the real check refuses there (the Windows cases below show both outcomes); this case shows the rest of the start.
-    if (isWindows) {
-      onTestFinished(
-        replaceWin32Calls({
-          IsProcessInJob: (_process, _job, result) => {
-            result[0] = 0
-
-            return 1
-          },
-        })
-      )
-    }
-
+    // Arrange - a host that records what its stdin gives once it ends, then runs on
     const root = await fixtureRoot()
     const received = join(root, 'received')
     const host = join(root, 'host.mjs')
@@ -152,8 +178,91 @@ describe('[detached] startDetached', () => {
 })
 
 describe.skipIf(!isWindows)('[detached] Windows Jobs', () => {
-  it('should refuse to start a program from inside a Job that allows no breakaway, such as a tree of the kit', async () => {
-    // Arrange - the starter runs inside an owned tree
+  it.for([
+    ['nothing else ran in its starter', ''],
+    ["a regular spawn has put its starter in libuv's own Job", 'after-spawn'],
+  ])(
+    'should leave a Job that allows breakaway and outlive it, where the ordinary way dies with it, when %s',
+    async ([, how]) => {
+      // Arrange - a Job of the test's own that allows breakaway and ends its members once its handle closes; the
+      // starter is put in it before it starts anything, then starts the host detached and the ordinary way
+      const api = win32()
+      const { default: koffi } = await import('koffi')
+
+      const assign = koffi
+        .load('kernel32.dll')
+        .func('__stdcall', 'AssignProcessToJobObject', 'int', ['intptr_t', 'intptr_t']) as (
+        job: number,
+        process: number
+      ) => number
+
+      const root = await fixtureRoot()
+      const host = join(root, 'host.mjs')
+      writeFileSync(host, SLEEPER)
+      const job = api.CreateJobObjectW(null, null)
+      let isJobOpen = true
+
+      onTestFinished(() => {
+        if (isJobOpen) {
+          api.CloseHandle(job)
+        }
+      })
+
+      api.SetInformationJobObject(
+        job,
+        JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+        { BasicLimitInformation: { LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK } },
+        api.sizes.extendedLimit
+      )
+
+      const starter = spawn(process.execPath, [kitChild, 'detached', host, how ?? ''], {
+        stdio: ['pipe', 'pipe', 'inherit'],
+        windowsHide: true,
+      })
+
+      const starterExited = once(starter, 'exit')
+
+      onTestFinished(async () => {
+        starter.kill()
+        await starterExited
+      })
+
+      await once(starter, 'spawn')
+      const handle = api.OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, starter.pid ?? 0)
+      const isAssigned = assign(job, handle) !== 0
+      api.CloseHandle(handle)
+      const answer = answerOf(starter.stdout)
+      starter.stdin.write('go\n')
+      const started = await answer
+      const identity = ownStarted(started)
+      const { isInTestJob, isInAnyJob } = jobMembership(api, job, identity.pid)
+
+      // Act
+      api.CloseHandle(job)
+      isJobOpen = false
+      await starterExited
+      const isOrdinaryEnded = await until(() => isEnded(started.ordinary), KILL_GRACE_MS)
+
+      // Assert
+      expect({
+        isAssigned,
+        isInTestJob,
+        isInJob: started.isInJob,
+        isOrdinaryEnded,
+        state: probeProcess(identity),
+      }).toStrictEqual({
+        isAssigned: true,
+        isInTestJob: false,
+        isInJob: isInAnyJob,
+        isOrdinaryEnded: true,
+        state: 'alive',
+      })
+    }
+  )
+
+  it('should leave a tree of the kit, whose Job is then proven empty while the program runs on', async () => {
+    // Arrange - the starter leads an owned tree, whose Job allows breakaway, and starts the host detached and the
+    // ordinary way
     const root = await fixtureRoot()
     const host = join(root, 'host.mjs')
     writeFileSync(host, SLEEPER)
@@ -177,127 +286,29 @@ describe.skipIf(!isWindows)('[detached] Windows Jobs', () => {
     })
 
     const answer = answerOf(group.child.stdout as Readable)
+    group.child.stdin?.write('go\n')
+    const started = await answer
+    const identity = ownStarted(started)
 
     // Act
-    group.child.stdin?.write('go\n')
+    group.stop('release')
+    const exit = await group.closed
 
-    // Assert
-    expect(await answer).toStrictEqual({ error: expect.stringContaining('allows no breakaway') as unknown })
+    // Assert - an empty Job proves that no member is left, not that a program which left it has stopped
+    expect({
+      stopReason: exit.stopReason,
+      isOrdinaryEnded: isEnded(started.ordinary),
+      state: probeProcess(identity),
+    }).toStrictEqual({ stopReason: 'release', isOrdinaryEnded: true, state: 'alive' })
   })
 
-  it('should leave a Job that allows breakaway, starting a program that outlives it or refusing when an outer Job keeps it', async () => {
-    // Arrange - a Job of the test's own that allows breakaway and ends its members once its handle closes; the starter
-    // is put in it before it starts anything. The test runs inside whatever Jobs its runner holds it in: where one of
-    // them keeps every descendant (GitHub's Windows runner does), the start must be refused, its program ended.
-    const api = win32()
-    const { default: koffi } = await import('koffi')
-
-    const assign = koffi
-      .load('kernel32.dll')
-      .func('__stdcall', 'AssignProcessToJobObject', 'int', ['intptr_t', 'intptr_t']) as (
-      job: number,
-      process: number
-    ) => number
-
+  it('should end a program whose identity cannot be read, once, and say it was ended only once that is proven', async () => {
+    // Arrange - the identity read fails through the seam; the host would run on
     const root = await fixtureRoot()
     const host = join(root, 'host.mjs')
     writeFileSync(host, SLEEPER)
-    const job = api.CreateJobObjectW(null, null)
-    let isJobOpen = true
-
-    onTestFinished(() => {
-      if (isJobOpen) {
-        api.CloseHandle(job)
-      }
-    })
-
-    api.SetInformationJobObject(
-      job,
-      JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
-      { BasicLimitInformation: { LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK } },
-      api.sizes.extendedLimit
-    )
-
-    const starter = spawn(process.execPath, [kitChild, 'detached', host], {
-      stdio: ['pipe', 'pipe', 'inherit'],
-      windowsHide: true,
-    })
-
-    const starterExited = once(starter, 'exit')
-
-    onTestFinished(async () => {
-      starter.kill()
-      await starterExited
-    })
-
-    await once(starter, 'spawn')
-    const handle = api.OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, starter.pid ?? 0)
-    const isAssigned = assign(job, handle) !== 0
-    api.CloseHandle(handle)
-    const answer = answerOf(starter.stdout)
-
-    // Act
-    starter.stdin.write('go\n')
-    const { identity, error } = await answer
-
-    // Assert - a refusal names the outer Job, never this Job's breakaway, and the program it ended is gone
-    if (identity === undefined) {
-      const ended = Number(/its process (\d+) was ended/u.exec(error ?? '')?.[1])
-      const inspection = inspectProcess(ended)
-
-      expect({
-        isAssigned,
-        error,
-        isEnded: inspection.kind === 'absent' || (inspection.kind === 'present' && inspection.entry.isZombie),
-      }).toStrictEqual({
-        isAssigned: true,
-        error: expect.stringContaining(
-          'it was created inside a Job of this process although breakaway was asked for'
-        ) as unknown,
-        isEnded: true,
-      })
-
-      return
-    }
-
-    // Assert - a start outlives the Job it was made in, and runs in no Job at all
-    ownHost(identity)
-    api.CloseHandle(job)
-    isJobOpen = false
-    await starterExited
-    const hostHandle = api.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, identity.pid)
-    const inJob = [1]
-    api.IsProcessInJob(hostHandle, 0, inJob)
-    api.CloseHandle(hostHandle)
-
-    expect({ isAssigned, state: probeProcess(identity), isHostInJob: inJob[0] !== 0 }).toStrictEqual({
-      isAssigned: true,
-      state: 'alive',
-      isHostInJob: false,
-    })
-  })
-
-  it.for<[string, (result: number[]) => number]>([
-    [
-      'the check finds it inside a Job',
-      (result) => {
-        result[0] = 1
-
-        return 1
-      },
-    ],
-    ['the check itself fails', () => 0],
-  ])('should end the program before it runs and refuse the start when %s', async ([, check]) => {
-    // Arrange - the check that the program left every Job of this process answers through the seam; a host that ran
-    // would write its marker at once
-    onTestFinished(replaceWin32Calls({ IsProcessInJob: (_process, _job, result) => check(result) }))
-    const root = await fixtureRoot()
-    const marker = join(root, 'ran')
-    const host = join(root, 'host.mjs')
-    writeFileSync(
-      host,
-      `import { writeFileSync } from 'node:fs'\nwriteFileSync(${JSON.stringify(marker)}, '')\n${SLEEPER}`
-    )
+    const restore = replaceWin32Calls({ GetProcessTimes: () => 0 })
+    onTestFinished(restore)
 
     // Act
     const refusal = await startDetached({
@@ -315,22 +326,21 @@ describe.skipIf(!isWindows)('[detached] Windows Jobs', () => {
       (error: unknown) => error
     )
 
-    const ended = Number(/its process (\d+) was ended/u.exec(errorMessage(refusal))?.[1])
+    restore()
+    const inspection = inspectProcess(Number(/as process (\d+)/u.exec(errorMessage(refusal))?.[1]))
 
-    const isEnded = await until(() => {
-      const inspection = inspectProcess(ended)
-
-      return inspection.kind === 'absent' || (inspection.kind === 'present' && inspection.entry.isZombie)
-    }, KILL_GRACE_MS)
-
-    // Assert
-    expect({ refusal, isEnded, hasRun: existsSync(marker) }).toStrictEqual({
+    // Assert - no wait here: the start itself proved the end before it said so
+    expect({
+      refusal,
+      isEnded: inspection.kind === 'absent' || (inspection.kind === 'present' && inspection.entry.isZombie),
+    }).toStrictEqual({
       refusal: expect.objectContaining({
         code: 'INTERNAL_ERROR',
-        message: expect.stringContaining('is not proven outside the Jobs of this process') as unknown,
+        message: expect.stringMatching(
+          /but GetProcessTimes failed with Windows error \d+; it was ended\.$/u
+        ) as unknown,
       }) as unknown,
       isEnded: true,
-      hasRun: false,
     })
   })
 })

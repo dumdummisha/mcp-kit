@@ -1,7 +1,7 @@
 // Starting a program meant to outlive the process that starts it, such as a run host or a workflow engine: it belongs
 // to no tree the starter owns. POSIX: today's detached spawn (a process group of its own, unreferenced). Windows: it
-// starts outside every Job the starter is in, which is verified before the caller proceeds (windows-launch.ts,
-// launchDetachedWindows).
+// leaves the starter's Jobs as far as they allow breakaway, the kit's own included; a Job above them that allows none
+// keeps it (windows-launch.ts, launchDetachedWindows).
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { ToolError } from './errors.js';
@@ -10,9 +10,8 @@ import { readProcessIdentity } from './process-identity.js';
 import { HEADLESS_SPAWN, launchEnvironment, resolveProgram } from './program.js';
 import { launchDetachedWindows } from './windows-launch.js';
 const isWindows = process.platform === 'win32';
-// Starts the program detached and reads its identity. Rejects with the spawn error when it cannot start; on Windows with
-// a ToolError when it cannot be started, or proven, outside the starter's Jobs (it is ended first). On POSIX a program
-// whose identity cannot be read is killed and the start rejects, since no caller could judge it later.
+// Starts the program detached and reads its identity. Rejects with the spawn error when it cannot start. A program whose
+// identity cannot be read is ended and the start rejects, since no caller could judge it later.
 export const startDetached = async ({ program, args, cwd, env, stdio }) => {
     if (isWindows) {
         const launchEnv = launchEnvironment(env);
@@ -34,5 +33,5 @@ export const startDetached = async ({ program, args, cwd, env, stdio }) => {
     if (identity === null) {
         throw new ToolError(`${program} exited before its identity could be read.`, 'INTERNAL_ERROR');
     }
-    return { identity, stdin: child.stdin };
+    return { identity, stdin: child.stdin, isInJob: false };
 };

@@ -63,6 +63,7 @@ export declare const launchDetachedWindows: (launch: IWindowsLaunch, graceMs: nu
         readonly start: string;
     };
     readonly stdin: Socket | null;
+    readonly isInJob: boolean;
 };
 export declare const commandLineLength: (program: string, args: readonly string[]) => number;
 export declare const assertCommandLine: (program: string, args: readonly string[]) => string;

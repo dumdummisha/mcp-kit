@@ -32,6 +32,7 @@ export const STARTF_USESTDHANDLES = 0x100;
 export const SW_HIDE = 0;
 export const PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x2_0002;
 export const PROC_THREAD_ATTRIBUTE_JOB_LIST = 0x2_000d;
+export const JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x800;
 export const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000;
 export const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1;
 export const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9;
@@ -180,6 +181,7 @@ const bind = (koffi) => {
             dword,
             out(dword),
         ]),
+        QueryJobObjectLimits: k('QueryInformationJobObject', bool, [handle, 'int', out(extendedLimit), dword, out(dword)]),
         TerminateJobObject: k('TerminateJobObject', bool, [handle, dword]),
         IsProcessInJob: k('IsProcessInJob', bool, [handle, handle, out(bool)]),
         CreateToolhelp32Snapshot: k('CreateToolhelp32Snapshot', handle, [dword, dword]),

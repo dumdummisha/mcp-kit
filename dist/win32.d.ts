@@ -21,6 +21,7 @@ export declare const STARTF_USESTDHANDLES = 256;
 export declare const SW_HIDE = 0;
 export declare const PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 131074;
 export declare const PROC_THREAD_ATTRIBUTE_JOB_LIST = 131085;
+export declare const JOB_OBJECT_LIMIT_BREAKAWAY_OK = 2048;
 export declare const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 8192;
 export declare const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1;
 export declare const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9;
@@ -41,6 +42,11 @@ export interface IFileTime {
 }
 export interface IJobAccounting {
     ActiveProcesses: number;
+}
+export interface IJobLimits {
+    BasicLimitInformation: {
+        LimitFlags: number;
+    };
 }
 export interface IProcessEntry32 {
     dwSize: number;
@@ -80,6 +86,7 @@ export interface IWin32 {
     readonly CreateJobObjectW: (attributes: null, name: null) => number;
     readonly SetInformationJobObject: (job: number, infoClass: number, info: object, length: number) => number;
     readonly QueryInformationJobObject: (job: number, infoClass: number, info: object, length: number, returned: null) => number;
+    readonly QueryJobObjectLimits: (job: number, infoClass: number, info: object, length: number, returned: null) => number;
     readonly TerminateJobObject: (job: number, code: number) => number;
     readonly IsProcessInJob: (process: number, job: number, result: number[]) => number;
     readonly CreateToolhelp32Snapshot: (flags: number, pid: number) => number;
