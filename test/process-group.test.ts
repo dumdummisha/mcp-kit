@@ -910,6 +910,34 @@ describe.skipIf(!isWindows)('[process-group] Windows trees', () => {
     await expect(closed).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
   })
 
+  it.for<[string, 'pipe' | 'ignore']>([
+    ['NUL for an ignored slot before it', 'ignore'],
+    ['pipe for a slot before it', 'pipe'],
+  ])(
+    "should refuse a caller's descriptor closed before the launch, even where the launch's own %s takes its number",
+    async ([, first]) => {
+      // Arrange - the lowest free descriptor, closed again: the next descriptor this process opens takes its number
+      const root = await fixtureRoot()
+      const closedFd = openSync(join(root, 'output'), 'w')
+      closeSync(closedFd)
+
+      // Act
+      const closed = ownedGroup({
+        ...SLEEPER,
+        cwd: root,
+        stdio: [first, closedFd, 'ignore'],
+        timeoutMs: TEST_GRACE_MS,
+        killGraceMs: TEST_GRACE_MS,
+      }).closed
+
+      // Assert
+      await expect(closed).rejects.toMatchObject({
+        code: 'VALIDATION_ERROR',
+        message: `The stdio entry ${closedFd} names a descriptor this process does not have open.`,
+      })
+    }
+  )
+
   it('should refuse a standard descriptor that names no handle rather than duplicate it', async () => {
     // Arrange - the C runtime gives -2 for an unattached standard descriptor, which DuplicateHandle would take as the
     // current thread

@@ -477,7 +477,7 @@ export const launchWindows = (launch: IWindowsLaunch, timing: IWindowsTiming): W
 
   try {
     held.job = createJob(api)
-    const slots = launch.stdio.map((slot, index) => openSlot(api, slot, index, held))
+    const slots = openSlots(api, launch.stdio, held)
 
     const streams = {
       stdin: adoptHostEnd(slots[0], 'write', held),
@@ -524,7 +524,7 @@ export const launchDetachedWindows = (
   const held: IHeld = { job: 0, fds: new Set(), sockets: [], info: null }
 
   try {
-    const slots = launch.stdio.map((slot, index) => openSlot(api, slot, index, held))
+    const slots = openSlots(api, launch.stdio, held)
     const stdin = adoptHostEnd(slots[0], 'write', held)
     const flags = mayBreakAway(api) ? CREATE_BREAKAWAY_FROM_JOB : 0
     const { hProcess, hThread, dwProcessId } = createProcess(api, launch, commandLine, environment, {
@@ -603,7 +603,19 @@ interface ISlot {
   readonly hostFd: number | null
 }
 
-const openSlot = (api: IWin32, slot: StdioSlot, index: number, held: IHeld): ISlot => {
+// The three slots. A caller's descriptor and an inherited standard one are resolved to their handles first, before the
+// launch opens any descriptor of its own: one it opened could take the number of a descriptor the caller had just
+// closed, and that slot would then pass the launch's own NUL or pipe end in the caller's place.
+const openSlots = (api: IWin32, stdio: IWindowsLaunch['stdio'], held: IHeld): ISlot[] =>
+  stdio
+    .map((slot, index) =>
+      slot === 'pipe' || slot === 'ignore'
+        ? slot
+        : { source: handleOf(api, slot === 'inherit' ? index : slot), childFd: null, hostFd: null }
+    )
+    .map((slot, index) => (typeof slot === 'string' ? openSlot(api, slot, index, held) : slot))
+
+const openSlot = (api: IWin32, slot: 'pipe' | 'ignore', index: number, held: IHeld): ISlot => {
   if (slot === 'pipe') {
     const fds = new Int32Array(2)
     // stdin: the child reads (the read end, fds[0]); stdout and stderr: the child writes (the write end, fds[1]). The
@@ -622,14 +634,10 @@ const openSlot = (api: IWin32, slot: StdioSlot, index: number, held: IHeld): ISl
     return { source: handleOf(api, childFd), childFd, hostFd }
   }
 
-  if (slot === 'ignore') {
-    const nul = openSync('\\\\.\\NUL', 'r+')
-    held.fds.add(nul)
+  const nul = openSync('\\\\.\\NUL', 'r+')
+  held.fds.add(nul)
 
-    return { source: handleOf(api, nul), childFd: nul, hostFd: null }
-  }
-
-  return { source: handleOf(api, slot === 'inherit' ? index : slot), childFd: null, hostFd: null }
+  return { source: handleOf(api, nul), childFd: nul, hostFd: null }
 }
 
 // The handle behind a descriptor, refused when the descriptor is no C int or names no handle.
