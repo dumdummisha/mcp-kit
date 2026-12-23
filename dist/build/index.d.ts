@@ -1,3 +1,4 @@
+export { KIT_NATIVE_PACKAGE } from './koffi.js';
 export declare const ENTRY_SOURCE = "src/cli.ts";
 export declare const ENTRY_OUTPUT = "dist/cli.js";
 export declare const LAUNCH_OUTPUT = "dist/launch.json";
@@ -24,4 +25,3 @@ export interface IHooksManifest {
 }
 export declare const buildPackage: (root: string) => Promise<void>;
 export declare const writeLaunchDescriptor: (root: string) => Promise<void>;
-export {};

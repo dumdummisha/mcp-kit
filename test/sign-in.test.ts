@@ -63,6 +63,7 @@ home.path = await mkdtemp(join(tmpdir(), 'mcp-kit-sign-in-'))
 afterAll(() => rm(home.path, { recursive: true, force: true }))
 
 const UNCANCELLED = new AbortController().signal
+const isWindows = process.platform === 'win32'
 // Text that must never reach an outcome, a result or the state: it stands for a pasted value a provider quoted back.
 const MARKER = 'MARKER-6f1c2a'
 let serverCount = 0
@@ -121,6 +122,8 @@ const nextServer = (): string => {
 
 const SITE_TARGET = z.object({ site: z.string() })
 const SLOT_TARGET = z.object({ slot: z.string() })
+// NAME_MAX is 255 bytes and the longest name derived from a slot is "<slot>.update.lock-journal"
+const LONGEST_SLOT = 'a'.repeat(255 - '.update.lock-journal'.length)
 
 // A sign-in with targets of the given shape.
 const targetSignIn = <TTarget>(
@@ -657,7 +660,8 @@ describe('[sign-in] createSignIn - shared scope and external credentials', () =>
 })
 
 describe('[sign-in] createSignIn - state files', () => {
-  it('should create its folders and files readable by the user only', async () => {
+  // Windows keeps no permission bits: the kit reads and sets none there, and stat reports 0o666.
+  it.skipIf(isWindows)('should create its folders and files readable by the user only', async () => {
     // Arrange
     const server = nextServer()
     const signIn = testSignIn({}, server)
@@ -675,11 +679,16 @@ describe('[sign-in] createSignIn - state files', () => {
     expect(modes).toStrictEqual([0o700, 0o700, 0o600, 0o600])
   })
 
+  // The rows about access by other accounts are POSIX-only: Windows keeps no permission bits to refuse or repair.
   it.for([
-    ['a state database open to other accounts', 'mode'],
+    ...(isWindows
+      ? []
+      : ([
+          ['a state database open to other accounts', 'mode'],
+          ['a state journal open to other accounts', 'journal'],
+          ['a server folder open to other accounts', 'parent'],
+        ] as const)),
     ['a state database with a second name', 'link'],
-    ['a state journal open to other accounts', 'journal'],
-    ['a server folder open to other accounts', 'parent'],
     ['an owner lock that is a symbolic link', 'symlink'],
   ] as const)('should refuse %s, repairing nothing', async ([, unsafe]) => {
     // Arrange
@@ -717,23 +726,36 @@ describe('[sign-in] createSignIn - state files', () => {
     // Assert
     await expect(attempt).rejects.toMatchObject({ code: 'AUTH_INVALID', message: expect.stringContaining('STOP') })
 
-    if (unsafe !== 'symlink') {
+    if (unsafe !== 'symlink' && !isWindows) {
       expect((await stat(database)).mode & 0o777).toBe(mode)
     }
   })
 
-  it('should take a slot name up to the longest its lock file name allows, and refuse a longer one', async () => {
-    // Arrange - NAME_MAX is 255 bytes and the longest derived name is "<slot>.update.lock-journal"
+  // Windows and SQLite's Windows file layer bound a whole path at MAX_PATH (260 characters), which a slot name this long
+  // passes under any home folder, so the longest name fails to open there instead of signing in.
+  it.skipIf(isWindows)('should take a slot name up to the longest its lock file name allows', async () => {
+    // Arrange
     const signIn = targetSignIn(SLOT_TARGET, ({ slot }) => slot, { slot: ({ slot }) => slot })
-    const longest = 'a'.repeat(255 - '.update.lock-journal'.length)
 
     // Act
-    const taken = await signIn.start({ slot: longest }, UNCANCELLED)
-    const refused = signIn.start({ slot: `${longest}a` }, UNCANCELLED)
+    const taken = await signIn.start({ slot: LONGEST_SLOT }, UNCANCELLED)
 
     // Assert
     expect(taken.attempt.phase).toBe('signed_in')
-    await expect(refused).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+  })
+
+  it('should refuse a slot name one longer than its lock file name allows', async () => {
+    // Arrange
+    const signIn = targetSignIn(SLOT_TARGET, ({ slot }) => slot, { slot: ({ slot }) => slot })
+
+    // Act
+    const refused = signIn.start({ slot: `${LONGEST_SLOT}a` }, UNCANCELLED)
+
+    // Assert
+    await expect(refused).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+      message: expect.stringContaining(`must be 1 to ${LONGEST_SLOT.length} lowercase letters`),
+    })
   })
 })
 
@@ -1208,40 +1230,45 @@ describe('[sign-in] createSignIn - review round 3', () => {
     }
   })
 
-  it('should start nothing, and not count a dead owner as released, while its attempt’s recorded process group runs', async () => {
-    // Arrange - an owner recorded the group of a program it ran, then died without recording its end
-    const server = nextServer()
-    const store = await openSignInStore(server, UNCANCELLED)
-    onTestFinished(() => store.close())
-    const elected = await store.elect('portal', 'portal', 'test', '{}', UNCANCELLED)
+  // A recorded process group is a CLI sign-in's, which exists only on POSIX: on Windows a CLI sign-in is refused before
+  // it starts, so nothing records one.
+  it.skipIf(isWindows)(
+    'should start nothing, and not count a dead owner as released, while its attempt’s recorded process group runs',
+    async () => {
+      // Arrange - an owner recorded the group of a program it ran, then died without recording its end
+      const server = nextServer()
+      const store = await openSignInStore(server, UNCANCELLED)
+      onTestFinished(() => store.close())
+      const elected = await store.elect('portal', 'portal', 'test', '{}', UNCANCELLED)
 
-    if (!('lock' in elected)) {
-      throw new Error('the first claimant was not elected')
+      if (!('lock' in elected)) {
+        throw new Error('the first claimant was not elected')
+      }
+
+      const { group, stop } = await groupLeader()
+      await store.recordProcessGroup(elected.attempt, group)
+      const whileHeld = await store.ownership('portal', elected.attempt.id, UNCANCELLED)
+      elected.lock.release()
+
+      // Act
+      const blocked = store.elect('portal', 'portal', 'test', '{}', UNCANCELLED)
+      const whileRunning = await store.ownership('portal', elected.attempt.id, UNCANCELLED)
+      await expect(blocked).rejects.toMatchObject({ code: 'EXTERNAL_API_ERROR' })
+      await stop()
+      const after = await store.ownership('portal', elected.attempt.id, UNCANCELLED)
+      const retired = (await store.find(elected.attempt.id))?.process_group
+      const next = await store.elect('portal', 'portal', 'test', '{}', UNCANCELLED)
+      onTestFinished(() => ('lock' in next ? next.lock.release() : undefined))
+
+      // Assert
+      await expect(blocked).rejects.toThrow(
+        `Process group ${group}, recorded for the previous sign-in's CLI, still exists`
+      )
+      expect([whileHeld, whileRunning, after]).toStrictEqual(['held', 'running', 'released'])
+      expect(retired).toBeNull()
+      expect('attempt' in next).toBe(true)
     }
-
-    const { group, stop } = await groupLeader()
-    await store.recordProcessGroup(elected.attempt, group)
-    const whileHeld = await store.ownership('portal', elected.attempt.id, UNCANCELLED)
-    elected.lock.release()
-
-    // Act
-    const blocked = store.elect('portal', 'portal', 'test', '{}', UNCANCELLED)
-    const whileRunning = await store.ownership('portal', elected.attempt.id, UNCANCELLED)
-    await expect(blocked).rejects.toMatchObject({ code: 'EXTERNAL_API_ERROR' })
-    await stop()
-    const after = await store.ownership('portal', elected.attempt.id, UNCANCELLED)
-    const retired = (await store.find(elected.attempt.id))?.process_group
-    const next = await store.elect('portal', 'portal', 'test', '{}', UNCANCELLED)
-    onTestFinished(() => ('lock' in next ? next.lock.release() : undefined))
-
-    // Assert
-    await expect(blocked).rejects.toThrow(
-      `Process group ${group}, recorded for the previous sign-in's CLI, still exists`
-    )
-    expect([whileHeld, whileRunning, after]).toStrictEqual(['held', 'running', 'released'])
-    expect(retired).toBeNull()
-    expect('attempt' in next).toBe(true)
-  })
+  )
 
   it('should start nothing for a start whose caller stopped waiting during its own wait for a busy state', async () => {
     // Arrange - an attempt of another claim keeps the folder's watch reporting, the claim's files are known, and another
@@ -1305,37 +1332,41 @@ describe('[sign-in] createSignIn - review round 3', () => {
 })
 
 describe('[sign-in] createSignIn - review round 4', () => {
-  it('should answer a cancel with the teardown failure of a group still present, and start nothing after it', async () => {
-    // Arrange - the step recorded a group it cannot stop
-    const { group } = await groupLeader()
-    const teardown = 'fake-cli login did not stop: its process group outlived SIGKILL.'
+  // A recorded process group is a CLI sign-in's, POSIX-only, as in review round 3.
+  it.skipIf(isWindows)(
+    'should answer a cancel with the teardown failure of a group still present, and start nothing after it',
+    async () => {
+      // Arrange - the step recorded a group it cannot stop
+      const { group } = await groupLeader()
+      const teardown = 'fake-cli login did not stop: its process group outlived SIGKILL.'
 
-    const signIn = testSignIn({
-      acquire: async (_target, ctx) => {
-        await ctx.recordProcessGroup(group)
+      const signIn = testSignIn({
+        acquire: async (_target, ctx) => {
+          await ctx.recordProcessGroup(group)
 
-        return new Promise((_resolve, reject) => {
-          void ctx.pending('approve in the test')
-          ctx.signal.addEventListener('abort', () => reject(new AttemptTeardownError(teardown)))
-        })
-      },
-    })
+          return new Promise((_resolve, reject) => {
+            void ctx.pending('approve in the test')
+            ctx.signal.addEventListener('abort', () => reject(new AttemptTeardownError(teardown)))
+          })
+        },
+      })
 
-    const { attempt } = await signIn.start({}, UNCANCELLED)
+      const { attempt } = await signIn.start({}, UNCANCELLED)
 
-    // Act - the cancel returns though the group remains
-    const cancelled = await signIn.cancel(attempt.attemptId, UNCANCELLED)
-    const next = signIn.start({}, UNCANCELLED)
+      // Act - the cancel returns though the group remains
+      const cancelled = await signIn.cancel(attempt.attemptId, UNCANCELLED)
+      const next = signIn.start({}, UNCANCELLED)
 
-    // Assert - the reply, not the recorded outcome, says why a new login fails
-    expect(cancelled).toMatchObject({
-      phase: 'failed',
-      outcome: `${teardown} The process group it recorded still exists, so a new login fails until it has ended.`,
-    })
+      // Assert - the reply, not the recorded outcome, says why a new login fails
+      expect(cancelled).toMatchObject({
+        phase: 'failed',
+        outcome: `${teardown} The process group it recorded still exists, so a new login fails until it has ended.`,
+      })
 
-    expect((await signIn.status({}, { attemptId: attempt.attemptId }, UNCANCELLED)).attempt?.outcome).toBe(teardown)
-    await expect(next).rejects.toMatchObject({ code: 'EXTERNAL_API_ERROR' })
-  })
+      expect((await signIn.status({}, { attemptId: attempt.attemptId }, UNCANCELLED)).attempt?.outcome).toBe(teardown)
+      await expect(next).rejects.toMatchObject({ code: 'EXTERNAL_API_ERROR' })
+    }
+  )
 
   it('should reject recording a process group for an attempt that already ended, so nothing is launched', async () => {
     // Arrange - another client logs the slot out while the step is about to record its program's group
@@ -1934,7 +1965,11 @@ describe('[sign-in] createSignIn - signed-in targets', () => {
     const credential = await testSignIn({}, server).credential({}, UNCANCELLED)
 
     // Assert
-    expect(killed.signal).toBe('SIGKILL')
+    // Windows ends a process killed with SIGKILL through TerminateProcess with exit code 1 (libuv's uv_kill), no signal.
+    expect({ status: killed.status, signal: killed.signal }).toStrictEqual(
+      isWindows ? { status: 1, signal: null } : { status: null, signal: 'SIGKILL' }
+    )
+
     expect(hot).toBe(true)
     expect(torn).not.toStrictEqual(committed)
     expect(credential).toBe('value')

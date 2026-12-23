@@ -43,6 +43,11 @@ const isCaseSensitive = async (folder: string): Promise<boolean> => {
   return (await ifPresent(lstat(join(folder, 'case')))) === undefined
 }
 
+// Replacing a link renames a new link over it, which Windows refuses for a folder link (EPERM); linking skills on
+// Windows is not part of the kit's Windows support yet, so the cases that replace a link run on POSIX only. Windows also
+// keeps no permission bits that could make a folder refuse a write.
+const isWindows = process.platform === 'win32'
+
 const NO_CHANGE: ISyncResult = { linked: [], replaced: [], removed: [], conflicts: [] }
 
 // Holds the lock file named by its argument, as a sync does, and says so on stdout; it lives until it is killed.
@@ -204,7 +209,7 @@ describe('[client-files] syncClientFiles - linking a package into the clients', 
     }
   })
 
-  it('should relink its recorded links after the checkout moved', async () => {
+  it.skipIf(isWindows)('should relink its recorded links after the checkout moved', async () => {
     // Arrange
     const folder = await temporaryFolder()
     const home = join(folder, 'home')
@@ -347,30 +352,33 @@ describe('[client-files] syncClientFiles - linking a package into the clients', 
     expect(second).toStrictEqual(NO_CHANGE)
   })
 
-  it('should report the conflicts it found, keep the record of what it linked, and fail when a folder rejects a write', async () => {
-    // Arrange - a hand-made skill folder, and an OpenCode command folder nobody may write to
-    const folder = await temporaryFolder()
-    const home = join(folder, 'home')
-    const root = await makePackage(folder, 'pkg', { skills: ['alpha'], commands: ['run'] })
-    const written = vi.mocked(process.stderr.write)
-    const locked = join(home, '.config', 'opencode', 'commands')
-    await mkdir(join(home, '.claude', 'skills', 'alpha'), { recursive: true })
-    await mkdir(locked, { recursive: true })
-    await chmod(locked, 0o500)
-    onTestFinished(() => chmod(locked, 0o700))
+  it.skipIf(isWindows)(
+    'should report the conflicts it found, keep the record of what it linked, and fail when a folder rejects a write',
+    async () => {
+      // Arrange - a hand-made skill folder, and an OpenCode command folder nobody may write to
+      const folder = await temporaryFolder()
+      const home = join(folder, 'home')
+      const root = await makePackage(folder, 'pkg', { skills: ['alpha'], commands: ['run'] })
+      const written = vi.mocked(process.stderr.write)
+      const locked = join(home, '.config', 'opencode', 'commands')
+      await mkdir(join(home, '.claude', 'skills', 'alpha'), { recursive: true })
+      await mkdir(locked, { recursive: true })
+      await chmod(locked, 0o500)
+      onTestFinished(() => chmod(locked, 0o700))
 
-    // Act
-    const syncing = syncClientFiles(contextFor(folder, root))
+      // Act
+      const syncing = syncClientFiles(contextFor(folder, root))
 
-    // Assert
-    await expect(syncing).rejects.toThrow(join(locked, 'run.md'))
-    expect(written.mock.calls.map(([line]) => String(line).slice(0, 25))).toContain('WARN  [ClientFiles] Left ')
-    expect(await readFile(join(folder, 'state', 'client-links.json'), 'utf8')).toContain(
-      join(home, '.claude', 'commands', 'run.md')
-    )
-  })
+      // Assert
+      await expect(syncing).rejects.toThrow(join(locked, 'run.md'))
+      expect(written.mock.calls.map(([line]) => String(line).slice(0, 25))).toContain('WARN  [ClientFiles] Left ')
+      expect(await readFile(join(folder, 'state', 'client-links.json'), 'utf8')).toContain(
+        join(home, '.claude', 'commands', 'run.md')
+      )
+    }
+  )
 
-  it.for(['a first install', 'a moved checkout'])(
+  it.for(['a first install', ...(isWindows ? [] : ['a moved checkout'])])(
     'should complete %s that stopped right after recording what it would link',
     async (scenario) => {
       // Arrange
@@ -405,54 +413,63 @@ describe('[client-files] syncClientFiles - linking a package into the clients', 
     }
   )
 
-  it('should fail a start queued behind a move of its checkout and leave the moved checkout its links', async () => {
-    // Arrange - the test holds the lock while one start waits from the old path and the checkout moves
-    const folder = await temporaryFolder()
-    const home = join(folder, 'home')
-    const before = await makePackage(folder, 'pkg', { skills: ['alpha'] })
-    await syncClientFiles(contextFor(folder, before))
-    const lock = new DatabaseSync(join(folder, 'state', 'client-links.lock'), { timeout: 0 })
-    lock.exec('BEGIN IMMEDIATE')
-    const queued = syncClientFiles(contextFor(folder, before))
-    await mkdir(join(folder, 'moved'))
-    const after = join(folder, 'moved', 'pkg')
-    await rename(before, after)
-    const current = syncClientFiles(contextFor(folder, after))
+  it.skipIf(isWindows)(
+    'should fail a start queued behind a move of its checkout and leave the moved checkout its links',
+    async () => {
+      // Arrange - the test holds the lock while one start waits from the old path and the checkout moves
+      const folder = await temporaryFolder()
+      const home = join(folder, 'home')
+      const before = await makePackage(folder, 'pkg', { skills: ['alpha'] })
+      await syncClientFiles(contextFor(folder, before))
+      const lock = new DatabaseSync(join(folder, 'state', 'client-links.lock'), { timeout: 0 })
+      lock.exec('BEGIN IMMEDIATE')
+      const queued = syncClientFiles(contextFor(folder, before))
+      await mkdir(join(folder, 'moved'))
+      const after = join(folder, 'moved', 'pkg')
+      await rename(before, after)
+      const current = syncClientFiles(contextFor(folder, after))
 
-    // Act
-    lock.exec('ROLLBACK')
-    lock.close()
-    const [queuedOutcome, currentOutcome] = await Promise.allSettled([queued, current])
+      // Act
+      lock.exec('ROLLBACK')
+      lock.close()
+      const [queuedOutcome, currentOutcome] = await Promise.allSettled([queued, current])
 
-    // Assert
-    expect(queuedOutcome.status).toBe('rejected')
-    expect(currentOutcome.status).toBe('fulfilled')
+      // Assert
+      expect(queuedOutcome.status).toBe('rejected')
+      expect(currentOutcome.status).toBe('fulfilled')
 
-    for (const skills of skillFolders(home)) {
-      expect(await readlink(join(skills, 'alpha'))).toBe(join(after, 'skills', 'alpha'))
+      for (const skills of skillFolders(home)) {
+        expect(await readlink(join(skills, 'alpha'))).toBe(join(after, 'skills', 'alpha'))
+      }
+
+      expect(await syncClientFiles(contextFor(folder, after))).toStrictEqual(NO_CHANGE)
     }
+  )
 
-    expect(await syncClientFiles(contextFor(folder, after))).toStrictEqual(NO_CHANGE)
-  })
+  it.skipIf(isWindows)(
+    'should never prune links another checkout of the package made for a file this checkout lacks',
+    async () => {
+      // Arrange - two checkouts of one package; only the first has the extra skill
+      const folder = await temporaryFolder()
+      const home = join(folder, 'home')
+      const first = await makePackage(folder, 'a/pkg', { skills: ['alpha', 'extra'] })
+      const second = await makePackage(folder, 'b/pkg', { skills: ['alpha'] })
+      await syncClientFiles(contextFor(folder, first))
 
-  it('should never prune links another checkout of the package made for a file this checkout lacks', async () => {
-    // Arrange - two checkouts of one package; only the first has the extra skill
-    const folder = await temporaryFolder()
-    const home = join(folder, 'home')
-    const first = await makePackage(folder, 'a/pkg', { skills: ['alpha', 'extra'] })
-    const second = await makePackage(folder, 'b/pkg', { skills: ['alpha'] })
-    await syncClientFiles(contextFor(folder, first))
+      // Act
+      const result = await syncClientFiles(contextFor(folder, second))
 
-    // Act
-    const result = await syncClientFiles(contextFor(folder, second))
+      // Assert - the second relinks the shared name and leaves the first checkout's extra skill linked
+      expect(result).toStrictEqual({
+        ...NO_CHANGE,
+        replaced: skillFolders(home).map((skills) => join(skills, 'alpha')),
+      })
 
-    // Assert - the second relinks the shared name and leaves the first checkout's extra skill linked
-    expect(result).toStrictEqual({ ...NO_CHANGE, replaced: skillFolders(home).map((skills) => join(skills, 'alpha')) })
-
-    for (const skills of skillFolders(home)) {
-      expect(await readlink(join(skills, 'extra'))).toBe(join(first, 'skills', 'extra'))
+      for (const skills of skillFolders(home)) {
+        expect(await readlink(join(skills, 'extra'))).toBe(join(first, 'skills', 'extra'))
+      }
     }
-  })
+  )
 
   it('should forget a recorded link whose folder now resolves elsewhere, without touching what is there', async () => {
     // Arrange - ~/.claude/commands becomes a link to a dotfiles folder holding the owner's link with the same text
@@ -512,7 +529,7 @@ describe('[client-files] syncClientFiles - linking a package into the clients', 
     )
   })
 
-  it('should log a conflict it found before a later read of the same name fails', async () => {
+  it.skipIf(isWindows)('should log a conflict it found before a later read of the same name fails', async () => {
     // Arrange - a hand-made skill folder in ~/.claude/skills, and ~/.agents/skills that cannot be searched
     const folder = await temporaryFolder()
     const home = join(folder, 'home')
@@ -551,7 +568,7 @@ describe('[client-files] syncClientFiles - linking a package into the clients', 
     expect(await syncClientFiles(contextFor(folder, root))).toStrictEqual(NO_CHANGE)
   })
 
-  it('should leave the links whole when two starts of one server sync at once', async () => {
+  it.skipIf(isWindows)('should leave the links whole when two starts of one server sync at once', async () => {
     // Arrange - one recorded link to replace after a move, and one link to create, in each folder
     const folder = await temporaryFolder()
     const home = join(folder, 'home')

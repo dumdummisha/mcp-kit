@@ -1,2 +1,5 @@
 allowBuilds:
   esbuild: true
+  # The kit's Win32 binding: its install script only picks a prebuilt binary, which its per-platform optional package
+  # already supplies.
+  koffi: false

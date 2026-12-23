@@ -32,6 +32,7 @@ home.path = await mkdtemp(join(tmpdir(), 'mcp-kit-sign-in-cli-'))
 afterAll(() => rm(home.path, { recursive: true, force: true }))
 
 const UNCANCELLED = new AbortController().signal
+const isWindows = process.platform === 'win32'
 
 // The authorization URL of a PKCE flow, the only kind whose URL may reach the opener as an argument: a state and a
 // challenge, no bearer secret or device code.
@@ -122,7 +123,9 @@ const untilSettled = async (signIn: ISignIn<NoTarget, undefined>, attemptId: str
   return status.attempt
 }
 
-describe('[sign-in-cli] runSignInCli', () => {
+// The guard is a POSIX shell script, and the stand-ins are #!/bin/sh programs and a FIFO: on Windows runSignInCli refuses
+// before it starts anything, which the describe after this one covers.
+describe.skipIf(isWindows)('[sign-in-cli] runSignInCli', () => {
   it('should run the fixed argv, say pending once the browser opened, and sign in with no stored credential', async () => {
     // Arrange
     const { signIn, work } = await cliSignIn()
@@ -371,5 +374,48 @@ describe('[sign-in-cli] runSignInCli', () => {
     // Assert - its cleanup ran to the end before the group was gone
     expect(cancelled.phase).toBe('cancelled')
     expect(existsSync(join(work, 'cleaned'))).toBe(true)
+  })
+})
+
+describe.runIf(isWindows)('[sign-in-cli] runSignInCli on Windows', () => {
+  it('should end the attempt as failed, naming Windows, before starting the CLI', async () => {
+    // Arrange
+    serverCount += 1
+    const command = join(home.path, `work-${serverCount}`, 'cli.exe')
+
+    const signIn = createSignIn<NoTarget, undefined>({
+      serverInfo: { name: `kit-cli-${serverCount}`, version: '0.0.0' },
+      prefix: 'aws_session',
+      label: 'AWS SSO sign-in',
+      schema: null,
+      targetSchema: NO_TARGET,
+      targetIdentity: () => '',
+      slot: () => 'portal',
+      acquire: async (_target, ctx) => {
+        await runSignInCli(ctx, {
+          command,
+          args: ['sso', 'login'],
+          env: {},
+          label: 'fake-cli login',
+          approve: 'Approve the device in the browser.',
+          killGraceMs: KILL_GRACE_MS,
+        })
+
+        return undefined
+      },
+      verify: () => Promise.resolve('dev-profile'),
+      check: () => Promise.resolve(null),
+    })
+
+    onTestFinished(() => signIn.close())
+
+    // Act
+    const { attempt } = await signIn.start({}, UNCANCELLED)
+
+    // Assert
+    expect(attempt).toMatchObject({
+      phase: 'failed',
+      outcome: 'fake-cli login cannot sign in on Windows: CLI sign-ins run on macOS and Linux only.',
+    })
   })
 })

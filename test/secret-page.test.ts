@@ -174,7 +174,8 @@ describe('[secret-page] secretPage', () => {
     expect(path).toBe(
       join(home.path, `.${server}`, 'sign-in', 'attempts', 'api-key', `launch-${attempt.attemptId}.html`)
     )
-    expect((await stat(path)).mode & 0o777).toBe(0o600)
+    // Windows keeps no permission bits, and Node reports a writable file there as 0o666.
+    expect((await stat(path)).mode & 0o777).toBe(process.platform === 'win32' ? 0o666 : 0o600)
 
     expect(attempt).toMatchObject({
       phase: 'pending',

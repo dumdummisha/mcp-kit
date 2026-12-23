@@ -1,16 +1,53 @@
 import { execFile } from 'node:child_process';
-import { hasErrorCode, ToolError } from './errors.js';
+import { errorMessage, hasErrorCode, ToolError } from './errors.js';
+import { HEADLESS_SPAWN, launchEnvironment, resolveProgram } from './program.js';
+import { assertCommandLine } from './windows-launch.js';
+const isWindows = process.platform === 'win32';
 // Tools print the reason for a failure last, after any banner or progress lines.
 const STDERR_DETAIL_LINES = 3;
 const STACK_FRAME = /^at .*:\d+:\d+\)?$/u;
+// Whether a test fake of execFile answers a command: set while the kit's testing module has one installed
+// (installExecFileFake), never otherwise. runSubprocess hands such a command to execFile as it was named, without
+// resolving it, so the fake receives what the code under test gave on every system, a path to a program that is not
+// installed included.
+let isFakedCommand = (_command) => false;
+export const answerCommandsByFakes = (answers) => {
+    isFakedCommand = answers;
+};
 export const runSubprocess = ({ command, args, timeoutMs, label, signal, notFoundHint, env, cwd, input, maxOutputBytes = Infinity, onStdout, onSpawn, }) => {
     if (signal?.aborted) {
         return Promise.reject(new ToolError(`${label} was aborted before it started.`, 'ABORTED'));
     }
     // execFile takes only whole milliseconds and reads 0 as unbounded; a bound below 1 ms or not finite expires at once.
     const timeout = Number.isFinite(timeoutMs) && timeoutMs >= 1 ? Math.ceil(timeoutMs) : 1;
+    // On Windows the program is resolved in, and the child given, one spelling per environment name, and its command line
+    // is checked as spawnGroup checks it before anything starts. POSIX: as given.
+    const childEnv = env === undefined ? undefined : launchEnvironment(env);
+    let program;
+    try {
+        // POSIX reads no folder: process.cwd() is not called there, where it throws once the folder was removed.
+        const folder = cwd ?? (isWindows ? process.cwd() : '');
+        program = isFakedCommand(command) ? command : resolveProgram(command, childEnv ?? process.env, folder);
+        if (isWindows && !isFakedCommand(command)) {
+            assertCommandLine(program, args);
+        }
+    }
+    catch (error) {
+        return Promise.reject(new ToolError(`${label} cannot start. ${errorMessage(error)}${notFoundHint === undefined ? '' : ` ${notFoundHint}`}`, 'VALIDATION_ERROR', {
+            cause: error,
+        }));
+    }
     return new Promise((resolve, reject) => {
-        const child = execFile(command, args, { timeout, killSignal: 'SIGKILL', signal, env, cwd, encoding: 'utf8', maxBuffer: maxOutputBytes }, (error, stdout, stderr) => {
+        const child = execFile(program, args, {
+            timeout,
+            killSignal: 'SIGKILL',
+            signal,
+            env: childEnv,
+            cwd,
+            encoding: 'utf8',
+            maxBuffer: maxOutputBytes,
+            ...HEADLESS_SPAWN,
+        }, (error, stdout, stderr) => {
             if (error === null) {
                 resolve({ stdout, stderr, exitCode: 0 });
             }

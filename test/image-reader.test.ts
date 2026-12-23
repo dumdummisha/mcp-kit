@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join, sep } from 'node:path'
 
 import { describe, expect, it, onTestFinished } from 'vitest'
 
@@ -31,6 +31,10 @@ const oversizedPng = (): Buffer => {
 }
 
 // opencode whose run replies with the permission bits of the folder its first --file is in.
+// The folder's mode as the stub reports it: 700 on POSIX; Windows keeps no permission bits and Node reports a writable
+// folder as 666 (measured on windows-latest).
+const PRIVATE_FOLDER_MODE = process.platform === 'win32' ? '666' : '700'
+
 const FOLDER_MODE_OPENCODE = `const args = process.argv.slice(2)
 if (args[0] === 'run') {
   const folder = require('node:path').dirname(args[args.indexOf('--file') + 1])
@@ -67,8 +71,8 @@ describe('[image-reader] readImageBytes - the private folder of the bytes', () =
 
     // Assert
     const [attached = ''] = attachedFiles(stubs)
-    expect(reading).toStrictEqual({ source: 'capture.png', model: VISION.model, reply: '700' })
-    expect(attached.endsWith('/source.png')).toBe(true)
+    expect(reading).toStrictEqual({ source: 'capture.png', model: VISION.model, reply: PRIVATE_FOLDER_MODE })
+    expect(basename(attached)).toBe('source.png')
     expect(existsSync(dirname(attached))).toBe(false)
   })
 
@@ -138,7 +142,7 @@ describe('[image-reader] readImage - oversized images', () => {
       attached,
     ])
 
-    expect(attached.endsWith('/resized-1.png')).toBe(true)
+    expect(attached.endsWith(`${sep}resized-1.png`)).toBe(true)
   })
 
   it('should fail without calling the model when the image cannot be scaled down', async () => {

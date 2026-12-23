@@ -2,12 +2,15 @@ import { once } from 'node:events';
 import { chmod, cp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { loadSkills } from '@modelcontextprotocol/server/ext/skills/node';
 import { z } from 'zod';
 import { errorMessage } from '../errors.js';
 import { sleep } from '../format.js';
 import { isPackagePath, statIfPresent } from '../fs.js';
 import { KILL_GRACE_MS, within } from '../process-group.js';
+import { isKoffiPackage, isPackageImport, KIT_NATIVE_PACKAGE, shipKoffi } from './koffi.js';
+export { KIT_NATIVE_PACKAGE } from './koffi.js';
 // The entry every package's bin runs; dist/ holds it and nothing that needs node_modules.
 export const ENTRY_SOURCE = 'src/cli.ts';
 export const ENTRY_OUTPUT = 'dist/cli.js';
@@ -40,6 +43,13 @@ const MODULE_SCOPE = { type: 'module' };
 const ENTRY_FOLDERS = ['dist', 'hooks'];
 // Where Node resolves a bare import from a bundle in dist/: the packages declared in mcpKit.external ship here.
 const SHIPPED_PACKAGES_FOLDER = 'dist/node_modules';
+// The kit's Win32 binding (KIT_NATIVE_PACKAGE, koffi.ts) stays an import in every bundle. On Windows a bundle folder
+// whose bundles import it gets the kit's own copy, with the native package of the machine that builds, in its
+// node_modules/: dist/ for the server and its entries, hooks/ for hooks.
+const isWindowsBuild = process.platform === 'win32';
+// The kit's own folder (this file is dist/build/index.js, or src/build/index.ts in the kit's checkout), from which its
+// native dependency resolves.
+const KIT_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 // Packages a server bundle must hold exactly one copy of: two copies of the SDK or zod would mean two class identities
 // and two schema registries in one process.
 export const SINGLE_COPY_PACKAGES = ['@modelcontextprotocol/server', '@modelcontextprotocol/core', 'zod'];
@@ -57,6 +67,8 @@ const PackageJsonSchema = z.object({
     bin: z.record(z.string(), z.string()).optional(),
     dependencies: z.record(z.string(), z.string()).optional(),
     engines: z.object({ node: z.string().regex(/^>=\d+$/u, 'must be a Node floor such as ">=24"') }),
+    // What the package ships, as npm reads it; absent, it ships each part of its layout whole.
+    files: z.array(z.string()).optional(),
     mcpKit: z
         .strictObject({
         // Further self-contained bundles: a source file of the package to the .js file under dist/ or hooks/ it becomes.
@@ -111,7 +123,12 @@ const McpJsonSchema = z.object({ mcpServers: z.record(z.string(), z.record(z.str
 // its own file under dist/ or hooks/, and each of those folders gets a package.json marking it an ES module scope. The
 // dependencies declared in mcpKit.external stay imports in the bundles under dist/ and ship in dist/node_modules/ with
 // what they need at run time, or alone when declared so; a bundle under hooks/ still holds everything it runs, so one
-// that would hold a declared external fails the build. The hooks declared in mcpKit.hooks must name files and a plugin
+// that would hold a declared external fails the build. The kit's own Win32 binding (KIT_NATIVE_PACKAGE) is never inlined,
+// whatever the subpath imported. A build on Windows gives each bundle folder whose bundles import it Koffi's run-time
+// files and the native package of the machine that builds in its node_modules/, and fails when that native file is
+// missing or when package.json files would not ship that node_modules/; a build on macOS or Linux ships neither. Apart
+// from dist/, which it rebuilds whole, the build deletes nothing but the two Koffi package folders a Windows build
+// writes. The hooks declared in mcpKit.hooks must name files and a plugin
 // folder the build leaves under hooks/, and are published in dist/hooks.json. A missing optional part is skipped; a
 // malformed one fails the build.
 export const buildPackage = async (root) => {
@@ -130,6 +147,8 @@ export const buildPackage = async (root) => {
     for (const folder of new Set(bundles.map(({ output }) => output.split('/')[0] ?? ''))) {
         await declareModuleScope(root, folder);
     }
+    // The bundle folders whose bundles import the kit's native dependency.
+    const nativeFolders = new Set();
     // One build per bundle, so each holds everything it runs and the copy checks judge it alone.
     for (const { source, output } of bundles) {
         // esbuild is an optional peer: a package with nothing to bundle builds without it.
@@ -143,7 +162,7 @@ export const buildPackage = async (root) => {
             format: 'esm',
             target: `node${packageJson.engines.node.slice(2)}`,
             banner: { js: REQUIRE_BANNER },
-            external: isUnderDist(output) ? external : [],
+            external: isUnderDist(output) ? [...external, KIT_NATIVE_PACKAGE] : [KIT_NATIVE_PACKAGE],
             metafile: true,
             logLevel: 'warning',
         });
@@ -152,15 +171,29 @@ export const buildPackage = async (root) => {
         if (!isUnderDist(output)) {
             await assertNoExternalInlined(root, metafile, output, external, shipped);
         }
+        if (importsPackage(metafile, output, KIT_NATIVE_PACKAGE)) {
+            nativeFolders.add(output.split('/')[0] ?? '');
+        }
+    }
+    const koffiFolders = isWindowsBuild ? [...nativeFolders] : [];
+    for (const folder of koffiFolders) {
+        assertShipsNodeModules(packageJson.files, folder);
+        const collision = folder === 'dist' ? [...shipped.keys()].find(isKoffiPackage) : undefined;
+        if (collision !== undefined) {
+            throw new Error(`mcpKit.external ships ${collision} in dist/node_modules/, where the kit ships its own Koffi`);
+        }
     }
     // Each install is copied whole with links resolved, apart from a node_modules/ of its own: what it needs at run time
     // ships beside it.
     for (const [name, { directory }] of shipped) {
-        await cp(directory, join(root, SHIPPED_PACKAGES_FOLDER, name), {
+        await cp(directory, join(root, 'dist', 'node_modules', name), {
             recursive: true,
             dereference: true,
             filter: (source) => source !== join(directory, 'node_modules'),
         });
+    }
+    for (const folder of koffiFolders) {
+        await shipKoffi(KIT_ROOT, join(root, folder), process.platform, process.arch);
     }
     if (hasServer) {
         await chmod(join(root, ENTRY_OUTPUT), ENTRY_MODE);
@@ -182,6 +215,20 @@ export const writeLaunchDescriptor = async (root) => {
     const tools = await listBuiltTools(root, args, env);
     const descriptor = { name: packageJson.name, command: LAUNCH_COMMAND, args, env, tools };
     await writeFile(join(root, LAUNCH_OUTPUT), `${JSON.stringify(descriptor, null, 2)}\n`);
+};
+// Whether the bundle keeps an import of the package or of a subpath of it (esbuild lists each import it left external).
+const importsPackage = (metafile, output, name) => (metafile.outputs[output]?.imports ?? []).some(({ path, external }) => external === true && isPackageImport(path, name));
+// A bundle folder that gets Koffi carries it in its node_modules/: a package that lists what it ships must ship that
+// folder, or a copy of what it ships could not load Koffi away from the checkout. The entry may name it, the bundle
+// folder or a folder above.
+const assertShipsNodeModules = (files, folder) => {
+    const needed = `${folder}/node_modules`;
+    if (files === undefined || files.some((entry) => `${needed}/`.startsWith(`${entry.replace(/\/+$/u, '')}/`))) {
+        return;
+    }
+    throw new Error(`package.json files does not ship ${needed}, where a build on Windows puts Koffi for the bundles under ${folder}/ ` +
+        `that import it; add ${folder} to files (a build on macOS or Linux makes no ${needed}, so naming it alone would ` +
+        'fail staging there)');
 };
 // The SDK client is an optional peer, loaded only for a package with a server.
 const listBuiltTools = async (root, args, env) => {

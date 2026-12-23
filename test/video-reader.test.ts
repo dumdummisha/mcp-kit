@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { basename, dirname, sep } from 'node:path'
 
 import { describe, expect, it, onTestFinished } from 'vitest'
 
@@ -34,7 +34,7 @@ const installStubs = ({
 const probedSource = (stubs: ICliStubs): string => stubs.calls('ffprobe')[0]?.at(-1) ?? ''
 
 const expectRemoved = (source: string): void => {
-  expect(source.endsWith('/source.mov')).toBe(true)
+  expect(basename(source)).toBe('source.mov')
   expect(existsSync(dirname(source))).toBe(false)
 }
 
@@ -83,7 +83,7 @@ describe('[video-reader] readVideoBytes - the source, the frames and their folde
       'What happens?\n\nContext: 1 frames from a 0.1s video, attached in chronological order (frame 1 @ 0.1s).',
     ])
 
-    expect(run.at(-3)?.endsWith('/frame-001.jpg')).toBe(true)
+    expect(run.at(-3)?.endsWith(`${sep}frame-001.jpg`)).toBe(true)
     expectRemoved(probedSource(stubs))
   })
 

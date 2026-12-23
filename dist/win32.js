@@ -1,0 +1,264 @@
+// The Win32 calls the kit makes, through Koffi. Koffi is imported with this module on Windows only, so macOS and Linux
+// never load it, and a missing or broken native file fails a server at its start on Windows, not at its first Win32
+// call. The import is a plain dynamic import a bundler can see and keep external (mcp-kit-build ships Koffi beside
+// the bundle). The calls are declared on first use. Handles are carried as plain numbers (intptr_t): kernel handle
+// values are small, and the pseudo-handle of the current process is -1. Every type is anonymous: Koffi keeps named
+// types for the life of the process, and a second copy of this module (another test file in the same worker) would
+// collide with the first one's names.
+import { getSystemErrorName } from 'node:util';
+const loaded = process.platform === 'win32' ? await import('koffi') : undefined;
+// Win32 constants, from the Windows SDK headers (winnt.h, winbase.h, fileapi.h, processthreadsapi.h, tlhelp32.h,
+// winerror.h, minwinbase.h).
+export const ERROR_ACCESS_DENIED = 5;
+export const ERROR_NO_MORE_FILES = 18;
+export const ERROR_INVALID_PARAMETER = 87;
+export const ERROR_INSUFFICIENT_BUFFER = 122;
+export const PROCESS_TERMINATE = 0x0001;
+export const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+export const SYNCHRONIZE = 0x0010_0000;
+export const WAIT_OBJECT_0 = 0;
+export const WAIT_TIMEOUT = 0x102;
+export const WAIT_FAILED = 0xffff_ffff;
+export const TH32CS_SNAPPROCESS = 0x2;
+export const INVALID_HANDLE_VALUE = -1;
+export const DUPLICATE_SAME_ACCESS = 0x2;
+export const CREATE_SUSPENDED = 0x4;
+export const CREATE_UNICODE_ENVIRONMENT = 0x400;
+export const CREATE_BREAKAWAY_FROM_JOB = 0x0100_0000;
+export const EXTENDED_STARTUPINFO_PRESENT = 0x8_0000;
+export const CREATE_NO_WINDOW = 0x0800_0000;
+export const STARTF_USESHOWWINDOW = 0x1;
+export const STARTF_USESTDHANDLES = 0x100;
+export const SW_HIDE = 0;
+export const PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x2_0002;
+export const PROC_THREAD_ATTRIBUTE_JOB_LIST = 0x2_000d;
+export const JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x800;
+export const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000;
+export const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1;
+export const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9;
+export const PROCESS_BASIC_INFORMATION_CLASS = 0;
+export const DELETE = 0x0001_0000;
+export const FILE_SHARE_READ = 0x1;
+export const FILE_SHARE_WRITE = 0x2;
+export const FILE_SHARE_DELETE = 0x4;
+export const OPEN_EXISTING = 3;
+export const FILE_FLAG_OPEN_REPARSE_POINT = 0x0020_0000;
+export const FILE_RENAME_INFO_EX_CLASS = 22;
+export const FILE_RENAME_FLAG_REPLACE_IF_EXISTS = 0x1;
+export const FILE_RENAME_FLAG_POSIX_SEMANTICS = 0x2;
+// libuv's flag for the overlapped end of a pipe pair (uv.h, UV_NONBLOCK_PIPE).
+export const UV_NONBLOCK_PIPE = 0x40;
+let bound;
+let replaced;
+// The bindings, loaded once; only on Windows.
+export const win32 = () => replaced ?? realWin32();
+const realWin32 = () => {
+    if (loaded === undefined) {
+        throw new Error('The Win32 bindings exist only on Windows');
+    }
+    bound ??= bind(loaded);
+    return bound;
+};
+// Test seam: until the returned restore runs, the kit's Win32 calls go to these replacements, the rest to the real
+// bindings. A failure Windows gives only under conditions a test cannot arrange (a failed ResumeThread, a broken
+// process walk, a denied open) is injected here. Each operation reads the bindings once at its start, so a replacement
+// installed meanwhile reaches the next operation, not one already running.
+export const replaceWin32Calls = (calls) => {
+    replaced = { ...realWin32(), ...calls };
+    return () => {
+        replaced = undefined;
+    };
+};
+const bind = (koffi) => {
+    const handle = 'intptr_t';
+    const dword = 'uint32_t';
+    const bool = 'int';
+    const pointer = 'void *';
+    const out = (type) => koffi.out(koffi.pointer(type));
+    const inout = (type) => koffi.inout(koffi.pointer(type));
+    const fileTime = koffi.struct({ dwLowDateTime: dword, dwHighDateTime: dword });
+    const basicLimit = koffi.struct({
+        PerProcessUserTimeLimit: 'int64_t',
+        PerJobUserTimeLimit: 'int64_t',
+        LimitFlags: dword,
+        MinimumWorkingSetSize: 'size_t',
+        MaximumWorkingSetSize: 'size_t',
+        ActiveProcessLimit: dword,
+        Affinity: 'uintptr_t',
+        PriorityClass: dword,
+        SchedulingClass: dword,
+    });
+    const ioCounters = koffi.struct({
+        ReadOperationCount: 'uint64_t',
+        WriteOperationCount: 'uint64_t',
+        OtherOperationCount: 'uint64_t',
+        ReadTransferCount: 'uint64_t',
+        WriteTransferCount: 'uint64_t',
+        OtherTransferCount: 'uint64_t',
+    });
+    const extendedLimit = koffi.struct({
+        BasicLimitInformation: basicLimit,
+        IoInfo: ioCounters,
+        ProcessMemoryLimit: 'size_t',
+        JobMemoryLimit: 'size_t',
+        PeakProcessMemoryUsed: 'size_t',
+        PeakJobMemoryUsed: 'size_t',
+    });
+    const accounting = koffi.struct({
+        TotalUserTime: 'int64_t',
+        TotalKernelTime: 'int64_t',
+        ThisPeriodTotalUserTime: 'int64_t',
+        ThisPeriodTotalKernelTime: 'int64_t',
+        TotalPageFaultCount: dword,
+        TotalProcesses: dword,
+        ActiveProcesses: dword,
+        TotalTerminatedProcesses: dword,
+    });
+    const processEntry = koffi.struct({
+        dwSize: dword,
+        cntUsage: dword,
+        th32ProcessID: dword,
+        th32DefaultHeapID: 'uintptr_t',
+        th32ModuleID: dword,
+        cntThreads: dword,
+        th32ParentProcessID: dword,
+        pcPriClassBase: 'int32_t',
+        dwFlags: dword,
+        szExeFile: koffi.array('char16_t', 260, 'String'),
+    });
+    const startupInfoEx = koffi.struct({
+        cb: dword,
+        lpReserved: pointer,
+        lpDesktop: pointer,
+        lpTitle: pointer,
+        dwX: dword,
+        dwY: dword,
+        dwXSize: dword,
+        dwYSize: dword,
+        dwXCountChars: dword,
+        dwYCountChars: dword,
+        dwFillAttribute: dword,
+        dwFlags: dword,
+        wShowWindow: 'uint16_t',
+        cbReserved2: 'uint16_t',
+        lpReserved2: pointer,
+        hStdInput: handle,
+        hStdOutput: handle,
+        hStdError: handle,
+        lpAttributeList: pointer,
+    });
+    const processInformation = koffi.struct({ hProcess: handle, hThread: handle, dwProcessId: dword, dwThreadId: dword });
+    const basicInformation = koffi.struct({
+        ExitStatus: 'int32_t',
+        PebBaseAddress: pointer,
+        AffinityMask: 'uintptr_t',
+        BasePriority: 'int32_t',
+        UniqueProcessId: 'uintptr_t',
+        InheritedFromUniqueProcessId: 'uintptr_t',
+    });
+    const kernel32 = koffi.load('kernel32.dll');
+    const ntdll = koffi.load('ntdll.dll');
+    // libuv lives in the running executable (node.exe, or Electron's executable run as Node), which exports it.
+    const runtime = koffi.load(process.execPath);
+    const k = (name, result, parameters) => kernel32.func('__stdcall', name, result, parameters);
+    return {
+        GetLastError: k('GetLastError', dword, []),
+        GetCurrentProcess: k('GetCurrentProcess', handle, []),
+        OpenProcess: k('OpenProcess', handle, [dword, bool, dword]),
+        GetProcessId: k('GetProcessId', dword, [handle]),
+        CloseHandle: k('CloseHandle', bool, [handle]),
+        GetProcessTimes: k('GetProcessTimes', bool, [handle, out(fileTime), out(fileTime), out(fileTime), out(fileTime)]),
+        WaitForSingleObject: k('WaitForSingleObject', dword, [handle, dword]),
+        GetExitCodeProcess: k('GetExitCodeProcess', bool, [handle, out(dword)]),
+        TerminateProcess: k('TerminateProcess', bool, [handle, dword]),
+        ResumeThread: k('ResumeThread', dword, [handle]),
+        CreateJobObjectW: k('CreateJobObjectW', handle, [pointer, 'str16']),
+        SetInformationJobObject: k('SetInformationJobObject', bool, [handle, 'int', koffi.pointer(extendedLimit), dword]),
+        QueryInformationJobObject: k('QueryInformationJobObject', bool, [
+            handle,
+            'int',
+            out(accounting),
+            dword,
+            out(dword),
+        ]),
+        QueryJobObjectLimits: k('QueryInformationJobObject', bool, [handle, 'int', out(extendedLimit), dword, out(dword)]),
+        TerminateJobObject: k('TerminateJobObject', bool, [handle, dword]),
+        IsProcessInJob: k('IsProcessInJob', bool, [handle, handle, out(bool)]),
+        CreateToolhelp32Snapshot: k('CreateToolhelp32Snapshot', handle, [dword, dword]),
+        Process32FirstW: k('Process32FirstW', bool, [handle, inout(processEntry)]),
+        Process32NextW: k('Process32NextW', bool, [handle, inout(processEntry)]),
+        DuplicateHandle: k('DuplicateHandle', bool, [handle, handle, handle, out(handle), dword, bool, dword]),
+        InitializeProcThreadAttributeList: k('InitializeProcThreadAttributeList', bool, [
+            pointer,
+            dword,
+            dword,
+            inout('size_t'),
+        ]),
+        UpdateProcThreadAttribute: k('UpdateProcThreadAttribute', bool, [
+            pointer,
+            dword,
+            'uintptr_t',
+            pointer,
+            'size_t',
+            pointer,
+            pointer,
+        ]),
+        DeleteProcThreadAttributeList: k('DeleteProcThreadAttributeList', 'void', [pointer]),
+        CreateProcessW: k('CreateProcessW', bool, [
+            'str16',
+            pointer,
+            pointer,
+            pointer,
+            bool,
+            dword,
+            pointer,
+            'str16',
+            koffi.pointer(startupInfoEx),
+            out(processInformation),
+        ]),
+        CreateFileW: k('CreateFileW', handle, ['str16', dword, dword, pointer, dword, dword, handle]),
+        SetFileInformationByHandle: k('SetFileInformationByHandle', bool, [handle, 'int', pointer, dword]),
+        NtQueryInformationProcess: ntdll.func('__stdcall', 'NtQueryInformationProcess', 'int32_t', [
+            handle,
+            'int',
+            out(basicInformation),
+            dword,
+            out(dword),
+        ]),
+        uv_pipe: runtime.func('uv_pipe', 'int', [pointer, 'int', 'int']),
+        uv_get_osfhandle: runtime.func('uv_get_osfhandle', handle, ['int']),
+        uv_translate_sys_error: runtime.func('uv_translate_sys_error', 'int', ['int']),
+        alloc: (bytes) => koffi.alloc('uint8_t', bytes),
+        allocHandles: (handles) => {
+            const memory = koffi.alloc(handle, handles.length);
+            koffi.encode(memory, handle, handles, handles.length);
+            return memory;
+        },
+        free: (memory) => koffi.free(memory),
+        sizes: {
+            extendedLimit: koffi.sizeof(extendedLimit),
+            accounting: koffi.sizeof(accounting),
+            processEntry: koffi.sizeof(processEntry),
+            startupInfoEx: koffi.sizeof(startupInfoEx),
+            basicInformation: koffi.sizeof(basicInformation),
+        },
+    };
+};
+// A FILETIME as the full 64-bit count of 100 ns intervals since 1601, in decimal text.
+export const fileTimeText = ({ dwLowDateTime, dwHighDateTime }) => ((BigInt(dwHighDateTime) << 32n) | BigInt(dwLowDateTime)).toString();
+// The errno and code Node reports for a Windows error code: libuv's translation, which Node's own calls use.
+export const errnoOf = (windowsCode) => {
+    const errno = win32().uv_translate_sys_error(windowsCode);
+    return { errno, code: getSystemErrorName(errno) };
+};
+// A Win32 failure, with the call that failed and its GetLastError code.
+export class Win32Error extends Error {
+    call;
+    code;
+    constructor(call, code) {
+        super(`${call} failed with Windows error ${code}`);
+        this.call = call;
+        this.code = code;
+        this.name = 'Win32Error';
+    }
+}

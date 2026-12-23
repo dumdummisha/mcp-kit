@@ -1,15 +1,17 @@
 import { request } from 'node:http';
+import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { runInThisContext } from 'node:vm';
 import { z } from 'zod';
 import { SEAL_SOURCE } from '../secret-page.js';
-import { BROWSER_COMMAND } from '../sign-in.js';
+import { BROWSER_COMMAND, browserArguments } from '../sign-in.js';
 import { installExecFileFake } from './exec-file-fakes.js';
 // Whether a fake browser is installed and not yet restored. One at a time: two would both answer the browser command,
 // and only the first would ever be asked.
 let isInstalled = false;
 // Answers the browser command until the cleanup, through the one execFile replacement the media fakes share. Every
 // other command goes to the real execFile, so the code under test keeps the programs it runs itself (the private files'
-// access list check, /bin/ls); a browser command with anything but one path throws, so no real browser opens while the
+// access list check, /bin/ls); a browser command with anything but one page throws, so no real browser opens while the
 // fake is in place.
 const replaceBrowserCommand = (onCleanup, standIn) => {
     if (isInstalled) {
@@ -26,8 +28,8 @@ const replaceBrowserCommand = (onCleanup, standIn) => {
         answers: (command) => command === BROWSER_COMMAND,
         run: (call, execFile) => {
             const [, args, options, callback] = call;
-            const path = Array.isArray(args) && args.length === 1 ? args[0] : undefined;
-            if (typeof path !== 'string' || typeof callback !== 'function') {
+            const path = pageOf(args);
+            if (path === undefined || typeof callback !== 'function') {
                 throw refusal(call);
             }
             opened.push(path);
@@ -37,6 +39,16 @@ const replaceBrowserCommand = (onCleanup, standIn) => {
         runPromisified: (call) => Promise.reject(refusal(call)),
     });
     return opened;
+};
+// The page the browser command was given, when its arguments are exactly those browserArguments makes for one page: the
+// path itself, or on Windows the page's file URL after the handler's name.
+const pageOf = (args) => {
+    const last = Array.isArray(args) ? args.at(-1) : undefined;
+    if (typeof last !== 'string') {
+        return undefined;
+    }
+    const path = process.platform === 'win32' && last.startsWith('file:') ? fileURLToPath(last) : last;
+    return isDeepStrictEqual(browserArguments(path), args) ? path : undefined;
 };
 // A browser command that opens and leaves the page waiting for the person: it records each launch page path it was
 // given, loads none, and exits 0, so a sign-in says it opened the browser and then waits. No real browser opens. Read
