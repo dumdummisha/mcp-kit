@@ -263,14 +263,14 @@ export class WindowsChild extends EventEmitter {
             this.exitCode = code;
         }
         // The exit is told on a later tick, never inside the call that observed it: that call can be a stop whose caller
-        // records its reason once it returns, or a kill right after the launch, whose spawn is queued already. Told apart from
-        // the retirement and the tree's end, a listener that throws is an uncaught exception, as Node reports one, and fails
-        // no waiter's proof.
+        // records its reason once it returns, or a kill right after the launch, whose spawn is queued already. Told apart
+        // from the retirement and the tree's end, a listener that throws is an uncaught exception, as Node reports one, and
+        // fails no waiter's proof.
         process.nextTick(() => this.tellExit());
     }
     // As Node's ChildProcess does at an exit: the writer is destroyed, since nothing reads it any more, and once the exit
-    // listeners have had their turn to attach readers, an output nobody reads is drained so that it can end and close. The
-    // drain and the close follow whatever an exit listener throws.
+    // listeners have had their turn to attach readers, an output nobody reads is drained so that it can end and close.
+    // The drain and the close follow whatever an exit listener throws.
     tellExit() {
         this.stdin?.destroy();
         try {
@@ -366,8 +366,9 @@ export const launchWindows = (launch, timing) => {
 // in directly allows that, or it is in none. Windows then takes the program out of that Job and out of each Job above it
 // that allows breakaway, up to the first that does not (Microsoft, "Nested Jobs"). A Job that allows no breakaway (an
 // environment's, such as a CI runner's; the kit's own allow it) keeps the program: that is the environment's policy,
-// the start goes ahead, and isInJob says so. The identity is read from the process handle the create returned, which
-// pins the pid, before that handle closes; this process keeps no handle to the program. A start that fails after the
+// and the start goes ahead; isInJob says whether the program was in some Job when the start looked, just after
+// creating it. The identity is read from the process handle the create returned, which pins the pid, before that
+// handle closes; this process keeps no handle to the program. A start that fails after the
 // program was created ends it once, through that handle, and says whether its end was proven within graceMs.
 export const launchDetachedWindows = (launch, graceMs) => {
     const api = win32();

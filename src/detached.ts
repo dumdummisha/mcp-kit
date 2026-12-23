@@ -28,8 +28,9 @@ export interface IDetachedProcess {
   readonly identity: IProcessIdentity
   // The program's stdin when it is a pipe, else null.
   readonly stdin: Writable | null
-  // Windows: whether the program is in a Job, one that allowed no breakaway, for the caller to log. POSIX has no Jobs:
-  // false.
+  // Windows: whether the program was in some Job when the start looked, just after creating it, for the caller to log.
+  // An observation at that moment, not its cause: a Job above that allowed no breakaway keeps it in one, and so would a
+  // Job the running program had joined by then. POSIX has no Jobs: false.
   readonly isInJob: boolean
 }
 
