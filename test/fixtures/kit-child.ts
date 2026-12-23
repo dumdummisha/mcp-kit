@@ -2,9 +2,9 @@
 // test/detached.test.ts, test/gated-launch.test.ts and test/process-group.test.ts bundle it with the kit's sources
 // (Koffi kept external, as mcp-kit-build keeps it) and read the one JSON line it writes on stdout.
 //   detached <host script> [after-spawn]: waits for a line on stdin, then (after a regular spawn of its own, which puts
-//     this process in libuv's Job, when asked) starts the host script twice: detached (startDetached) and the ordinary
-//     way (Node's detached spawn); writes both identities and whether the detached one is in a Job, or the refusal; then
-//     stays until stdin ends
+//     this process in libuv's Job, when asked) starts the host script twice: the ordinary way (Node's detached spawn),
+//     then detached (startDetached); writes both identities and whether the detached one is in a Job, and any failure
+//     beside what was started; then stays until stdin ends
 //   gate <script> <marker>: launches the script gated (launchGated), never releases it, and writes its identity; then
 //     stays until it is killed
 //   throwing-exit (Windows): starts an owned tree whose exit listener throws, and ends it through two waiters that
@@ -25,28 +25,45 @@ import { replaceWin32Calls, WAIT_TIMEOUT, win32 } from '../../src/win32.js'
 const [mode = '', script = '', marker = ''] = process.argv.slice(2)
 const say = (event: Record<string, unknown>): void => void process.stdout.write(`${JSON.stringify(event)}\n`)
 
-if (mode === 'detached') {
-  createInterface({ input: process.stdin }).once('line', () => {
+// The detached mode's starts, in order: the regular spawn when asked (its status checked, so a failed one never repeats
+// the plain case), the ordinary host with its identity, and only then the detached host, so a failure never leaves a
+// detached host whose identity goes unwritten. Whatever was started is written beside the failure.
+const startHosts = async (): Promise<Record<string, unknown>> => {
+  const answer: Record<string, unknown> = {}
+
+  try {
     if (marker === 'after-spawn') {
-      spawnSync(process.execPath, ['-e', ''], { windowsHide: true })
+      const regular = spawnSync(process.execPath, ['-e', ''], { windowsHide: true })
+
+      if (regular.status !== 0) {
+        throw new Error(`The regular spawn failed: ${regular.error?.message ?? `status ${String(regular.status)}`}`)
+      }
     }
 
     const ordinary = spawn(process.execPath, [script], { detached: true, stdio: 'ignore', windowsHide: true })
     ordinary.unref()
+    await once(ordinary, 'spawn')
+    answer.ordinary = describeProcess(ordinary.pid ?? 0)
 
-    Promise.all([
-      once(ordinary, 'spawn').then(() => describeProcess(ordinary.pid ?? 0)),
-      startDetached({
-        program: process.execPath,
-        args: [script],
-        cwd: process.cwd(),
-        env: process.env,
-        stdio: ['ignore', 'ignore', 'ignore'],
-      }),
-    ]).then(
-      ([ordinaryIdentity, { identity, isInJob }]) => say({ identity, isInJob, ordinary: ordinaryIdentity }),
-      (error: unknown) => say({ error: error instanceof Error ? error.message : String(error) })
-    )
+    const { identity, isInJob } = await startDetached({
+      program: process.execPath,
+      args: [script],
+      cwd: process.cwd(),
+      env: process.env,
+      stdio: ['ignore', 'ignore', 'ignore'],
+    })
+
+    Object.assign(answer, { identity, isInJob })
+  } catch (error) {
+    answer.error = errorMessage(error)
+  }
+
+  return answer
+}
+
+if (mode === 'detached') {
+  createInterface({ input: process.stdin }).once('line', () => {
+    void startHosts().then(say)
   })
 }
 
