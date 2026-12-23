@@ -459,8 +459,10 @@ const endLeftover = (identity: IProcessIdentity): void => {
 
 // The kit's Win32 calls on the handles of the next tree it creates, counted through the seam: its Job's terminations and
 // closes, its leader's terminations and closes, and any close of the null handle, which only a second retirement of a
-// tree would make.
-const countTreeCalls = (): Readonly<Record<'job' | 'leader', { terminations: number; closes: number }>> & {
+// tree would make. The case's own replacements go in here too, since a later seam replaces an earlier one whole.
+const countTreeCalls = (
+  replacements: (real: IWin32) => Partial<IWin32> = () => ({})
+): Readonly<Record<'job' | 'leader', { terminations: number; closes: number }>> & {
   readonly nullCloses: () => number
 } => {
   const real = win32()
@@ -498,6 +500,7 @@ const countTreeCalls = (): Readonly<Record<'job' | 'leader', { terminations: num
 
         return real.CloseHandle(handle)
       },
+      ...replacements(real),
     })
   )
 
@@ -616,14 +619,12 @@ describe.skipIf(!isWindows)('[process-group] Windows trees', () => {
     // once and records the exit itself, which the gate answers by ending the tree too
     const root = await fixtureRoot()
     const pidFile = join(root, 'pid')
-    const calls = countTreeCalls()
     const real = win32()
     let isHidden = true
-    onTestFinished(
-      replaceWin32Calls({
-        WaitForSingleObject: (handle, ms) => (isHidden ? WAIT_TIMEOUT : real.WaitForSingleObject(handle, ms)),
-      })
-    )
+
+    const calls = countTreeCalls(() => ({
+      WaitForSingleObject: (handle, ms) => (isHidden ? WAIT_TIMEOUT : real.WaitForSingleObject(handle, ms)),
+    }))
 
     const gated = await launchGated(
       {
@@ -687,9 +688,21 @@ describe.skipIf(!isWindows)('[process-group] Windows trees', () => {
   })
 
   it("should retire a tree and answer each waiter on its own when the first waiter's callback throws", async () => {
-    // Arrange
+    // Arrange - the Job reads as holding a process until both waiters have joined its end
     const root = await fixtureRoot()
-    const calls = countTreeCalls()
+    let isAccountingHeld = true
+
+    const calls = countTreeCalls((real) => ({
+      QueryInformationJobObject: (job, infoClass, info, length, returned) => {
+        const isRead = real.QueryInformationJobObject(job, infoClass, info, length, returned)
+
+        if (isAccountingHeld) {
+          Object.assign(info, { ActiveProcesses: 1 })
+        }
+
+        return isRead
+      },
+    }))
 
     const group = ownedGroup({
       ...SLEEPER,
@@ -704,17 +717,22 @@ describe.skipIf(!isWindows)('[process-group] Windows trees', () => {
     let isSecondGone = false
 
     // Act
-    const [first, second] = await Promise.allSettled([
+    const waiting = Promise.allSettled([
       terminateGroup(pid, TEST_GRACE_MS, () => {
         throw new Error('the first waiter failed')
       }),
       terminateGroup(pid, TEST_GRACE_MS, () => (isSecondGone = true)),
     ])
 
+    isAccountingHeld = false
+    const [first, second] = await waiting
+
     const registration = await terminateGroup(pid, TEST_GRACE_MS, () => undefined).then(
       () => 'still registered',
       (error: unknown) => errorMessage(error)
     )
+
+    await group.closed
 
     // Assert
     expect({ first, second, isSecondGone, registration, job: calls.job, leader: calls.leader }).toStrictEqual({

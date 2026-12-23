@@ -229,8 +229,9 @@ export class WindowsChild extends EventEmitter {
         return isRead ? (accounting.ActiveProcesses ?? null) : null;
     }
     // Retires the registration: the map forgets this tree first, so nothing looked up from here on reaches a handle being
-    // closed; the Job's handle closes, ending anything left in it; an exit not yet polled is recorded (an empty Job means
-    // the leader has exited); and the leader's handle closes once its exit is recorded, even when an exit listener throws.
+    // closed; the Job's handle closes, ending anything left in it; an exit the leader's handle already shows and the
+    // watch has not polled yet is recorded; and the leader's handle closes once its exit is recorded (here, or later by
+    // the watch), even when an exit listener throws.
     retire() {
         this.isRetired = true;
         if (ownedTrees.get(this.pid) === this) {
