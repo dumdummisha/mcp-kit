@@ -14,7 +14,7 @@ import { closeSync, openSync } from 'node:fs';
 import { Socket } from 'node:net';
 import { ToolError } from './errors.js';
 import { FORCED_EXIT_CODE } from './windows-identity.js';
-import { CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, DUPLICATE_SAME_ACCESS, ERROR_INSUFFICIENT_BUFFER, EXTENDED_STARTUPINFO_PRESENT, fileTimeText, JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES, SW_HIDE, UV_NONBLOCK_PIPE, WAIT_OBJECT_0, Win32Error, win32, } from './win32.js';
+import { CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, DUPLICATE_SAME_ACCESS, ERROR_INSUFFICIENT_BUFFER, errnoOf, EXTENDED_STARTUPINFO_PRESENT, fileTimeText, JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES, SW_HIDE, UV_NONBLOCK_PIPE, WAIT_OBJECT_0, Win32Error, win32, } from './win32.js';
 // The variables libuv adds from the parent when a child's environment lacks them, as Node's spawn does on Windows
 // (libuv 1.52.1, src/win/process.c, required_vars).
 const REQUIRED_VARIABLES = [
@@ -33,7 +33,7 @@ const REQUIRED_VARIABLES = [
 // CreateProcessW takes a command line of at most 32,767 characters, its terminating NUL included (Microsoft's
 // CreateProcessW documentation, lpCommandLine).
 const MAX_COMMAND_LINE_CHARS = 32_767;
-// A HANDLE in an attribute value is pointer-sized: 8 bytes on x64, the one architecture supported (R7).
+// A HANDLE in an attribute value is pointer-sized: 8 bytes on x64, the one architecture the kit supports on Windows.
 const HANDLE_BYTES = 8;
 const watched = new Set();
 let poller;
@@ -142,7 +142,8 @@ const closedOf = (stream) => stream.closed || stream.destroyed
     ? Promise.resolve()
     : new Promise((resolve) => stream.once('close', () => resolve()));
 // Starts the program suspended inside a new Job. The caller resumes it. Throws a ToolError for arguments Windows cannot
-// carry, a Win32Error when Windows refuses, and leaves nothing behind either way.
+// carry, Node's kind of spawn error when Windows refuses to start the program, a Win32Error when another call fails,
+// and leaves nothing behind either way.
 // Live programs are checked for their exit every pollMs (the caller's poll; the kit passes GROUP_POLL_MS).
 export const launchWindows = (launch, pollMs) => {
     const api = win32();
@@ -295,13 +296,25 @@ const createSuspended = (api, launch, commandLine, environment, job, slots) => {
             lpAttributeList: list,
         }, info) !== 0;
         if (!isCreated || info.hProcess === undefined || info.hThread === undefined || info.dwProcessId === undefined) {
-            throw new Win32Error(`CreateProcessW(${launch.program})`, api.GetLastError());
+            throw spawnError(launch, api.GetLastError());
         }
         return { hProcess: info.hProcess, hThread: info.hThread, dwProcessId: info.dwProcessId, dwThreadId: 0 };
     }
     finally {
         api.DeleteProcThreadAttributeList(list);
     }
+};
+// A start Windows refused, reported as Node's spawn reports one: `spawn <program> <code>`, with the errno libuv gives
+// the same Windows error, so a missing working folder (ERROR_DIRECTORY) reads ENOENT, as from spawn.
+const spawnError = (launch, windowsCode) => {
+    const { errno, code } = errnoOf(windowsCode);
+    return Object.assign(new Error(`spawn ${launch.program} ${code}`), {
+        errno,
+        code,
+        syscall: `spawn ${launch.program}`,
+        path: launch.program,
+        spawnargs: [...launch.args],
+    });
 };
 // The command line as the C runtime's argument parser reads it back into the same argv (Microsoft, "Parsing C
 // command-line arguments"): an argument with a space, tab, newline, vertical tab or quote, or an empty one, is quoted;

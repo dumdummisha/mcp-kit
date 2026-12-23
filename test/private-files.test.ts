@@ -34,9 +34,12 @@ const stateFile = async (name = 'secret'): Promise<string> => {
 
 const modeOf = async (path: string): Promise<number> => (await stat(path)).mode & 0o777
 
-// Windows keeps no POSIX modes and the kit reads no permissions there (the owner's ruling: no hardening against other
-// accounts on the same PC), so the tests of modes and of refusals for permissions run on POSIX only.
+// Windows keeps no POSIX modes and the kit reads no permissions there (it does not guard against other accounts on the
+// same PC), so the tests of modes and of refusals for permissions run on POSIX only.
 const isWindows = process.platform === 'win32'
+
+// A text as a regular expression matching it literally; a Windows path's backslashes would read as escapes.
+const literally = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
 
 describe('[private-files] Private state files', () => {
   it("should name the server's state folder in the home folder", () => {
@@ -230,7 +233,7 @@ describe('[private-files] Private state files', () => {
     await expect(reading).rejects.toThrow(UnsafePrivateFileError)
     await expect(reading).rejects.toMatchObject({ refused })
     await expect(reading).rejects.toThrow(`${refused.path} ${problem}`)
-    await expect(reading).rejects.toThrow(new RegExp(`\\. Remove the ${kind} ${refused.path}\\.$`, 'u'))
+    await expect(reading).rejects.toThrow(new RegExp(`\\. Remove the ${kind} ${literally(refused.path)}\\.$`, 'u'))
   })
 
   it.runIf(process.platform === 'darwin')('should refuse a file an access control list opens to others', async () => {
@@ -291,6 +294,6 @@ describe('[private-files] ensurePrivateDirectory', () => {
     await expect(ensuring).rejects.toThrow(UnsafePrivateFileError)
     await expect(ensuring).rejects.toMatchObject({ refused: { path: directory, kind: 'directory' } })
     await expect(ensuring).rejects.toThrow(`${directory} ${problem}`)
-    await expect(ensuring).rejects.toThrow(new RegExp(`\\. Remove the directory ${directory}\\.$`, 'u'))
+    await expect(ensuring).rejects.toThrow(new RegExp(`\\. Remove the directory ${literally(directory)}\\.$`, 'u'))
   })
 })

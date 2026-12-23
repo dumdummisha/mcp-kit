@@ -6,14 +6,15 @@ import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { errorMessage, hasErrorCode, ToolError } from './errors.js';
+import { renameReplacing } from './windows-files.js';
 export const PRIVATE_DIRECTORY_MODE = 0o700;
 export const PRIVATE_FILE_MODE = 0o600;
 // Permission bits that give the group or other accounts any access.
 const SHARED_PERMISSIONS = 0o077;
 // 8 random bytes name a temporary file no other writer picks by chance.
 const TEMPORARY_NAME_BYTES = 8;
-// On Windows nothing reads a file's owner, permissions or access list (the owner's ruling: no hardening against other
-// accounts on the same PC); state stays under the user's profile folder, which Windows closes to other standard
+// On Windows nothing reads a file's owner, permissions or access list: the kit does not guard there against other
+// accounts on the same PC; state stays under the user's profile folder, which Windows closes to other standard
 // accounts by default. The kind checks (a link or another kind of object in place of a private file) hold everywhere.
 const isWindows = process.platform === 'win32';
 // A server keeps its state and credentials in ~/.<server name>/, readable by the user only.
@@ -57,7 +58,7 @@ export const writePrivateFile = async (path, content, options) => {
     const temporary = await writeTemporary(path, content, options);
     try {
         const replaced = await unsafeExisting(path, options);
-        await step(`Replacing the file ${path}`, () => rename(temporary, path));
+        await step(`Replacing the file ${path}`, () => replaceByRename(temporary, path));
         return replaced;
     }
     catch (error) {
@@ -158,6 +159,9 @@ const writeTemporary = (path, content, options) => ensureDirectoryThen(path, opt
     }
     return temporary;
 });
+// Renames `from` over `to`, as rename(2): on Windows with POSIX semantics, so a reader in another process holding the
+// replaced file open does not make the write fail (windows-files.ts).
+const replaceByRename = (from, to) => isWindows ? Promise.resolve().then(() => renameReplacing(from, to)) : rename(from, to);
 const readFileIn = async (path, options) => {
     let handle;
     try {

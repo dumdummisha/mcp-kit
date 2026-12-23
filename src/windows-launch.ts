@@ -22,6 +22,7 @@ import {
   CREATE_UNICODE_ENVIRONMENT,
   DUPLICATE_SAME_ACCESS,
   ERROR_INSUFFICIENT_BUFFER,
+  errnoOf,
   EXTENDED_STARTUPINFO_PRESENT,
   fileTimeText,
   type IFileTime,
@@ -73,7 +74,7 @@ const REQUIRED_VARIABLES = [
 // CreateProcessW documentation, lpCommandLine).
 const MAX_COMMAND_LINE_CHARS = 32_767
 
-// A HANDLE in an attribute value is pointer-sized: 8 bytes on x64, the one architecture supported (R7).
+// A HANDLE in an attribute value is pointer-sized: 8 bytes on x64, the one architecture the kit supports on Windows.
 const HANDLE_BYTES = 8
 
 const watched = new Set<WindowsChild>()
@@ -221,7 +222,8 @@ const closedOf = (stream: Readable): Promise<void> =>
     : new Promise((resolve) => stream.once('close', () => resolve()))
 
 // Starts the program suspended inside a new Job. The caller resumes it. Throws a ToolError for arguments Windows cannot
-// carry, a Win32Error when Windows refuses, and leaves nothing behind either way.
+// carry, Node's kind of spawn error when Windows refuses to start the program, a Win32Error when another call fails,
+// and leaves nothing behind either way.
 // Live programs are checked for their exit every pollMs (the caller's poll; the kit passes GROUP_POLL_MS).
 export const launchWindows = (launch: IWindowsLaunch, pollMs: number): WindowsChild => {
   const api = win32()
@@ -443,13 +445,27 @@ const createSuspended = (
       ) !== 0
 
     if (!isCreated || info.hProcess === undefined || info.hThread === undefined || info.dwProcessId === undefined) {
-      throw new Win32Error(`CreateProcessW(${launch.program})`, api.GetLastError())
+      throw spawnError(launch, api.GetLastError())
     }
 
     return { hProcess: info.hProcess, hThread: info.hThread, dwProcessId: info.dwProcessId, dwThreadId: 0 }
   } finally {
     api.DeleteProcThreadAttributeList(list)
   }
+}
+
+// A start Windows refused, reported as Node's spawn reports one: `spawn <program> <code>`, with the errno libuv gives
+// the same Windows error, so a missing working folder (ERROR_DIRECTORY) reads ENOENT, as from spawn.
+const spawnError = (launch: IWindowsLaunch, windowsCode: number): NodeJS.ErrnoException => {
+  const { errno, code } = errnoOf(windowsCode)
+
+  return Object.assign(new Error(`spawn ${launch.program} ${code}`), {
+    errno,
+    code,
+    syscall: `spawn ${launch.program}`,
+    path: launch.program,
+    spawnargs: [...launch.args],
+  })
 }
 
 // The command line as the C runtime's argument parser reads it back into the same argv (Microsoft, "Parsing C

@@ -1,5 +1,14 @@
+// The Win32 calls the kit makes, through Koffi. Koffi is imported with this module on Windows only, so macOS and Linux
+// never load it, and a missing or broken native file fails a server at its start on Windows, not at its first Win32
+// call. The import is a plain dynamic import a bundler can see and keep external (mcp-kit-build ships Koffi beside
+// the bundle). The calls are declared on first use. Handles are carried as plain numbers (intptr_t): kernel handle
+// values are small, and the pseudo-handle of the current process is -1. Every type is anonymous: Koffi keeps named
+// types for the life of the process, and a second copy of this module (another test file in the same worker) would
+// collide with the first one's names.
+import { getSystemErrorName } from 'node:util';
 const loaded = process.platform === 'win32' ? await import('koffi') : undefined;
-// Win32 constants, from the Windows SDK headers (winnt.h, winbase.h, processthreadsapi.h, tlhelp32.h, winerror.h).
+// Win32 constants, from the Windows SDK headers (winnt.h, winbase.h, fileapi.h, processthreadsapi.h, tlhelp32.h,
+// winerror.h, minwinbase.h).
 export const ERROR_ACCESS_DENIED = 5;
 export const ERROR_INVALID_PARAMETER = 87;
 export const ERROR_INSUFFICIENT_BUFFER = 122;
@@ -24,6 +33,15 @@ export const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000;
 export const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1;
 export const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9;
 export const PROCESS_BASIC_INFORMATION_CLASS = 0;
+export const DELETE = 0x0001_0000;
+export const FILE_SHARE_READ = 0x1;
+export const FILE_SHARE_WRITE = 0x2;
+export const FILE_SHARE_DELETE = 0x4;
+export const OPEN_EXISTING = 3;
+export const FILE_FLAG_OPEN_REPARSE_POINT = 0x0020_0000;
+export const FILE_RENAME_INFO_EX_CLASS = 22;
+export const FILE_RENAME_FLAG_REPLACE_IF_EXISTS = 0x1;
+export const FILE_RENAME_FLAG_POSIX_SEMANTICS = 0x2;
 // libuv's flag for the overlapped end of a pipe pair (uv.h, UV_NONBLOCK_PIPE).
 export const UV_NONBLOCK_PIPE = 0x40;
 let bound;
@@ -180,6 +198,8 @@ const bind = (koffi) => {
             koffi.pointer(startupInfoEx),
             out(processInformation),
         ]),
+        CreateFileW: k('CreateFileW', handle, ['str16', dword, dword, pointer, dword, dword, handle]),
+        SetFileInformationByHandle: k('SetFileInformationByHandle', bool, [handle, 'int', pointer, dword]),
         NtQueryInformationProcess: ntdll.func('__stdcall', 'NtQueryInformationProcess', 'int32_t', [
             handle,
             'int',
@@ -189,6 +209,7 @@ const bind = (koffi) => {
         ]),
         uv_pipe: runtime.func('uv_pipe', 'int', [pointer, 'int', 'int']),
         uv_get_osfhandle: runtime.func('uv_get_osfhandle', handle, ['int']),
+        uv_translate_sys_error: runtime.func('uv_translate_sys_error', 'int', ['int']),
         sizes: {
             extendedLimit: koffi.sizeof(extendedLimit),
             accounting: koffi.sizeof(accounting),
@@ -200,6 +221,11 @@ const bind = (koffi) => {
 };
 // A FILETIME as the full 64-bit count of 100 ns intervals since 1601, in decimal text.
 export const fileTimeText = ({ dwLowDateTime, dwHighDateTime }) => ((BigInt(dwHighDateTime) << 32n) | BigInt(dwLowDateTime)).toString();
+// The errno and code Node reports for a Windows error code: libuv's translation, which Node's own calls use.
+export const errnoOf = (windowsCode) => {
+    const errno = win32().uv_translate_sys_error(windowsCode);
+    return { errno, code: getSystemErrorName(errno) };
+};
 // A Win32 failure, with the call that failed and its GetLastError code.
 export class Win32Error extends Error {
     call;

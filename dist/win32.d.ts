@@ -22,6 +22,15 @@ export declare const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 8192;
 export declare const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1;
 export declare const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9;
 export declare const PROCESS_BASIC_INFORMATION_CLASS = 0;
+export declare const DELETE = 65536;
+export declare const FILE_SHARE_READ = 1;
+export declare const FILE_SHARE_WRITE = 2;
+export declare const FILE_SHARE_DELETE = 4;
+export declare const OPEN_EXISTING = 3;
+export declare const FILE_FLAG_OPEN_REPARSE_POINT = 2097152;
+export declare const FILE_RENAME_INFO_EX_CLASS = 22;
+export declare const FILE_RENAME_FLAG_REPLACE_IF_EXISTS = 1;
+export declare const FILE_RENAME_FLAG_POSIX_SEMANTICS = 2;
 export declare const UV_NONBLOCK_PIPE = 64;
 export interface IFileTime {
     dwLowDateTime: number;
@@ -78,8 +87,11 @@ export interface IWin32 {
     readonly DeleteProcThreadAttributeList: (list: Buffer) => void;
     readonly CreateProcessW: (application: string, commandLine: Buffer, processAttributes: null, threadAttributes: null, inherit: number, flags: number, environment: Buffer, directory: string, startup: IStartupInfoEx, information: object) => number;
     readonly NtQueryInformationProcess: (process: number, infoClass: number, info: object, length: number, returned: null) => number;
+    readonly CreateFileW: (path: string, access: number, share: number, attributes: null, disposition: number, flags: number, template: number) => number;
+    readonly SetFileInformationByHandle: (file: number, infoClass: number, info: Buffer, length: number) => number;
     readonly uv_pipe: (fds: Int32Array, readFlags: number, writeFlags: number) => number;
     readonly uv_get_osfhandle: (fd: number) => number;
+    readonly uv_translate_sys_error: (code: number) => number;
     readonly sizes: {
         readonly extendedLimit: number;
         readonly accounting: number;
@@ -90,6 +102,10 @@ export interface IWin32 {
 }
 export declare const win32: () => IWin32;
 export declare const fileTimeText: ({ dwLowDateTime, dwHighDateTime }: IFileTime) => string;
+export declare const errnoOf: (windowsCode: number) => {
+    readonly errno: number;
+    readonly code: string;
+};
 export declare class Win32Error extends Error {
     readonly call: string;
     readonly code: number;
