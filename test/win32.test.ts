@@ -87,18 +87,20 @@ describe.skipIf(process.platform !== 'win32')('[win32] Bindings', () => {
     // Arrange
     const api = win32()
     const fds = new Int32Array(2)
+    const buffer = Buffer.alloc(4)
 
-    // Act
+    // Act - the pair is the test's to use and close only once the call succeeded: until then the array holds zeros,
+    // and descriptor 0 is this process's stdin
     const status = api.uv_pipe(fds, 0, 0)
+    expect(status).toBe(0)
+
     const [readFd = -1, writeFd = -1] = fds
 
     try {
       writeSync(writeFd, 'ping')
-      const buffer = Buffer.alloc(4)
       readSync(readFd, buffer)
 
       // Assert
-      expect(status).toBe(0)
       expect(api.uv_get_osfhandle(readFd)).toBeGreaterThan(0)
       expect(buffer.toString()).toBe('ping')
     } finally {
