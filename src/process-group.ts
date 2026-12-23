@@ -373,11 +373,7 @@ const startWindowsTree = ({
     // The program never ran: its tree is ended, and the failure is the start's.
     const ended = child
     ended.on('error', (watchError: unknown) => logger.warn(errorMessage(watchError)))
-    void ended.endTree().then((isGone) => {
-      if (!isGone) {
-        logger.warn(`The tree of ${program} (pid ${ended.pid}) that could not be resumed was not proven gone.`)
-      }
-    })
+    void ended
 
     return failedChild(program, error)
   }
