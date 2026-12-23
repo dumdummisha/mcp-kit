@@ -79,28 +79,41 @@ const launchGatedPosix = async (
     ...HEADLESS_SPAWN,
   })
 
-  const gate = child.stdio[RELEASE_FD] as Writable
-  // The shell ends without running the program when the gate closes unreleased; its exit reports that.
-  gate.on('error', () => undefined)
+  // Observed before anything else is touched: a spawn that fails (EMFILE, ENFILE) fills in no stdio and reports its
+  // error on the next tick, which these take; the launch then rejects with that error, and there is no process to end.
   const exited = once(child, 'exit').then(() => undefined)
   exited.catch(() => undefined)
-  let isAborted = false
+  await once(child, 'spawn')
+  let aborting: Promise<void> | undefined
   let isReleased = false
 
-  const abort = async (): Promise<void> => {
-    isAborted = true
+  // Ends the gate once, however many callers ask: one SIGKILL, then a wait for its exit within the grace.
+  const abort = (): Promise<void> => {
+    aborting ??= (async () => {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL')
+      }
 
-    if (child.exitCode === null && child.signalCode === null) {
-      child.kill('SIGKILL')
-    }
+      if (!(await within(exited, KILL_GRACE_MS))) {
+        throw new ToolError(
+          `The gated program (pid ${String(child.pid)}) did not exit after SIGKILL.`,
+          'INTERNAL_ERROR'
+        )
+      }
+    })()
 
-    if (!(await within(exited, KILL_GRACE_MS))) {
-      throw new ToolError(`The gated program (pid ${String(child.pid)}) did not exit after SIGKILL.`, 'INTERNAL_ERROR')
-    }
+    return aborting
   }
 
   try {
-    await once(child, 'spawn')
+    const gate = child.stdio[RELEASE_FD] as Writable | null | undefined
+
+    if (gate === null || gate === undefined) {
+      throw new Error('The gate was started without its release pipe.')
+    }
+
+    // The shell ends without running the program when the gate closes unreleased; its exit reports that.
+    gate.on('error', () => undefined)
     const identity = await readIdentity(child.pid, signal)
 
     if (signal.aborted) {
@@ -114,7 +127,7 @@ const launchGatedPosix = async (
       stdout: child.stdout,
       stderr: child.stderr,
       release: () => {
-        if (isAborted) {
+        if (aborting !== undefined) {
           throw new Error('The gated program was aborted; it can no longer be released.')
         }
 

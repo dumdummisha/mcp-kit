@@ -2,8 +2,8 @@
 // and exits at the end of stdin. The control is the same program started ungated: the time it needs to record its
 // marker is the time a released program would have needed, so a gated marker still absent by then shows the program did
 // not run.
-import { spawn } from 'node:child_process'
-import { once } from 'node:events'
+import { type ChildProcess, spawn } from 'node:child_process'
+import { EventEmitter, once } from 'node:events'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -12,7 +12,7 @@ import { type Readable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 
 import { build } from 'esbuild'
-import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { hasErrorCode, type ToolError } from '../src/errors.js'
 import { sleep } from '../src/format.js'
@@ -20,6 +20,12 @@ import { type IGatedProcess, launchGated } from '../src/gated-launch.js'
 import { GROUP_POLL_MS, KILL_GRACE_MS, within } from '../src/process-group.js'
 import { endProcess, type IProcessIdentity, probeProcess, readProcessIdentity } from '../src/process-identity.js'
 import { replaceWin32Calls, SYNCHRONIZE, WAIT_OBJECT_0, win32 } from '../src/win32.js'
+
+vi.mock('node:child_process', async (importOriginal) => {
+  const childProcess = await importOriginal<typeof import('node:child_process')>()
+
+  return { ...childProcess, spawn: vi.fn(childProcess.spawn) }
+})
 
 const isWindows = process.platform === 'win32'
 
@@ -227,6 +233,51 @@ describe('[gated-launch] launchGated', () => {
 
     expect(() => gated.release()).toThrow('aborted')
   })
+
+  it.skipIf(isWindows)('should send one SIGKILL however many aborts are asked for before the exit', async () => {
+    // Arrange
+    const context = await fixture()
+    const gated = await launch(context, join(context.root, 'gated'))
+    const kill = vi.spyOn(gated.child, 'kill')
+
+    // Act
+    await Promise.all([gated.abort(), gated.abort()])
+
+    // Assert
+    expect(kill.mock.calls).toStrictEqual([['SIGKILL']])
+  })
+
+  it.skipIf(isWindows)(
+    'should reject the launch with the error of a spawn that fails, its stdio never filled in',
+    async () => {
+      // Arrange - as Node reports EMFILE: no stdio, no pid, the error on the next tick
+      const failure = Object.assign(new Error('spawn /bin/sh EMFILE'), { code: 'EMFILE' })
+
+      const child = Object.assign(new EventEmitter(), {
+        stdio: [],
+        pid: undefined,
+        exitCode: null,
+        signalCode: null,
+        kill: vi.fn(() => false),
+      })
+
+      vi.mocked(spawn).mockImplementationOnce(() => {
+        process.nextTick(() => child.emit('error', failure))
+
+        return child as unknown as ChildProcess
+      })
+
+      // Act
+      const launching = launchGated(
+        { program: process.execPath, args: [], cwd: tmpdir(), env: process.env },
+        new AbortController().signal
+      )
+
+      // Assert
+      await expect(launching).rejects.toBe(failure)
+      expect(child.kill.mock.calls).toStrictEqual([])
+    }
+  )
 
   it('should start nothing for a signal aborted before the launch', async () => {
     // Arrange
