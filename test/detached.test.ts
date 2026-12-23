@@ -4,6 +4,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createInterface } from 'node:readline'
 import { type Readable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 
@@ -118,11 +119,18 @@ interface IStarted {
   readonly error?: string
 }
 
-// The first JSON line the kit child writes.
-const answerOf = async (stdout: Readable): Promise<IStarted> => {
-  const [chunk] = (await once(stdout, 'data')) as [Buffer]
+// The one JSON line the kit child writes, read whole before it is parsed, so a reply split across reads still reaches
+// ownStarted; fails when the child's output closes without one.
+const answerOf = async (child: { stdout: Readable } & NodeJS.EventEmitter): Promise<IStarted> => {
+  const line = once(createInterface({ input: child.stdout }), 'line') as Promise<[string]>
 
-  return JSON.parse(chunk.toString()) as IStarted
+  const closed = once(child, 'close').then((): never => {
+    throw new Error('The kit child closed its output without an answer.')
+  })
+
+  const [text] = await Promise.race([line, closed])
+
+  return JSON.parse(text) as IStarted
 }
 
 // Takes ownership of every host the kit child started, before anything is asserted, and gives the detached one's
@@ -242,7 +250,7 @@ const startFromJob = async (
     throw new Error(`The starter could not be put in the test's Job: Windows error ${assignError}`)
   }
 
-  const answer = answerOf(starter.stdout)
+  const answer = answerOf(starter)
   starter.stdin.write('go\n')
   const started = await answer
 
@@ -465,7 +473,7 @@ describe.skipIf(!isWindows)('[detached] Windows Jobs', () => {
       await group.closed
     })
 
-    const answer = answerOf(group.child.stdout as Readable)
+    const answer = answerOf(group.child as { stdout: Readable } & NodeJS.EventEmitter)
     group.child.stdin?.write('go\n')
     const started = await answer
     const identity = ownStarted(started)
