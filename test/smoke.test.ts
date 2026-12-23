@@ -15,7 +15,7 @@ import {
   stat,
   writeFile,
 } from 'node:fs/promises'
-import { delimiter, join } from 'node:path'
+import { delimiter, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { STDIO_DEFAULT_MAX_BUFFER_SIZE } from '@modelcontextprotocol/server'
@@ -145,7 +145,7 @@ const recordingOpener = async (bin: string, opened: string): Promise<Record<stri
   }
 
   const preload = join(bin, 'record-open.cjs')
-  const record = 'JSON.stringify({ handler: basename(process.argv[1]), url: process.argv[2] })'
+  const record = 'JSON.stringify({ cwd: process.cwd(), argv: process.argv.slice(1) })'
 
   const script = [
     "const { basename } = require('node:path')",
@@ -384,8 +384,8 @@ describe('built package over stdio, from a staged copy of dist/, skills/, comman
     }
 
     const recorded = await readFile(opened, 'utf8')
-    const windowsOpen = isWindows ? (JSON.parse(recorded) as { handler: string; url: string }) : null
-    const page = windowsOpen === null ? recorded : fileURLToPath(windowsOpen.url)
+    const windowsOpen = isWindows ? (JSON.parse(recorded) as { cwd: string; argv: string[] }) : null
+    const page = windowsOpen === null ? recorded : fileURLToPath(windowsOpen.argv[1] ?? '')
     await submitSecretPage(await readFile(page, 'utf8'), 'key-1234')
     const attemptId = login.attempt.attemptId
     let status = await client.callTool({ name: 'fixture_auth_status', arguments: { attemptId } })
@@ -424,9 +424,13 @@ describe('built package over stdio, from a staged copy of dist/, skills/, comman
 
     expect(firstText(after)).toBe('{"length":8}')
 
-    // Windows: the shell's URL handler, and the page as the file URL Node's own encoder gives for its path, apart
+    // Windows: exactly two arguments, the shell's URL handler (which Node resolved against the folder the opener ran
+    // in) and the page as the file URL Node's own encoder gives for its path
     if (windowsOpen !== null) {
-      expect(windowsOpen).toStrictEqual({ handler: 'url.dll,FileProtocolHandler', url: pathToFileURL(page).href })
+      expect(windowsOpen.argv).toStrictEqual([
+        resolve(windowsOpen.cwd, 'url.dll,FileProtocolHandler'),
+        pathToFileURL(page).href,
+      ])
     }
   })
 })
