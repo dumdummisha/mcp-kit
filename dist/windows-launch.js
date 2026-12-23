@@ -79,12 +79,12 @@ export class WindowsChild extends EventEmitter {
     timing;
     // Taken at creation, so a stream that closes before anyone looks is still seen closing.
     outputsClosed;
-    goneListeners = [];
-    ending;
+    // The tree's one end, with its one termination, which kill() shares. Published before any callback can run, so a
+    // call the end makes re-enter (an exit listener) joins it instead of starting a second.
+    end;
     isForced = false;
     hasExited = false;
     isWatchFailed = false;
-    isProvenGone = false;
     isRetired = false;
     constructor(info, job, start, spawnfile, streams, timing) {
         super();
@@ -124,28 +124,30 @@ export class WindowsChild extends EventEmitter {
                     : `ResumeThread found the suspend count ${previous}, not ${CREATED_SUSPEND_COUNT}.`));
         }
     }
-    // Ends the leader, if it still runs, and every other member of the tree at once. The signal is ignored: Windows has no
-    // polite stop for an arbitrary console tree. True when the leader or the Job was told to end.
+    // Ends the leader, if it still runs, and every other member of the tree at once, by starting the tree's one end or
+    // joining it. The signal is ignored: Windows has no polite stop for an arbitrary console tree. True when that end's
+    // termination told the leader or the Job to end.
     kill(_signal) {
-        const { isLeaderEnded, jobError } = this.terminate();
-        return isLeaderEnded || (this.jobHandle !== 0 && jobError === null);
+        const { isLeaderEnded, jobError } = (this.end ?? this.startEnd()).termination;
+        return isLeaderEnded || jobError === null;
     }
-    // Ends the tree and waits up to the grace for its Job to hold no process: once per tree, so every stop, the exit
-    // handler and a direct terminateGroup join the same end. Resolves true once the Job was seen empty, calling onGone at
-    // that observation (at once for a caller that comes later). Resolves false when that was not proven: the accounting
-    // could not be read, or members were left after the grace. Either way the registration retires and the Job's handle
-    // closes, which ends anything still in it (kill on close), so a failed stop never keeps a tree alive.
+    // Ends the tree and waits up to the grace for its Job to hold no process: once per tree, so every stop, kill(), the
+    // exit handler and a direct terminateGroup join the same end. Resolves true once the Job was seen empty, false when
+    // that was not proven: the accounting could not be read, or members were left after the grace. Either way the
+    // registration retires and the Job's handle closes, which ends anything still in it (kill on close), so a failed stop
+    // never keeps a tree alive. onGone runs for this caller alone once the end is proven: one that throws rejects this
+    // caller's promise, never the end or another caller's.
     endTree(onGone) {
-        if (onGone !== undefined) {
-            if (this.isProvenGone) {
+        const ending = (this.end ?? this.startEnd()).promise;
+        if (onGone === undefined) {
+            return ending;
+        }
+        return ending.then((isGone) => {
+            if (isGone) {
                 onGone();
             }
-            else {
-                this.goneListeners.push(onGone);
-            }
-        }
-        this.ending ??= this.runEnd();
-        return this.ending;
+            return isGone;
+        });
     }
     // Called by the poller: true once the child no longer needs watching (its exit is recorded, or it could not be
     // observed, which ends the tree and becomes its error).
@@ -170,30 +172,41 @@ export class WindowsChild extends EventEmitter {
         this.recordExit(code[0] ?? null);
         return true;
     }
-    async runEnd() {
-        const api = win32();
-        const { jobError } = this.terminate();
-        const deadline = performance.now() + this.timing.graceMs;
-        let active = this.activeProcesses();
-        while (active !== 0 && active !== null && performance.now() < deadline) {
-            await sleep(this.timing.pollMs);
-            active = this.activeProcesses();
-        }
-        if (active === 0) {
-            this.isProvenGone = true;
-            for (const onGone of this.goneListeners.splice(0)) {
-                onGone();
+    // Terminates the tree once (no callback runs meanwhile), publishes the end, and only then runs the rest of it. A
+    // rejection is its awaiters' to see; kill() awaits none.
+    startEnd() {
+        const termination = this.terminate();
+        let settle = (_ended) => undefined;
+        const promise = new Promise((resolve) => {
+            settle = resolve;
+        });
+        promise.catch(() => undefined);
+        const end = { promise, termination };
+        this.end = end;
+        settle(this.runEnd(termination));
+        return end;
+    }
+    async runEnd({ jobError }) {
+        try {
+            const api = win32();
+            const deadline = performance.now() + this.timing.graceMs;
+            let active = this.activeProcesses();
+            while (active !== 0 && active !== null && performance.now() < deadline) {
+                await sleep(this.timing.pollMs);
+                active = this.activeProcesses();
             }
+            if (active !== 0) {
+                this.endProblem =
+                    active === null
+                        ? `its accounting could not be read (QueryInformationJobObject failed with Windows error ${api.GetLastError()})`
+                        : `${active} of its processes were left after ${this.timing.graceMs} ms` +
+                            (jobError === null ? '' : ` (TerminateJobObject failed with Windows error ${jobError})`);
+            }
+            return active === 0;
         }
-        else {
-            this.endProblem =
-                active === null
-                    ? `its accounting could not be read (QueryInformationJobObject failed with Windows error ${api.GetLastError()})`
-                    : `${active} of its processes were left after ${this.timing.graceMs} ms` +
-                        (jobError === null ? '' : ` (TerminateJobObject failed with Windows error ${jobError})`);
+        finally {
+            this.retire();
         }
-        this.retire();
-        return active === 0;
     }
     // Terminates the leader while it still runs, then the Job. The Windows error of a failed Job termination, or null.
     terminate() {
@@ -214,17 +227,23 @@ export class WindowsChild extends EventEmitter {
         const isRead = api.QueryInformationJobObject(this.jobHandle, JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION, accounting, api.sizes.accounting, null) !== 0;
         return isRead ? (accounting.ActiveProcesses ?? null) : null;
     }
-    // Retires the registration: an exit not yet polled is recorded now (an empty Job means the leader has exited), the
-    // Job's handle closes, the map forgets this tree, and the leader's handle closes once its exit is recorded.
+    // Retires the registration: the map forgets this tree first, so nothing looked up from here on reaches a handle being
+    // closed; the Job's handle closes, ending anything left in it; an exit not yet polled is recorded (an empty Job means
+    // the leader has exited); and the leader's handle closes once its exit is recorded, even when an exit listener throws.
     retire() {
         this.isRetired = true;
-        this.checkExit();
-        win32().CloseHandle(this.jobHandle);
-        this.jobHandle = 0;
         if (ownedTrees.get(this.pid) === this) {
             ownedTrees.delete(this.pid);
         }
-        this.closeProcessIfDone();
+        const job = this.jobHandle;
+        this.jobHandle = 0;
+        try {
+            win32().CloseHandle(job);
+            this.checkExit();
+        }
+        finally {
+            this.closeProcessIfDone();
+        }
     }
     recordExit(code) {
         const api = win32();

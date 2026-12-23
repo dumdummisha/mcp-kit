@@ -31,12 +31,10 @@ export declare class WindowsChild extends EventEmitter {
     private jobHandle;
     private readonly timing;
     private readonly outputsClosed;
-    private readonly goneListeners;
-    private ending;
+    private end;
     private isForced;
     private hasExited;
     private isWatchFailed;
-    private isProvenGone;
     private isRetired;
     constructor(info: IProcessInformation, job: number, start: string, spawnfile: string, streams: {
         stdin: Writable | null;
@@ -48,6 +46,7 @@ export declare class WindowsChild extends EventEmitter {
     kill(_signal?: NodeJS.Signals): boolean;
     endTree(onGone?: () => void): Promise<boolean>;
     checkExit(): boolean;
+    private startEnd;
     private runEnd;
     private terminate;
     private activeProcesses;

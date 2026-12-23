@@ -157,13 +157,22 @@ const launchGatedWindows = async (
 
   // Ends the Job once: at an abort, or once the program has exited, so nothing it started outlives it; then waits, within
   // the grace, for the exit to be recorded and the pipes to close, and destroys a pipe a process outside the tree held.
+  // The join is published before the tree's end starts, since that end can emit the exit this listens for.
   const endTree = (): Promise<void> => {
-    ending ??= (async () => {
-      const isGone = await child.endTree()
-      await confirmGroupEnded({ child, exited, streamsClosed }, isGone, KILL_GRACE_MS)
-    })()
+    if (ending !== undefined) {
+      return ending
+    }
 
-    return ending
+    let settle = (_ended: Promise<void>): void => undefined
+
+    const joined = new Promise<void>((resolve) => {
+      settle = resolve
+    })
+
+    ending = joined
+    settle(child.endTree().then((isGone) => confirmGroupEnded({ child, exited, streamsClosed }, isGone, KILL_GRACE_MS)))
+
+    return joined
   }
 
   const abort = (): Promise<void> => {

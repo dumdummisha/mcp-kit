@@ -10,6 +10,7 @@ import { describe, expect, it, onTestFinished } from 'vitest'
 
 import { errorMessage } from '../src/errors.js'
 import { sleep } from '../src/format.js'
+import { launchGated } from '../src/gated-launch.js'
 import {
   confirmGroupEnded,
   GROUP_POLL_MS,
@@ -456,6 +457,53 @@ const endLeftover = (identity: IProcessIdentity): void => {
   })
 }
 
+// The kit's Win32 calls on the handles of the next tree it creates, counted through the seam: its Job's terminations and
+// closes, its leader's terminations and closes, and any close of the null handle, which only a second retirement of a
+// tree would make.
+const countTreeCalls = (): Readonly<Record<'job' | 'leader', { terminations: number; closes: number }>> & {
+  readonly nullCloses: () => number
+} => {
+  const real = win32()
+  const handles = { job: -1, leader: -1 }
+  const counts = { job: { terminations: 0, closes: 0 }, leader: { terminations: 0, closes: 0 } }
+  let nullCloses = 0
+
+  onTestFinished(
+    replaceWin32Calls({
+      CreateJobObjectW: (attributes, name) => {
+        handles.job = real.CreateJobObjectW(attributes, name)
+
+        return handles.job
+      },
+      CreateProcessW: (...args) => {
+        const isCreated = real.CreateProcessW(...args)
+        handles.leader = (args[9] as IProcessInformation).hProcess
+
+        return isCreated
+      },
+      TerminateJobObject: (job, code) => {
+        counts.job.terminations += job === handles.job ? 1 : 0
+
+        return real.TerminateJobObject(job, code)
+      },
+      TerminateProcess: (process, code) => {
+        counts.leader.terminations += process === handles.leader ? 1 : 0
+
+        return real.TerminateProcess(process, code)
+      },
+      CloseHandle: (handle) => {
+        counts.job.closes += handle === handles.job ? 1 : 0
+        counts.leader.closes += handle === handles.leader ? 1 : 0
+        nullCloses += handle === 0 ? 1 : 0
+
+        return real.CloseHandle(handle)
+      },
+    })
+  )
+
+  return { ...counts, nullCloses: () => nullCloses }
+}
+
 // Failed launches made in the handle-leak case: enough that a launch leaking even one handle shows above a stray
 // handle Node's own threads may open meanwhile, while each of the leaks it guards against holds two (the process and
 // its thread).
@@ -560,6 +608,122 @@ describe.skipIf(!isWindows)('[process-group] Windows trees', () => {
     expect({ isGone, exit }).toStrictEqual({
       isGone: true,
       exit: { code: null, signalName: 'SIGKILL', stopReason: null },
+    })
+  })
+
+  it('should end a tree once when its released gated leader exits between polls and the tree is ended before the next', async () => {
+    // Arrange - the leader's end is hidden from the kit's watch until the tree is ended, so the end finds the Job empty at
+    // once and records the exit itself, which the gate answers by ending the tree too
+    const root = await fixtureRoot()
+    const pidFile = join(root, 'pid')
+    const calls = countTreeCalls()
+    const real = win32()
+    let isHidden = true
+    onTestFinished(
+      replaceWin32Calls({
+        WaitForSingleObject: (handle, ms) => (isHidden ? WAIT_TIMEOUT : real.WaitForSingleObject(handle, ms)),
+      })
+    )
+
+    const gated = await launchGated(
+      {
+        program: process.execPath,
+        args: ['--input-type=module', '-e', recordPidSource(pidFile)],
+        cwd: root,
+        env: process.env,
+      },
+      new AbortController().signal
+    )
+
+    onTestFinished(() => gated.abort().catch(() => undefined))
+    gated.release()
+    const pid = await recordedPid(pidFile, new Promise<never>(() => undefined))
+    const handle = real.OpenProcess(SYNCHRONIZE, 0, pid)
+    onTestFinished(() => {
+      real.CloseHandle(handle)
+    })
+    await until(() => real.WaitForSingleObject(handle, 0) === WAIT_OBJECT_0, KILL_GRACE_MS)
+
+    // Act
+    isHidden = false
+    await terminateGroup(pid, TEST_GRACE_MS, () => undefined)
+    await gated.abort()
+
+    // Assert
+    expect({ ...calls, nullCloses: calls.nullCloses() }).toStrictEqual({
+      job: { terminations: 1, closes: 1 },
+      leader: { terminations: 1, closes: 1 },
+      nullCloses: 0,
+    })
+  })
+
+  it("should give a tree one termination when kill() is followed by the leader's exit and the end it starts", async () => {
+    // Arrange
+    const root = await fixtureRoot()
+    const calls = countTreeCalls()
+
+    const group = ownedGroup({
+      ...SLEEPER,
+      cwd: root,
+      stdio: 'ignore',
+      timeoutMs: null,
+      killGraceMs: TEST_GRACE_MS,
+    })
+
+    await once(group.child, 'spawn')
+
+    // Act
+    const isKilled = group.child.kill()
+    const exit = await group.closed
+
+    // Assert
+    expect({ isKilled, exit, ...calls, nullCloses: calls.nullCloses() }).toStrictEqual({
+      isKilled: true,
+      exit: { code: null, signalName: 'SIGKILL', stopReason: null },
+      job: { terminations: 1, closes: 1 },
+      leader: { terminations: 1, closes: 1 },
+      nullCloses: 0,
+    })
+  })
+
+  it("should retire a tree and answer each waiter on its own when the first waiter's callback throws", async () => {
+    // Arrange
+    const root = await fixtureRoot()
+    const calls = countTreeCalls()
+
+    const group = ownedGroup({
+      ...SLEEPER,
+      cwd: root,
+      stdio: 'ignore',
+      timeoutMs: null,
+      killGraceMs: TEST_GRACE_MS,
+    })
+
+    await once(group.child, 'spawn')
+    const pid = group.child.pid ?? 0
+    let isSecondGone = false
+
+    // Act
+    const [first, second] = await Promise.allSettled([
+      terminateGroup(pid, TEST_GRACE_MS, () => {
+        throw new Error('the first waiter failed')
+      }),
+      terminateGroup(pid, TEST_GRACE_MS, () => (isSecondGone = true)),
+    ])
+
+    const registration = await terminateGroup(pid, TEST_GRACE_MS, () => undefined).then(
+      () => 'still registered',
+      (error: unknown) => errorMessage(error)
+    )
+
+    // Assert
+    expect({ first, second, isSecondGone, registration, job: calls.job, leader: calls.leader }).toStrictEqual({
+      first: { status: 'rejected', reason: new Error('the first waiter failed') },
+      second: { status: 'fulfilled', value: undefined },
+      isSecondGone: true,
+      registration: expect.stringContaining('No process tree') as unknown,
+      job: { terminations: 1, closes: 1 },
+      leader: { terminations: 1, closes: 1 },
     })
   })
 
