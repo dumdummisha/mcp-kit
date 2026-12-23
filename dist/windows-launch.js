@@ -100,11 +100,12 @@ export class WindowsChild extends EventEmitter {
         this.timing = timing;
         this.outputsClosed = Promise.all([closedOf(this.stdout), closedOf(this.stderr)]).then(() => undefined);
     }
-    // True when the kit's termination ended the leader while it was still running: TerminateProcess succeeds only on a
-    // process that has not exited (Microsoft, TerminateProcess), so a leader that ended on its own is never taken for one
-    // the kit ended.
-    get isForcedEnd() {
-        return this.isForced;
+    // Starts the tree's end when none has started, and says whether that end's termination ended a leader that was still
+    // running: TerminateProcess succeeds only on a process that has not exited (Microsoft, TerminateProcess), so a leader
+    // that ended on its own is never taken for one this call ended. False when an end had started already: its
+    // termination was another caller's.
+    endFirst() {
+        return this.end === undefined && this.startEnd().termination.isLeaderEnded;
     }
     // Lets the suspended program run. Once; throws when ResumeThread fails, or finds a suspend count other than the one
     // CREATE_SUSPENDED left (0: it was not suspended; more: it still is).

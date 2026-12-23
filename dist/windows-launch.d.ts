@@ -41,7 +41,7 @@ export declare class WindowsChild extends EventEmitter {
         stdout: Readable | null;
         stderr: Readable | null;
     }, timing: IWindowsTiming);
-    get isForcedEnd(): boolean;
+    endFirst(): boolean;
     resume(): void;
     kill(_signal?: NodeJS.Signals): boolean;
     endTree(onGone?: () => void): Promise<boolean>;

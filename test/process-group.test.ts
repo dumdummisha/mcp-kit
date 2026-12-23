@@ -808,6 +808,85 @@ describe.skipIf(!isWindows)('[process-group] Windows trees', () => {
     expect(exit).toStrictEqual({ code: 7, signalName: null, stopReason: null })
   })
 
+  it('should record no timeout, and keep a later abort, when the timeout comes after the leader ended on its own', async () => {
+    // Arrange - the leader's end is hidden from the kit's watch until the timeout and an abort have been issued
+    const root = await fixtureRoot()
+    const pidFile = join(root, 'pid')
+    const real = win32()
+    let isHidden = true
+    onTestFinished(
+      replaceWin32Calls({
+        WaitForSingleObject: (handle, ms) => (isHidden ? WAIT_TIMEOUT : real.WaitForSingleObject(handle, ms)),
+      })
+    )
+
+    const group = ownedGroup({
+      program: process.execPath,
+      args: ['--input-type=module', '-e', `${recordPidSource(pidFile)}\nprocess.exitCode = 7`],
+      cwd: root,
+      stdio: 'ignore',
+      timeoutMs: null,
+      killGraceMs: TEST_GRACE_MS,
+    })
+
+    let issuedAtExit: string | null = 'not read'
+    group.child.once('exit', () => (issuedAtExit = group.issuedStop()))
+    const pid = await recordedPid(pidFile, group.closed)
+    const handle = real.OpenProcess(SYNCHRONIZE, 0, pid)
+    onTestFinished(() => {
+      real.CloseHandle(handle)
+    })
+    await until(() => real.WaitForSingleObject(handle, 0) === WAIT_OBJECT_0, KILL_GRACE_MS)
+
+    // Act
+    group.stop('timeout')
+    group.stop('abort')
+    isHidden = false
+    const exit = await group.closed
+
+    // Assert
+    expect({ exit, issuedAtExit }).toStrictEqual({
+      exit: { code: 7, signalName: null, stopReason: 'abort' },
+      issuedAtExit: 'abort',
+    })
+  })
+
+  it('should record no timeout for a leader that kill() ended before the timeout was acted on', async () => {
+    // Arrange - the leader's end is hidden from the kit's watch until the timeout has been issued
+    const root = await fixtureRoot()
+    const real = win32()
+    let isHidden = true
+    onTestFinished(
+      replaceWin32Calls({
+        WaitForSingleObject: (handle, ms) => (isHidden ? WAIT_TIMEOUT : real.WaitForSingleObject(handle, ms)),
+      })
+    )
+
+    const group = ownedGroup({
+      ...SLEEPER,
+      cwd: root,
+      stdio: 'ignore',
+      timeoutMs: null,
+      killGraceMs: TEST_GRACE_MS,
+    })
+
+    let issuedAtExit: string | null = 'not read'
+    group.child.once('exit', () => (issuedAtExit = group.issuedStop()))
+    await once(group.child, 'spawn')
+
+    // Act
+    group.child.kill()
+    group.stop('timeout')
+    isHidden = false
+    const exit = await group.closed
+
+    // Assert
+    expect({ exit, issuedAtExit }).toStrictEqual({
+      exit: { code: null, signalName: 'SIGKILL', stopReason: null },
+      issuedAtExit: null,
+    })
+  })
+
   it('should fail the call, once its tree is ended, when the exit of its leader cannot be observed', async () => {
     // Arrange
     const root = await fixtureRoot()

@@ -113,8 +113,15 @@ export const spawnGroup = (
     triggerFinish = resolve
   })
 
+  // On Windows a timeout counts only when its own termination ends a leader that still runs: one that ended on its own,
+  // or was ended by an earlier kill or terminateGroup, keeps its own exit, and a timeout that ended nothing takes no
+  // stop reason, so a later abort still counts.
   const stop = (reason: StopReason): void => {
     if (stopReason !== null) {
+      return
+    }
+
+    if (reason === 'timeout' && child instanceof WindowsChild && !child.endFirst()) {
       return
     }
 
@@ -136,16 +143,11 @@ export const spawnGroup = (
   const streamsClosed = new Promise<void>((resolve) => child.once('close', () => resolve()))
   const spawnFailed = new Promise<never>((_, reject) => child.once('error', reject))
 
-  // On Windows a timeout is recorded only when the kit's termination ended the leader while it still ran: one that
-  // exited on its own just before the timeout was noticed keeps its own exit.
-  const recordedStop = (): StopReason | null =>
-    stopReason === 'timeout' && child instanceof WindowsChild && !child.isForcedEnd ? null : stopReason
-
   const finish = (): Promise<IGroupExit> => {
     finishing ??= (async () => {
       await endGroup({ child, exited, streamsClosed }, killGraceMs)
 
-      return { ...(await exited), stopReason: recordedStop() }
+      return { ...(await exited), stopReason }
     })()
 
     return finishing
