@@ -1,9 +1,13 @@
 import { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { performance } from 'node:perf_hooks';
 import { errorMessage, hasErrorCode, ToolError } from './errors.js';
 import { sleep } from './format.js';
 import { Logger } from './logger.js';
+import { HEADLESS_SPAWN, resolveProgram } from './program.js';
+import { launchWindows } from './windows-launch.js';
 const logger = new Logger('ProcessGroup');
+const isWindows = process.platform === 'win32';
 // How long a process group gets after SIGTERM before SIGKILL. Carried over unchanged from the code this was extracted
 // from, where check runs and database tunnels use it; no measurement is recorded behind it. skipKillGrace ends it once
 // the server shuts down.
@@ -26,14 +30,20 @@ export const skipKillGrace = () => {
         wake();
     }
 };
-// The program leads its own process group. A timeout, an abort or a stop sends the group SIGTERM, then SIGKILL after
-// the grace; the group is also killed once the leader exits, so a process it left in the background does not outlive
-// the call. One path settles the call, whichever comes first, the leader's exit or a stop, and every wait on it is
-// bounded: the call fails when the leader or a group member survives SIGKILL, and a pipe still held open past the grace
-// by a process that left the group is destroyed. An abort counts until the call settles; a timeout only while the
-// leader runs.
+// The program leads its own process group (POSIX) or starts suspended inside a Job Object of its own and is then
+// resumed (Windows), so its whole tree is owned from its first instruction. A timeout, an abort or a stop ends the tree:
+// POSIX sends the group SIGTERM, then SIGKILL after the grace; Windows terminates the Job at once, since it has no polite
+// stop for an arbitrary console tree, and waits up to the grace for it to empty. The tree is also ended once the leader
+// exits, so a process it left in the background does not outlive the call. One path settles the call, whichever comes
+// first, the leader's exit or a stop, and every wait on it is bounded: the call fails when the leader or a member
+// survives the forced end, and a pipe still held open past the grace by a process that left the group is destroyed. An
+// abort counts until the call settles; a timeout only while the leader runs. On Windows the program must resolve to a
+// real executable (resolveProgram) and stdio takes 'pipe', 'ignore', 'inherit' or a descriptor for the three standard
+// streams; anything else fails the call as the spawn error.
 export const spawnGroup = ({ program, args, cwd, env, stdio, timeoutMs, killGraceMs }, signal) => {
-    const child = spawn(program, args, { cwd, env, stdio, detached: true });
+    const child = isWindows
+        ? startWindowsTree({ program, args, cwd, env, stdio })
+        : spawn(program, args, { cwd, env, stdio, detached: true, ...HEADLESS_SPAWN });
     let stopReason = null;
     let finishing = null;
     let triggerFinish = () => undefined;
@@ -94,7 +104,12 @@ const endGroup = async (leader, killGraceMs) => {
 // from that observation on, it can name another group, so the caller must not signal it again. onGone runs
 // synchronously at the observation, before anything else does (a signal listener later in the same dispatch, the
 // host's exit), so a caller with other paths that signal the group retires them in it, not after this promise settles.
+// Windows: pid names a tree this process started (spawnGroup, launchGated); its Job is terminated at once and onGone
+// runs once the Job holds no process, within the grace. Any other pid is a ToolError: a pid names no Job.
 export const terminateGroup = async (pid, killGraceMs, onGone) => {
+    if (isWindows) {
+        return terminateWindowsTree(pid, killGraceMs, onGone);
+    }
     for (const signalName of ['SIGTERM', 'SIGKILL']) {
         if (!signalGroup(pid, signalName)) {
             onGone();
@@ -111,10 +126,12 @@ export const terminateGroup = async (pid, killGraceMs, onGone) => {
 // group is destroyed. It sends no signal.
 export const confirmGroupEnded = async ({ child, exited, streamsClosed }, isGone, killGraceMs) => {
     if (!(await within(exited, killGraceMs))) {
-        throw new ToolError(`The process ${child.spawnfile} (pid ${child.pid}) did not exit after SIGTERM and SIGKILL.`, 'INTERNAL_ERROR');
+        throw new ToolError(`The process ${child.spawnfile} (pid ${child.pid}) did not exit after ${isWindows ? 'its Job was terminated' : 'SIGTERM and SIGKILL'}.`, 'INTERNAL_ERROR');
     }
     if (!isGone) {
-        throw new ToolError(`Process group ${child.pid} still has members after SIGKILL.`, 'INTERNAL_ERROR');
+        throw new ToolError(isWindows
+            ? `The Job of process ${child.pid} still has members after it was terminated.`
+            : `Process group ${child.pid} still has members after SIGKILL.`, 'INTERNAL_ERROR');
     }
     if (!(await within(streamsClosed, killGraceMs))) {
         child.stdin?.destroy();
@@ -196,4 +213,83 @@ const signalGroup = (pid, signalName) => {
         logger.warn(`Failed to send ${signalName} to process group ${pid}: ${errorMessage(error)}`);
     }
     return true;
+};
+// Windows: the trees this process owns, by the pid of the program that leads each, so terminateGroup finds a Job by the
+// id POSIX would signal. A tree leaves the map once its Job is proven empty and released.
+const ownedTrees = new Map();
+// Registers a tree launched suspended, for terminateGroup to find. Used by launchGated too.
+export const ownWindowsTree = (child) => {
+    ownedTrees.set(child.pid, child);
+};
+const startWindowsTree = ({ program, args, cwd, env, stdio, }) => {
+    let child;
+    try {
+        child = launchWindows({ program: resolveProgram(program, env), args, cwd, env, stdio: windowsSlots(stdio) }, GROUP_POLL_MS);
+    }
+    catch (error) {
+        return failedChild(program, error);
+    }
+    ownWindowsTree(child);
+    if (!child.resume()) {
+        child.kill();
+        child.release();
+        ownedTrees.delete(child.pid);
+        return failedChild(program, new Error(`The program ${program} (pid ${child.pid}) could not be resumed`));
+    }
+    return child;
+};
+const terminateWindowsTree = async (pid, killGraceMs, onGone) => {
+    const tree = ownedTrees.get(pid);
+    if (tree === undefined) {
+        throw new ToolError(`No process tree this process started has the pid ${pid}; on Windows only such a tree can be ended as a group.`, 'INTERNAL_ERROR');
+    }
+    tree.kill();
+    const deadline = performance.now() + killGraceMs;
+    for (;;) {
+        if (tree.activeProcesses() === 0) {
+            tree.release();
+            ownedTrees.delete(pid);
+            onGone();
+            return;
+        }
+        if (performance.now() >= deadline) {
+            return;
+        }
+        await sleep(GROUP_POLL_MS);
+    }
+};
+// The three standard streams as Windows carries them; Node's other stdio forms (an IPC channel, a stream object, extra
+// descriptors) have no owned-tree form there.
+const windowsSlots = (stdio) => {
+    const entries = typeof stdio === 'string' ? [stdio, stdio, stdio] : stdio;
+    if (entries.length > 3) {
+        throw new ToolError('On Windows an owned process tree carries only the three standard streams.', 'VALIDATION_ERROR');
+    }
+    const slot = (index) => {
+        const entry = entries[index];
+        if (entry === undefined || entry === null) {
+            return 'pipe';
+        }
+        if (entry === 'pipe' || entry === 'ignore' || entry === 'inherit' || typeof entry === 'number') {
+            return entry;
+        }
+        throw new ToolError(`On Windows an owned process tree cannot take the stdio entry ${String(entry)}.`, 'VALIDATION_ERROR');
+    };
+    return [slot(0), slot(1), slot(2)];
+};
+// A program that did not start: no pid, no streams, and the reason as its error event, as a ChildProcess reports a
+// spawn failure.
+const failedChild = (program, error) => {
+    const child = Object.assign(new EventEmitter(), {
+        pid: undefined,
+        spawnfile: program,
+        stdin: null,
+        stdout: null,
+        stderr: null,
+        exitCode: null,
+        signalCode: null,
+        kill: () => false,
+    });
+    process.nextTick(() => child.emit('error', error));
+    return child;
 };

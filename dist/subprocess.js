@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
-import { hasErrorCode, ToolError } from './errors.js';
+import { errorMessage, hasErrorCode, ToolError } from './errors.js';
+import { HEADLESS_SPAWN, resolveProgram } from './program.js';
 // Tools print the reason for a failure last, after any banner or progress lines.
 const STDERR_DETAIL_LINES = 3;
 const STACK_FRAME = /^at .*:\d+:\d+\)?$/u;
@@ -9,8 +10,26 @@ export const runSubprocess = ({ command, args, timeoutMs, label, signal, notFoun
     }
     // execFile takes only whole milliseconds and reads 0 as unbounded; a bound below 1 ms or not finite expires at once.
     const timeout = Number.isFinite(timeoutMs) && timeoutMs >= 1 ? Math.ceil(timeoutMs) : 1;
+    let program;
+    try {
+        program = resolveProgram(command, env ?? process.env);
+    }
+    catch (error) {
+        return Promise.reject(new ToolError(`${label} cannot start. ${errorMessage(error)}${notFoundHint === undefined ? '' : ` ${notFoundHint}`}`, 'VALIDATION_ERROR', {
+            cause: error,
+        }));
+    }
     return new Promise((resolve, reject) => {
-        const child = execFile(command, args, { timeout, killSignal: 'SIGKILL', signal, env, cwd, encoding: 'utf8', maxBuffer: maxOutputBytes }, (error, stdout, stderr) => {
+        const child = execFile(program, args, {
+            timeout,
+            killSignal: 'SIGKILL',
+            signal,
+            env,
+            cwd,
+            encoding: 'utf8',
+            maxBuffer: maxOutputBytes,
+            ...HEADLESS_SPAWN,
+        }, (error, stdout, stderr) => {
             if (error === null) {
                 resolve({ stdout, stderr, exitCode: 0 });
             }

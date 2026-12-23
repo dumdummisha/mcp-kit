@@ -1,43 +1,37 @@
-import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { cp, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { extname, join } from 'node:path';
 import { Client } from '@modelcontextprotocol/client';
 import { deserializeMessage } from '@modelcontextprotocol/server';
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { z } from 'zod';
 import { STATE_FOLDER_VARIABLE, SYNC_VARIABLES } from '../client-files.js';
 import { isPackagePath, statIfPresent } from '../fs.js';
-import { KILL_GRACE_MS, terminateGroup } from '../process-group.js';
+import { KILL_GRACE_MS, spawnGroup } from '../process-group.js';
 // How much of a stray stdout line an error quotes: one 80-column terminal line, so the message stays readable.
 const LINE_START_CHARS = 80;
 // Starts a built server over real stdio and connects an SDK client with 'auto' negotiation, which catches a missing
 // shebang or mode and startup errors; a line on stdout that is not a protocol message before the client connects
-// rejects the start, and one after it rejects strayOutput. The child gets a private HOME, so it never reads or writes
-// the user's own state. A child that cannot be started rejects at once. The child's process group is ended (SIGTERM,
-// then SIGKILL after the kit's kill grace) when the child exits or at the teardown, whichever comes first; the
-// teardown, registered before the folder exists, waits for that and for the exit, and then always removes HOME.
+// rejects the start, and one after it rejects strayOutput. The child gets a private home, so it never reads or writes
+// the user's own state. A child that cannot be started rejects at once. The child runs as an owned process tree of the
+// kit (spawnGroup): the tree is ended when the child exits or at the teardown, whichever comes first; the teardown,
+// registered before the folder exists, waits for that and for the exit, and then always removes the home. Windows runs
+// no shebang, so there a bin that is not an executable of its own runs through this Node, as a client there runs it.
 export const startStdioServer = async ({ executable, args = [], cwd, env = {} }, onCleanup) => {
-    if (Object.hasOwn(env, 'HOME')) {
-        throw new Error("HOME is the helper's private folder; arrange files under the home it returns instead");
+    for (const name of PRIVATE_HOME_VARIABLES) {
+        if (Object.hasOwn(env, name)) {
+            throw new Error(`${name} is the helper's private folder; arrange files under the home it returns instead`);
+        }
     }
     let home;
-    let child;
-    let exited;
-    let groupEnded;
-    // The child leads its own group, so what it started (a helper holding its stdout, a tunnel) ends with it. The group
-    // is ended once, by whichever comes first, the leader's exit or the teardown; the other joins that cleanup, so no
-    // signal goes to the group's id once it was seen gone and could name another group.
-    const endGroup = (pid) => {
-        groupEnded ??= terminateGroup(pid, KILL_GRACE_MS, () => undefined);
-        return groupEnded;
-    };
+    let group;
+    // A child that never started reported its spawn error at the start, and has nothing to end.
     onCleanup(async () => {
         try {
-            if (child?.pid !== undefined) {
-                await endGroup(child.pid);
-                await exited;
+            if (group?.child.pid !== undefined) {
+                group.stop('release');
+                await group.closed;
             }
         }
         finally {
@@ -47,39 +41,50 @@ export const startStdioServer = async ({ executable, args = [], cwd, env = {} },
         }
     });
     home = await mkdtemp(join(tmpdir(), 'mcp-kit-home-'));
-    child = spawn(executable, args, {
+    const isScript = isWindows && !WINDOWS_EXECUTABLES.has(extname(executable).toLowerCase());
+    group = spawnGroup({
+        program: isScript ? process.execPath : executable,
+        args: isScript ? [executable, ...args] : args,
         cwd,
         env: {
             PATH: process.env.PATH ?? '',
             ...withoutSyncVariables(env),
             [STATE_FOLDER_VARIABLE]: join(home, '.mcp-kit'),
-            HOME: home,
+            ...Object.fromEntries(PRIVATE_HOME_VARIABLES.map((name) => [name, home])),
         },
         stdio: ['pipe', 'pipe', 'inherit'],
-        detached: true,
-    });
-    const started = child;
-    exited = new Promise((resolve) => {
-        started.once('exit', (code, signal) => {
-            // The teardown awaits the same cleanup and reports its failure.
-            if (started.pid !== undefined) {
-                void endGroup(started.pid).catch(() => undefined);
-            }
-            resolve([code, signal]);
-        });
+        timeoutMs: null,
+        killGraceMs: KILL_GRACE_MS,
+    }, NEVER_ABORTED);
+    // The teardown awaits closed and reports its failure; until then a rejection is not unhandled.
+    group.closed.catch(() => undefined);
+    const { child } = group;
+    const exited = new Promise((resolve) => {
+        child.once('exit', (code, signal) => resolve([code, signal]));
     });
     // A child that cannot be started (a missing executable or cwd, no execute permission) emits error instead of spawn.
-    await once(child, 'spawn');
+    await Promise.race([once(child, 'spawn'), group.closed]);
+    if (child.stdin === null || child.stdout === null) {
+        throw new Error('The server was started without its stdin and stdout pipes');
+    }
+    const protocolChild = Object.assign(child, { stdin: child.stdin, stdout: child.stdout });
     // The SDK's stdio framing is the same in both directions, so its stdio transport over the child's pipes connects
     // the client while the test keeps the child process and its exit status.
     // Watched from the same tick the client starts reading, so both see every line.
-    const strayOutput = watchProtocolOutput(child.stdout);
+    const strayOutput = watchProtocolOutput(protocolChild.stdout);
     // A test that never reads strayOutput leaves it unread; its rejection is still there for one that reads it.
     void strayOutput.catch(() => undefined);
     const client = new Client({ name: 'smoke', version: '1.0.0' }, { versionNegotiation: { mode: 'auto' } });
-    await Promise.race([client.connect(new StdioServerTransport(child.stdout, child.stdin)), strayOutput]);
-    return { child, client, exited, home, strayOutput };
+    await Promise.race([client.connect(new StdioServerTransport(protocolChild.stdout, protocolChild.stdin)), strayOutput]);
+    return { child: protocolChild, client, exited, home, strayOutput };
 };
+const isWindows = process.platform === 'win32';
+// The variables that name the home: HOME on every system, and USERPROFILE, which os.homedir() reads on Windows.
+const PRIVATE_HOME_VARIABLES = isWindows ? ['HOME', 'USERPROFILE'] : ['HOME'];
+// What Windows starts as a program of its own.
+const WINDOWS_EXECUTABLES = new Set(['.exe', '.com']);
+// The server runs until its teardown; nothing aborts it.
+const NEVER_ABORTED = new AbortController().signal;
 // The build lists a package's tools through this helper with the environment the package declares, which may name a
 // real client or state folder; without these variables a server's sync can only reach the private HOME.
 const withoutSyncVariables = (env) => Object.fromEntries(Object.entries(env).filter(([name]) => !SYNC_VARIABLES.includes(name)));

@@ -1,9 +1,4 @@
-// The Win32 calls the kit makes, through Koffi. Koffi is loaded on first use and only on Windows, so macOS and Linux
-// never load it. Handles are carried as plain numbers (intptr_t): kernel handle values are small, and the pseudo-handle
-// of the current process is -1. Every type is anonymous: Koffi keeps named types for the life of the process, and a
-// second copy of this module (another test file in the same worker) would collide with the first one's names.
-import { createRequire } from 'node:module';
-const require = createRequire(import.meta.url);
+const loaded = process.platform === 'win32' ? await import('koffi') : undefined;
 // Win32 constants, from the Windows SDK headers (winnt.h, winbase.h, processthreadsapi.h, tlhelp32.h, winerror.h).
 export const ERROR_ACCESS_DENIED = 5;
 export const ERROR_INVALID_PARAMETER = 87;
@@ -34,14 +29,13 @@ export const UV_NONBLOCK_PIPE = 0x40;
 let bound;
 // The bindings, loaded once; only on Windows.
 export const win32 = () => {
-    if (process.platform !== 'win32') {
+    if (loaded === undefined) {
         throw new Error('The Win32 bindings exist only on Windows');
     }
-    bound ??= bind();
+    bound ??= bind(loaded);
     return bound;
 };
-const bind = () => {
-    const koffi = require('koffi');
+const bind = (koffi) => {
     const handle = 'intptr_t';
     const dword = 'uint32_t';
     const bool = 'int';

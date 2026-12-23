@@ -1,6 +1,6 @@
-import { type ChildProcessByStdio } from 'node:child_process';
 import { type Readable, type Writable } from 'node:stream';
 import { Client } from '@modelcontextprotocol/client';
+import { type IOwnedChild } from '../process-group.js';
 import { type CleanupRegistrar } from './in-memory.js';
 export interface IStdioServerOptions {
     executable: string;
@@ -9,7 +9,10 @@ export interface IStdioServerOptions {
     env?: Record<string, string>;
 }
 export interface IStdioServer {
-    child: ChildProcessByStdio<Writable, Readable, null>;
+    child: IOwnedChild & {
+        readonly stdin: Writable;
+        readonly stdout: Readable;
+    };
     client: Client;
     exited: Promise<[number | null, NodeJS.Signals | null]>;
     home: string;

@@ -34,6 +34,7 @@ export {
   readImages,
 } from './image-reader.js'
 export { parseJsonLines, parseJsonObject } from './json-lines.js'
+export { type IGatedLaunch, type IGatedProcess, launchGated } from './gated-launch.js'
 export { type ILoadOnce, loadOnce } from './load-once.js'
 export { Logger } from './logger.js'
 export { MarkdownBuilder } from './markdown.js'
@@ -66,12 +67,35 @@ export {
   type IGroupLeader,
   type IGroupProcess,
   type IGroupSpawn,
+  type IOwnedChild,
   KILL_GRACE_MS,
   skipKillGrace,
   spawnGroup,
   type StopReason,
   terminateGroup,
+  within,
 } from './process-group.js'
+export {
+  describeProcess,
+  type EndOutcome,
+  endProcess,
+  inspectProcess,
+  type IProcessEntry,
+  type IProcessIdentity,
+  ownProcessIdentity,
+  type ProcessInspection,
+  type ProcessInspector,
+  type ProcessProbe,
+  type ProcessState,
+  type ProcessTable,
+  probeProcess,
+  probeWith,
+  processStateIn,
+  readProcessIdentity,
+  readProcessTable,
+  stateOf,
+} from './process-identity.js'
+export { environmentValue, HEADLESS_SPAWN, mergeEnvironment, resolveProgram } from './program.js'
 export { progressOf } from './progress.js'
 export {
   LineRedactor,

@@ -1,14 +1,15 @@
-// The Win32 calls the kit makes, through Koffi. Koffi is loaded on first use and only on Windows, so macOS and Linux
-// never load it. Handles are carried as plain numbers (intptr_t): kernel handle values are small, and the pseudo-handle
-// of the current process is -1. Every type is anonymous: Koffi keeps named types for the life of the process, and a
-// second copy of this module (another test file in the same worker) would collide with the first one's names.
-import { createRequire } from 'node:module'
-
+// The Win32 calls the kit makes, through Koffi. Koffi is imported with this module on Windows only, so macOS and Linux
+// never load it, and a missing or broken native file fails a server at its start on Windows, not at its first Win32
+// call. The import is a plain dynamic import a bundler can see and keep external (mcp-kit-build ships Koffi beside
+// the bundle). The calls are declared on first use. Handles are carried as plain numbers (intptr_t): kernel handle
+// values are small, and the pseudo-handle of the current process is -1. Every type is anonymous: Koffi keeps named
+// types for the life of the process, and a second copy of this module (another test file in the same worker) would
+// collide with the first one's names.
 type KoffiModule = typeof import('koffi')
 // koffi.out takes any type spec (a name, a type object or a direction marker), and Koffi does not export the type.
 type TypeSpec = Parameters<KoffiModule['out']>[0]
 
-const require = createRequire(import.meta.url)
+const loaded: KoffiModule | undefined = process.platform === 'win32' ? await import('koffi') : undefined
 
 // Win32 constants, from the Windows SDK headers (winnt.h, winbase.h, processthreadsapi.h, tlhelp32.h, winerror.h).
 export const ERROR_ACCESS_DENIED = 5
@@ -159,17 +160,16 @@ let bound: IWin32 | undefined
 
 // The bindings, loaded once; only on Windows.
 export const win32 = (): IWin32 => {
-  if (process.platform !== 'win32') {
+  if (loaded === undefined) {
     throw new Error('The Win32 bindings exist only on Windows')
   }
 
-  bound ??= bind()
+  bound ??= bind(loaded)
 
   return bound
 }
 
-const bind = (): IWin32 => {
-  const koffi = require('koffi') as KoffiModule
+const bind = (koffi: KoffiModule): IWin32 => {
   const handle = 'intptr_t'
   const dword = 'uint32_t'
   const bool = 'int'
