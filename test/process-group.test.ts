@@ -173,6 +173,39 @@ describe('[process-group] spawnGroup', () => {
     expect(Buffer.concat(stderr).toString()).toBe('done')
   })
 
+  it('should hand the program its arguments and its environment exactly as given', async () => {
+    // Arrange - arguments a Windows command line must quote and escape, and a value with = and non-ASCII text
+    const root = await fixtureRoot()
+    const given = ['two words', 'say "hi"', 'trailing\\', 'back\\"slash', '', '\ttab', 'ünïcode ✓']
+
+    const group = spawnGroup(
+      {
+        program: process.execPath,
+        args: [
+          '-e',
+          'process.stdout.write(JSON.stringify([process.argv.slice(1), process.env.MCP_KIT_PROBE]))',
+          ...given,
+        ],
+        cwd: root,
+        env: { ...process.env, MCP_KIT_PROBE: 'a=b ünï' },
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeoutMs: LONG_TIMEOUT_MS,
+        killGraceMs: TEST_GRACE_MS,
+      },
+      new AbortController().signal
+    )
+
+    const stdout: Buffer[] = []
+    group.child.stdout?.on('data', (chunk: Buffer) => stdout.push(chunk))
+
+    // Act
+    const exit = await group.closed
+
+    // Assert
+    expect(exit).toStrictEqual({ code: 0, signalName: null, stopReason: null })
+    expect(JSON.parse(Buffer.concat(stdout).toString())).toStrictEqual([given, 'a=b ünï'])
+  })
+
   it('should write the output to a descriptor it is given', async () => {
     // Arrange
     const root = await fixtureRoot()
