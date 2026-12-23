@@ -25,7 +25,7 @@ const RUNTIME_EXTENSIONS: ReadonlySet<string> = new Set(['.js', '.cjs'])
 
 // Whether an import path names the package or one of its subpaths (koffi/indirect), which esbuild leaves external with
 // the package.
-export const isPackageImport = (path: string, name: string): boolean => path === name || path.startsWith(`${name}/`)
+export const isPackageImport = (path: string, name: string): boolean => path === name || name === ''
 
 // Removes what an earlier build copied for Koffi into the folder's node_modules/, and nothing else there.
 export const removeKoffiCopies = async (folder: string): Promise<void> => {
