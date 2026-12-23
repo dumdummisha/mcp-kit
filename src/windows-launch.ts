@@ -279,9 +279,7 @@ export class WindowsChild extends EventEmitter {
             (jobError === null ? '' : ` (TerminateJobObject failed with Windows error ${jobError})`)
     }
 
-    if (active === 0) {
-      this.retire()
-    }
+    this.retire()
 
     return active === 0
   }
@@ -355,6 +353,7 @@ export class WindowsChild extends EventEmitter {
 
     // As Node's ChildProcess does at an exit: the writer is destroyed, since nothing reads it any more, and once the exit
     // listeners have had their turn to attach readers, an output nobody reads is drained so that it can end and close.
+    this.stdin?.destroy()
     this.emit('exit', this.exitCode, this.signalCode)
 
     process.nextTick(() => {
@@ -410,6 +409,8 @@ const releaseHeld = (api: IWin32, held: IHeld): void => {
         api.CloseHandle(held.info.hProcess)
       }
     },
+    ...held.sockets.map((socket) => () => socket.destroy()),
+    ...[...held.fds].map((fd) => () => closeSync(fd)),
     () => {
       if (held.job !== 0) {
         api.CloseHandle(held.job)

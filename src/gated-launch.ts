@@ -212,6 +212,7 @@ const launchGatedWindows = async (
       try {
         child.resume()
       } catch (error) {
+        abort().catch((abortError: unknown) => logger.warn(errorMessage(abortError)))
         throw error
       }
 
