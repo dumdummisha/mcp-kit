@@ -139,8 +139,8 @@ export class WindowsChild extends EventEmitter {
   private readonly timing: IWindowsTiming
   // Taken at creation, so a stream that closes before anyone looks is still seen closing.
   private readonly outputsClosed: Promise<void>
-  // The tree's one end, with its one termination, which kill() shares. Published before any callback can run, so a
-  // call the end makes re-enter (an exit listener) joins it instead of starting a second.
+  // The tree's one end, with its one termination, which kill() shares. Published before any callback can run, so every
+  // later stop, kill() or exit listener joins it instead of starting a second.
   private end: ITreeEnd | undefined
   private isForced = false
   private hasExited = false
@@ -341,8 +341,8 @@ export class WindowsChild extends EventEmitter {
 
   // Retires the registration: the map forgets this tree first, so nothing looked up from here on reaches a handle being
   // closed; the Job's handle closes, ending anything left in it; an exit the leader's handle already shows and the
-  // watch has not polled yet is recorded; and the leader's handle closes once its exit is recorded (here, or later by
-  // the watch), even when an exit listener throws.
+  // watch has not polled yet is recorded (and told on a later tick); and the leader's handle closes once its exit is
+  // recorded, here or later by the watch.
   private retire(): void {
     this.isRetired = true
 
@@ -379,20 +379,32 @@ export class WindowsChild extends EventEmitter {
       this.exitCode = code
     }
 
-    // As Node's ChildProcess does at an exit: the writer is destroyed, since nothing reads it any more, and once the exit
-    // listeners have had their turn to attach readers, an output nobody reads is drained so that it can end and close.
+    // The exit is told on a later tick, never inside the call that observed it: that call can be a stop whose caller
+    // records its reason once it returns, or a kill right after the launch, whose spawn is queued already. Told apart from
+    // the retirement and the tree's end, a listener that throws is an uncaught exception, as Node reports one, and fails
+    // no waiter's proof.
+    process.nextTick(() => this.tellExit())
+  }
+
+  // As Node's ChildProcess does at an exit: the writer is destroyed, since nothing reads it any more, and once the exit
+  // listeners have had their turn to attach readers, an output nobody reads is drained so that it can end and close. The
+  // drain and the close follow whatever an exit listener throws.
+  private tellExit(): void {
     this.stdin?.destroy()
-    this.emit('exit', this.exitCode, this.signalCode)
 
-    process.nextTick(() => {
-      for (const output of [this.stdout, this.stderr]) {
-        if (output?.readable === true && output.readableFlowing === null) {
-          output.resume()
+    try {
+      this.emit('exit', this.exitCode, this.signalCode)
+    } finally {
+      process.nextTick(() => {
+        for (const output of [this.stdout, this.stderr]) {
+          if (output?.readable === true && output.readableFlowing === null) {
+            output.resume()
+          }
         }
-      }
-    })
+      })
 
-    void this.outputsClosed.then(() => this.emit('close', this.exitCode, this.signalCode))
+      void this.outputsClosed.then(() => process.nextTick(() => this.emit('close', this.exitCode, this.signalCode)))
+    }
   }
 
   // The exit could not be observed: no status is made up and the watch stops; the tree is ended (bounded by the grace),

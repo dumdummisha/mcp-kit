@@ -52,6 +52,7 @@ export declare class WindowsChild extends EventEmitter {
     private activeProcesses;
     private retire;
     private recordExit;
+    private tellExit;
     private failWatch;
     private closeProcessIfDone;
 }

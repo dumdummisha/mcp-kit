@@ -1,12 +1,16 @@
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { closeSync, openSync, readFileSync, writeFileSync } from 'node:fs'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { type Readable } from 'node:stream'
+import { fileURLToPath } from 'node:url'
 import { promiseHooks } from 'node:v8'
 
-import { describe, expect, it, onTestFinished } from 'vitest'
+import { build } from 'esbuild'
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 
 import { errorMessage } from '../src/errors.js'
 import { sleep } from '../src/format.js'
@@ -18,6 +22,7 @@ import {
   type IGroupSpawn,
   KILL_GRACE_MS,
   spawnGroup,
+  type StopReason,
   terminateGroup,
   within,
 } from '../src/process-group.js'
@@ -507,12 +512,62 @@ const countTreeCalls = (
   return { ...counts, nullCloses: () => nullCloses }
 }
 
+// A leader's termination that returns only once the leader has ended (bounded by the kit's grace), so the end that
+// follows finds its Job empty at its first look and records the exit itself, inside the call that started the end.
+const endingLeaderAtOnce = (real: IWin32): Partial<IWin32> => ({
+  TerminateProcess: (process, code) => {
+    const isTerminated = real.TerminateProcess(process, code)
+    real.WaitForSingleObject(process, KILL_GRACE_MS)
+
+    return isTerminated
+  },
+})
+
+const KIT_CHILD = fileURLToPath(new URL('fixtures/kit-child.ts', import.meta.url))
+
+// The one JSON line a kit child writes; fails when the child's output closes without one.
+const answerOf = async (child: { stdout: Readable } & NodeJS.EventEmitter): Promise<unknown> => {
+  const line = once(createInterface({ input: child.stdout }), 'line') as Promise<[string]>
+
+  const closed = once(child, 'close').then((): never => {
+    throw new Error('The kit child closed its output without an answer.')
+  })
+
+  const [text] = await Promise.race([line, closed])
+
+  return JSON.parse(text) as unknown
+}
+
 // Failed launches made in the handle-leak case: enough that a launch leaking even one handle shows above a stray
 // handle Node's own threads may open meanwhile, while each of the leaks it guards against holds two (the process and
 // its thread).
 const LEAK_LAUNCHES = 10
 
 describe.skipIf(!isWindows)('[process-group] Windows trees', () => {
+  let kitChild = ''
+  let kitChildFolder = ''
+
+  // The kit's child fixture, bundled into a folder under node_modules so that its Koffi import, kept external as
+  // mcp-kit-build keeps it, resolves to the kit's own.
+  beforeAll(async () => {
+    const cache = join(import.meta.dirname, '..', 'node_modules', '.cache')
+    await mkdir(cache, { recursive: true })
+    kitChildFolder = await mkdtemp(join(cache, 'mcp-kit-child-'))
+    kitChild = join(kitChildFolder, 'kit-child.mjs')
+
+    await build({
+      entryPoints: [KIT_CHILD],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      outfile: kitChild,
+      external: ['koffi'],
+      logLevel: 'silent',
+    })
+  })
+
+  afterAll(() => rm(kitChildFolder, { recursive: true, force: true }))
+
   it('should refuse to end a pid it did not start, since a pid names no Job', async () => {
     // Act
     const ending = terminateGroup(process.pid, TEST_GRACE_MS, () => undefined)
@@ -902,6 +957,98 @@ describe.skipIf(!isWindows)('[process-group] Windows trees', () => {
     expect({ exit, issuedAtExit }).toStrictEqual({
       exit: { code: null, signalName: 'SIGKILL', stopReason: null },
       issuedAtExit: null,
+    })
+  })
+
+  it('should tell the exit of a leader its timeout ended only once the timeout is recorded, though its Job was empty at once', async () => {
+    // Arrange - the timeout's own end records the exit, its Job empty at the first look; the exit listener stops the
+    // tree again
+    const root = await fixtureRoot()
+    onTestFinished(replaceWin32Calls(endingLeaderAtOnce(win32())))
+
+    const group = ownedGroup({
+      ...SLEEPER,
+      cwd: root,
+      stdio: 'ignore',
+      timeoutMs: null,
+      killGraceMs: TEST_GRACE_MS,
+    })
+
+    const issuedAtExit: (StopReason | null)[] = []
+
+    group.child.once('exit', () => {
+      issuedAtExit.push(group.issuedStop())
+      group.stop('abort')
+      issuedAtExit.push(group.issuedStop())
+    })
+
+    await once(group.child, 'spawn')
+
+    // Act
+    group.stop('timeout')
+    const exit = await group.closed
+
+    // Assert
+    expect({ exit, issuedAtExit }).toStrictEqual({
+      exit: { code: null, signalName: 'SIGKILL', stopReason: 'timeout' },
+      issuedAtExit: ['timeout', 'timeout'],
+    })
+  })
+
+  it('should tell spawn before the exit of a tree killed right after spawnGroup returned', async () => {
+    // Arrange - the kill's own end records the exit, its Job empty at the first look
+    const root = await fixtureRoot()
+    onTestFinished(replaceWin32Calls(endingLeaderAtOnce(win32())))
+
+    const group = ownedGroup({
+      ...SLEEPER,
+      cwd: root,
+      stdio: 'ignore',
+      timeoutMs: null,
+      killGraceMs: TEST_GRACE_MS,
+    })
+
+    const events: string[] = []
+    group.child.once('spawn', () => events.push('spawn'))
+    group.child.once('exit', () => events.push('exit'))
+
+    // Act
+    group.child.kill()
+    const exit = await group.closed
+
+    // Assert
+    expect({ events, exit }).toStrictEqual({
+      events: ['spawn', 'exit'],
+      exit: { code: null, signalName: 'SIGKILL', stopReason: null },
+    })
+  })
+
+  it("should prove each waiter's end and close the streams when an exit listener throws, which is reported as Node reports it", async () => {
+    // Arrange - a host of its own, where the throw is an uncaught exception: two waiters join its tree's end while the
+    // Job reads as holding a process and the leader's end is hidden from the watch, so the end's retirement records the
+    // exit
+    const host = spawn(process.execPath, [kitChild, 'throwing-exit'], {
+      stdio: ['ignore', 'pipe', 'inherit'],
+      windowsHide: true,
+    })
+
+    const hostExited = once(host, 'exit')
+
+    onTestFinished(async () => {
+      host.kill()
+      await hostExited
+    })
+
+    // Act
+    const answer = await answerOf(host)
+
+    // Assert
+    expect(answer).toStrictEqual({
+      waiters: ['proven', 'proven'],
+      gone: [true, true],
+      isClosed: true,
+      exit: { code: null, signalName: 'SIGKILL', stopReason: null },
+      uncaught: ['uncaughtException: the exit listener failed'],
     })
   })
 

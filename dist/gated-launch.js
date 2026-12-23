@@ -110,7 +110,7 @@ const launchGatedWindows = async ({ program, args, cwd, env }, signal) => {
     let ending;
     // Ends the Job once: at an abort, or once the program has exited, so nothing it started outlives it; then waits, within
     // the grace, for the exit to be recorded and the pipes to close, and destroys a pipe a process outside the tree held.
-    // The join is published before the tree's end starts, since that end can emit the exit this listens for.
+    // The join is published before the tree's end starts, so anything that end leads back here joins it.
     const endTree = () => {
         if (ending !== undefined) {
             return ending;
