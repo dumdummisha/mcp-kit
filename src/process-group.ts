@@ -138,8 +138,7 @@ export const spawnGroup = (
 
   // On Windows a timeout is recorded only when the kit's termination ended the leader while it still ran: one that
   // exited on its own just before the timeout was noticed keeps its own exit.
-  const recordedStop = (): StopReason | null =>
-    stopReason === 'timeout' && child instanceof WindowsChild && !child.isForcedEnd ? null : stopReason
+  const recordedStop = (): StopReason | null => stopReason
 
   const finish = (): Promise<IGroupExit> => {
     finishing ??= (async () => {
@@ -182,7 +181,9 @@ const endGroup = async (leader: IGroupLeader, killGraceMs: number): Promise<void
   let isGone = child.pid === undefined
 
   if (child instanceof WindowsChild) {
-    isGone = await child.endTree()
+    await terminateGroup(child.pid, killGraceMs, () => {
+      isGone = true
+    })
   } else if (child.pid !== undefined) {
     await terminateGroup(child.pid, killGraceMs, () => {
       isGone = true

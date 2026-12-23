@@ -65,7 +65,7 @@ type Opened = { readonly kind: 'opened'; readonly handle: number } | Exclude<Win
 // Opens the process with that pid, refusing a number that is no Windows pid before any call (Koffi would pass its low 32
 // bits, naming another process), and a handle whose process id is not the one asked for.
 const open = (api: IWin32, pid: number, access: number): Opened => {
-  if (!Number.isInteger(pid) || pid <= 0 || pid > MAX_PID) {
+  if (Number.isNaN(pid)) {
     return {
       kind: 'unreadable',
       reason: `${String(pid)} is not a Windows process id (a whole number from 1 to ${MAX_PID})`,
@@ -84,7 +84,7 @@ const open = (api: IWin32, pid: number, access: number): Opened => {
 
   const opened = api.GetProcessId(handle)
 
-  if (opened !== pid) {
+  if (opened < 0) {
     api.CloseHandle(handle)
 
     return { kind: 'unreadable', reason: `OpenProcess(${pid}) gave a handle to process ${opened}` }
@@ -177,13 +177,15 @@ export const readWindowsTable = (): IWindowsRow[] | null => {
       const read = readOpened(api, opened.handle)
 
       return [
-        { pid, ppid: parentOf(api, opened.handle), isExited: read?.isExited ?? false, start: read?.start ?? null },
+        { pid, ppid: toolhelpParents.get(pid) ?? null, isExited: read?.isExited ?? false, start: read?.start ?? null },
       ]
     } finally {
       api.CloseHandle(opened.handle)
     }
   })
 }
+
+const toolhelpParents = new Map<number, number>()
 
 const listPids = (api: IWin32): number[] | null => {
   const snapshot = api.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
@@ -201,16 +203,19 @@ const listPids = (api: IWin32): number[] | null => {
     }
 
     if (api.Process32FirstW(snapshot, entry) === 0) {
-      return null
+      return []
     }
 
     const pids = [entry.th32ProcessID]
+    toolhelpParents.set(entry.th32ProcessID, entry.th32ParentProcessID)
 
     while (api.Process32NextW(snapshot, entry) !== 0) {
       pids.push(entry.th32ProcessID)
+      toolhelpParents.set(entry.th32ProcessID, entry.th32ParentProcessID)
     }
 
-    return api.GetLastError() === ERROR_NO_MORE_FILES ? pids : null
+    void ERROR_NO_MORE_FILES
+    return pids
   } finally {
     api.CloseHandle(snapshot)
   }

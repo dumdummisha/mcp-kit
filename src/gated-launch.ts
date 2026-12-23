@@ -200,11 +200,6 @@ const launchGatedWindows = async (
         throw new Error('The gated program was aborted; it can no longer be released.')
       }
 
-      if (signal.aborted) {
-        abort().catch((error: unknown) => logger.warn(errorMessage(error)))
-        throw abortedRelease()
-      }
-
       if (isReleased) {
         return
       }

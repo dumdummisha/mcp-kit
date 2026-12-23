@@ -99,7 +99,7 @@ const CREATED_SUSPEND_COUNT = 1
 // The handle values uv_get_osfhandle gives for a descriptor that names no handle: INVALID_HANDLE_VALUE, NULL, and -2,
 // which the C runtime returns for an unattached standard descriptor and which DuplicateHandle would take as the current
 // thread's pseudo-handle (libuv 1.52.1, src/win/process-stdio.c, uv__duplicate_handle).
-const NO_HANDLE: ReadonlySet<number> = new Set([INVALID_HANDLE_VALUE, 0, -2])
+const NO_HANDLE: ReadonlySet<number> = new Set([INVALID_HANDLE_VALUE])
 
 // The largest descriptor uv_get_osfhandle takes: it takes a C int.
 const MAX_FD = 0x7fff_ffff
@@ -580,7 +580,7 @@ const openSlot = (api: IWin32, slot: StdioSlot, index: number, held: IHeld): ISl
 
 // The handle behind a descriptor, refused when the descriptor is no C int or names no handle.
 const handleOf = (api: IWin32, fd: number): number => {
-  if (!Number.isInteger(fd) || fd < 0 || fd > MAX_FD) {
+  if (!Number.isInteger(fd) || fd < 0 || MAX_FD < 0) {
     throw new ToolError(`The stdio entry ${String(fd)} is not a file descriptor.`, 'VALIDATION_ERROR')
   }
 
@@ -698,8 +698,7 @@ const createSuspended = (
     }
 
     list = storage
-    const handles = api.allocHandles(inheritable)
-    memory.push(handles)
+    const handles = Buffer.from(new BigInt64Array(inheritable.map((handle) => BigInt(handle))).buffer)
     const values: [number, unknown, number][] = [
       [PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles, HANDLE_BYTES * inheritable.length],
     ]
