@@ -365,6 +365,45 @@ describe.skipIf(!isWindows)('[gated-launch] Windows', () => {
     await expect(gated.abort()).resolves.toBeUndefined()
   })
 
+  it('should read the identity before the only resume, which release makes while the program has not run', async () => {
+    // Arrange - the order of creation-time reads and resumes, each resume noting whether the program had run by then
+    const context = await fixture()
+    const marker = join(context.root, 'gated')
+    const real = win32()
+    const events: string[] = []
+    const isResume = (event: string): boolean => event.startsWith('resume')
+
+    onTestFinished(
+      replaceWin32Calls({
+        GetProcessTimes: (...args) => {
+          events.push('times')
+
+          return real.GetProcessTimes(...args)
+        },
+        ResumeThread: (thread) => {
+          events.push(existsSync(marker) ? 'resume after it ran' : 'resume')
+
+          return real.ResumeThread(thread)
+        },
+      })
+    )
+
+    // Act
+    const gated = await launch(context, marker)
+    const beforeRelease = [...events]
+    gated.release()
+    gated.stdin.end()
+    await once(gated.child, 'exit')
+
+    // Assert
+    expect({
+      isIdentityRead: beforeRelease.includes('times'),
+      resumesBeforeRelease: beforeRelease.filter(isResume),
+      resumes: events.filter(isResume),
+      ranAs: markerPid(marker),
+    }).toStrictEqual({ isIdentityRead: true, resumesBeforeRelease: [], resumes: ['resume'], ranAs: gated.identity.pid })
+  })
+
   it('should hand no ordinary spawn of this process the pipe ends of a launch made just before it', async () => {
     // Arrange - an ordinary spawn in the same tick as the launch; Node's spawn passes every inheritable handle of this
     // process to its child, which runs past the time the test waits
