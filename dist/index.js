@@ -19,6 +19,7 @@ export { assertPrivateIfPresent, createPrivateFile, ensurePrivateDirectory, PRIV
 export { confirmGroupEnded, GROUP_POLL_MS, KILL_GRACE_MS, skipKillGrace, spawnGroup, terminateGroup, within, } from './process-group.js';
 export { describeProcess, endProcess, inspectProcess, ownProcessIdentity, probeProcess, probeWith, processStateIn, readProcessIdentity, readProcessTable, stateOf, } from './process-identity.js';
 export { environmentValue, HEADLESS_SPAWN, mergeEnvironment, resolveProgram } from './program.js';
+export { commandLineLength, WINDOWS_COMMAND_LINE_LIMIT } from './windows-launch.js';
 export { progressOf } from './progress.js';
 export { LineRedactor, PRIVATE_KEY_WITHHELD, REDACTED, redactError, redactText, SECRET_PATTERNS, } from './redaction.js';
 export { errorResult, fitted, MAX_LINE_BYTES, stamp, textResult } from './results.js';

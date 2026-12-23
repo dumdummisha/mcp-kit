@@ -17,6 +17,7 @@ import { type Readable, type Writable } from 'node:stream'
 
 import { ToolError } from './errors.js'
 import { sleep } from './format.js'
+import { environmentKey } from './program.js'
 import { FORCED_EXIT_CODE } from './windows-identity.js'
 import {
   CREATE_BREAKAWAY_FROM_JOB,
@@ -83,9 +84,9 @@ const REQUIRED_VARIABLES = [
   'WINDIR',
 ] as const
 
-// CreateProcessW takes a command line of at most 32,767 characters, its terminating NUL included (Microsoft's
-// CreateProcessW documentation, lpCommandLine).
-const MAX_COMMAND_LINE_CHARS = 32_767
+// The most UTF-16 units a Windows command line may hold, its terminating NUL included (Microsoft's CreateProcessW
+// documentation, lpCommandLine).
+export const WINDOWS_COMMAND_LINE_LIMIT = 32_767
 
 // A HANDLE in an attribute value is pointer-sized: 8 bytes on x64, the one architecture the kit supports on Windows.
 const HANDLE_BYTES = 8
@@ -784,32 +785,45 @@ const spawnError = (launch: Pick<IWindowsLaunch, 'program' | 'args'>, windowsCod
   })
 }
 
-// The command line as the C runtime's argument parser reads it back into the same argv (Microsoft, "Parsing C
-// command-line arguments"): an argument with a space, tab, newline, vertical tab or quote, or an empty one, is quoted;
-// inside quotes a quote is escaped and the backslashes before a quote, or before the closing quote, are doubled.
-export const commandLineOf = (program: string, args: readonly string[]): Buffer => {
-  const words = [program, ...args]
+// The length of the Windows command line for `program` with `args`, in UTF-16 units with its terminating NUL: the one
+// string spawnGroup, launchGated and startDetached hand CreateProcessW, and the one Node's execFile builds for
+// runSubprocess (libuv quotes the same way). `program` is measured as it stands first in that line: the resolved
+// program, resolveProgram's answer. A launch whose length passes WINDOWS_COMMAND_LINE_LIMIT is refused before anything
+// starts, so a caller's own check against the same limit agrees with the kit's at every length.
+export const commandLineLength = (program: string, args: readonly string[]): number =>
+  commandLineText(program, args).length + 1
 
-  for (const word of words) {
+// The command line, refused when an argument holds a NUL or the line passes the limit.
+export const assertCommandLine = (program: string, args: readonly string[]): string => {
+  for (const word of [program, ...args]) {
     assertCarried(word, 'An argument')
   }
 
-  const line = words.map(quoteArgument).join(' ')
+  const line = commandLineText(program, args)
 
-  // UTF-16 code units, as CreateProcessW counts them, plus the terminating NUL.
-  if (line.length + 1 > MAX_COMMAND_LINE_CHARS) {
+  if (line.length + 1 > WINDOWS_COMMAND_LINE_LIMIT) {
     throw new ToolError(
-      `The command line is ${line.length + 1} characters, past the ${MAX_COMMAND_LINE_CHARS} Windows allows; pass ` +
-        'less in the arguments.',
+      `The command line is ${line.length + 1} UTF-16 units, past the ${WINDOWS_COMMAND_LINE_LIMIT} Windows allows; ` +
+        'pass less in the arguments.',
       'VALIDATION_ERROR'
     )
   }
 
-  return Buffer.from(`${line}\0`, 'utf16le')
+  return line
 }
 
+export const commandLineOf = (program: string, args: readonly string[]): Buffer =>
+  Buffer.from(`${assertCommandLine(program, args)}\0`, 'utf16le')
+
+const commandLineText = (program: string, args: readonly string[]): string =>
+  [program, ...args].map(quoteArgument).join(' ')
+
+// One argument as libuv quotes it for CreateProcessW (1.52.1, src/win/process.c, quote_cmd_arg), which the C runtime's
+// parser reads back whole (Microsoft, "Parsing C command-line arguments"): an empty one as "", one without a space, tab
+// or quote as it is, any other in quotes with each quote escaped and the backslashes before a quote, or before the
+// closing quote, doubled.
 export const quoteArgument = (argument: string): string => {
-  if (argument !== '' && !/[ \t\n\v"]/u.test(argument)) {
+  if (argument !== '' && !/[ \t"]/u.test(argument)) {
     return argument
   }
 
@@ -842,7 +856,7 @@ export const environmentBlock = (env: NodeJS.ProcessEnv): Buffer => {
 
     assertCarried(name, 'An environment name')
     assertCarried(value, `The value of ${name}`)
-    entries.set(name.toUpperCase(), [name, value])
+    entries.set(environmentKey(name), [name, value])
   }
 
   for (const name of REQUIRED_VARIABLES) {

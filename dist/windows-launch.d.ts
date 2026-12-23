@@ -14,6 +14,7 @@ export interface IWindowsTiming {
     readonly pollMs: number;
     readonly graceMs: number;
 }
+export declare const WINDOWS_COMMAND_LINE_LIMIT = 32767;
 export declare const ownedTree: (pid: number) => WindowsChild | undefined;
 export declare class WindowsChild extends EventEmitter {
     readonly pid: number;
@@ -63,6 +64,8 @@ export declare const launchDetachedWindows: (launch: IWindowsLaunch, graceMs: nu
     };
     readonly stdin: Socket | null;
 };
+export declare const commandLineLength: (program: string, args: readonly string[]) => number;
+export declare const assertCommandLine: (program: string, args: readonly string[]) => string;
 export declare const commandLineOf: (program: string, args: readonly string[]) => Buffer;
 export declare const quoteArgument: (argument: string) => string;
 export declare const environmentBlock: (env: NodeJS.ProcessEnv) => Buffer;

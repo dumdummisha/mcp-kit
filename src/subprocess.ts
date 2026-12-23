@@ -1,7 +1,10 @@
 import { execFile, type ExecFileException } from 'node:child_process'
 
 import { errorMessage, hasErrorCode, ToolError } from './errors.js'
-import { HEADLESS_SPAWN, resolveProgram } from './program.js'
+import { HEADLESS_SPAWN, launchEnvironment, resolveProgram } from './program.js'
+import { assertCommandLine } from './windows-launch.js'
+
+const isWindows = process.platform === 'win32'
 
 // Tools print the reason for a failure last, after any banner or progress lines.
 const STDERR_DETAIL_LINES = 3
@@ -67,10 +70,19 @@ export const runSubprocess = ({
   // execFile takes only whole milliseconds and reads 0 as unbounded; a bound below 1 ms or not finite expires at once.
   const timeout = Number.isFinite(timeoutMs) && timeoutMs >= 1 ? Math.ceil(timeoutMs) : 1
 
+  // On Windows the program is resolved in, and the child given, one spelling per environment name, and its command line
+  // is checked as spawnGroup checks it before anything starts. POSIX: as given.
+  const childEnv = env === undefined ? undefined : launchEnvironment(env)
   let program: string
 
   try {
-    program = isFakedCommand(command) ? command : resolveProgram(command, env ?? process.env)
+    // POSIX reads no folder: process.cwd() is not called there, where it throws once the folder was removed.
+    const folder = cwd ?? (isWindows ? process.cwd() : '')
+    program = isFakedCommand(command) ? command : resolveProgram(command, childEnv ?? process.env, folder)
+
+    if (isWindows && !isFakedCommand(command)) {
+      assertCommandLine(program, args)
+    }
   } catch (error) {
     return Promise.reject(
       new ToolError(
@@ -91,7 +103,7 @@ export const runSubprocess = ({
         timeout,
         killSignal: 'SIGKILL',
         signal,
-        env,
+        env: childEnv,
         cwd,
         encoding: 'utf8',
         maxBuffer: maxOutputBytes,

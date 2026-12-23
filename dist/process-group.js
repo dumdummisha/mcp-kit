@@ -4,7 +4,7 @@ import { performance } from 'node:perf_hooks';
 import { errorMessage, hasErrorCode, ToolError } from './errors.js';
 import { sleep } from './format.js';
 import { Logger } from './logger.js';
-import { HEADLESS_SPAWN, resolveProgram } from './program.js';
+import { HEADLESS_SPAWN, launchEnvironment, resolveProgram } from './program.js';
 import { launchWindows, ownedTree, WindowsChild } from './windows-launch.js';
 const logger = new Logger('ProcessGroup');
 const isWindows = process.platform === 'win32';
@@ -227,7 +227,8 @@ const signalGroup = (pid, signalName) => {
 const startWindowsTree = ({ program, args, cwd, env, stdio, killGraceMs, }) => {
     let child;
     try {
-        child = launchWindows({ program: resolveProgram(program, env), args, cwd, env, stdio: windowsSlots(stdio) }, { pollMs: GROUP_POLL_MS, graceMs: killGraceMs });
+        const launchEnv = launchEnvironment(env);
+        child = launchWindows({ program: resolveProgram(program, launchEnv, cwd), args, cwd, env: launchEnv, stdio: windowsSlots(stdio) }, { pollMs: GROUP_POLL_MS, graceMs: killGraceMs });
     }
     catch (error) {
         return failedChild(program, error);

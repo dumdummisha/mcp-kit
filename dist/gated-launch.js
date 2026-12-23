@@ -11,7 +11,7 @@ import { errorMessage, ToolError } from './errors.js';
 import { Logger } from './logger.js';
 import { confirmGroupEnded, GROUP_POLL_MS, KILL_GRACE_MS, within } from './process-group.js';
 import { readProcessIdentity } from './process-identity.js';
-import { HEADLESS_SPAWN, resolveProgram } from './program.js';
+import { HEADLESS_SPAWN, launchEnvironment, resolveProgram } from './program.js';
 import { launchWindows } from './windows-launch.js';
 // The gate: `read` takes the release line from descriptor 3, a pipe only the kit writes, and `exec` closes that
 // descriptor for the program, so the program's stdin is its own and no input releases it. `exec` keeps the pid and the
@@ -91,7 +91,8 @@ const launchGatedPosix = async ({ program, args, cwd, env }, signal) => {
     }
 };
 const launchGatedWindows = async ({ program, args, cwd, env }, signal) => {
-    const child = launchWindows({ program: resolveProgram(program, env), args, cwd, env, stdio: ['pipe', 'pipe', 'pipe'] }, { pollMs: GROUP_POLL_MS, graceMs: KILL_GRACE_MS });
+    const launchEnv = launchEnvironment(env);
+    const child = launchWindows({ program: resolveProgram(program, launchEnv, cwd), args, cwd, env: launchEnv, stdio: ['pipe', 'pipe', 'pipe'] }, { pollMs: GROUP_POLL_MS, graceMs: KILL_GRACE_MS });
     const exited = new Promise((resolve) => child.once('exit', () => resolve()));
     const streamsClosed = new Promise((resolve) => child.once('close', () => resolve()));
     // A failure to observe the program ends its tree and is reported here; abort() then fails on the missing exit.

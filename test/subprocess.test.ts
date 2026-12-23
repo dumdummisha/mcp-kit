@@ -6,6 +6,7 @@ import { describe, expect, it, onTestFinished } from 'vitest'
 
 import { sleep } from '../src/format.js'
 import { runSubprocess, stderrDetail } from '../src/subprocess.js'
+import { WINDOWS_COMMAND_LINE_LIMIT } from '../src/windows-launch.js'
 import { isProcessRunning, killRecorded, recordedPid, writeDeafScript } from '../src/testing/process-fixture.js'
 
 // Far longer than any child here takes, so only the cases that wait on purpose meet a deadline.
@@ -160,6 +161,32 @@ describe('[subprocess] runSubprocess', () => {
 
     // Assert
     expect(spawns).toBe(starts)
+  })
+})
+
+// Windows starts a program with one command line: runSubprocess checks it as spawnGroup does, before anything starts.
+describe.skipIf(!isWindows)('[subprocess] runSubprocess on Windows', () => {
+  it.for<[string, string[]]>([
+    ['an argument holding a NUL', ['a\0b']],
+    ['a command line one unit past the Windows limit', ['x'.repeat(WINDOWS_COMMAND_LINE_LIMIT)]],
+  ])('should refuse %s with a validation error before it starts', async ([, args]) => {
+    // Arrange
+    let spawns = 0
+
+    // Act
+    const attempt = runSubprocess({
+      command: process.execPath,
+      args,
+      timeoutMs: LONG_TIMEOUT_MS,
+      label: 'tool',
+      onSpawn: () => {
+        spawns += 1
+      },
+    })
+
+    // Assert
+    await expect(attempt).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+    expect(spawns).toBe(0)
   })
 })
 

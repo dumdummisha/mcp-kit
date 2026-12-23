@@ -6,7 +6,7 @@ import { type Readable, type Writable } from 'node:stream'
 import { errorMessage, hasErrorCode, ToolError } from './errors.js'
 import { sleep } from './format.js'
 import { Logger } from './logger.js'
-import { HEADLESS_SPAWN, resolveProgram } from './program.js'
+import { HEADLESS_SPAWN, launchEnvironment, resolveProgram } from './program.js'
 import { launchWindows, ownedTree, type StdioSlot, WindowsChild } from './windows-launch.js'
 
 const logger = new Logger('ProcessGroup')
@@ -357,8 +357,10 @@ const startWindowsTree = ({
   let child: WindowsChild
 
   try {
+    const launchEnv = launchEnvironment(env)
+
     child = launchWindows(
-      { program: resolveProgram(program, env), args, cwd, env, stdio: windowsSlots(stdio) },
+      { program: resolveProgram(program, launchEnv, cwd), args, cwd, env: launchEnv, stdio: windowsSlots(stdio) },
       { pollMs: GROUP_POLL_MS, graceMs: killGraceMs }
     )
   } catch (error) {

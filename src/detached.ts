@@ -9,7 +9,7 @@ import { type Writable } from 'node:stream'
 import { ToolError } from './errors.js'
 import { KILL_GRACE_MS } from './process-group.js'
 import { type IProcessIdentity, readProcessIdentity } from './process-identity.js'
-import { HEADLESS_SPAWN, resolveProgram } from './program.js'
+import { HEADLESS_SPAWN, launchEnvironment, resolveProgram } from './program.js'
 import { launchDetachedWindows } from './windows-launch.js'
 
 export interface IDetachedLaunch {
@@ -36,7 +36,12 @@ const isWindows = process.platform === 'win32'
 // whose identity cannot be read is killed and the start rejects, since no caller could judge it later.
 export const startDetached = async ({ program, args, cwd, env, stdio }: IDetachedLaunch): Promise<IDetachedProcess> => {
   if (isWindows) {
-    return launchDetachedWindows({ program: resolveProgram(program, env), args, cwd, env, stdio }, KILL_GRACE_MS)
+    const launchEnv = launchEnvironment(env)
+
+    return launchDetachedWindows(
+      { program: resolveProgram(program, launchEnv, cwd), args, cwd, env: launchEnv, stdio },
+      KILL_GRACE_MS
+    )
   }
 
   const child = spawn(program, args, { cwd, env, stdio: [...stdio], detached: true, ...HEADLESS_SPAWN })

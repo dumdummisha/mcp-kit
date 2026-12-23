@@ -13,7 +13,7 @@ import { errorMessage, ToolError } from './errors.js'
 import { Logger } from './logger.js'
 import { confirmGroupEnded, GROUP_POLL_MS, type IOwnedChild, KILL_GRACE_MS, within } from './process-group.js'
 import { type IProcessIdentity, readProcessIdentity } from './process-identity.js'
-import { HEADLESS_SPAWN, resolveProgram } from './program.js'
+import { HEADLESS_SPAWN, launchEnvironment, resolveProgram } from './program.js'
 import { launchWindows, type WindowsChild } from './windows-launch.js'
 
 export interface IGatedLaunch {
@@ -140,8 +140,10 @@ const launchGatedWindows = async (
   { program, args, cwd, env }: IGatedLaunch,
   signal: AbortSignal
 ): Promise<IGatedProcess> => {
+  const launchEnv = launchEnvironment(env)
+
   const child: WindowsChild = launchWindows(
-    { program: resolveProgram(program, env), args, cwd, env, stdio: ['pipe', 'pipe', 'pipe'] },
+    { program: resolveProgram(program, launchEnv, cwd), args, cwd, env: launchEnv, stdio: ['pipe', 'pipe', 'pipe'] },
     { pollMs: GROUP_POLL_MS, graceMs: KILL_GRACE_MS }
   )
 

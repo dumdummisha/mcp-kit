@@ -97,6 +97,7 @@ export {
   stateOf,
 } from './process-identity.js'
 export { environmentValue, HEADLESS_SPAWN, mergeEnvironment, resolveProgram } from './program.js'
+export { commandLineLength, WINDOWS_COMMAND_LINE_LIMIT } from './windows-launch.js'
 export { progressOf } from './progress.js'
 export {
   LineRedactor,
