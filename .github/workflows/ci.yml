@@ -27,7 +27,9 @@ jobs:
       - name: dist/ matches the sources
         run: |
           git diff --exit-code -- dist
-          test -z "$(git status --porcelain -- dist)" || { git status --porcelain -- dist; exit 1; }
+          # Its own command, so a failed read stops the step (bash -e) instead of reading as an empty status.
+          status=$(git status --porcelain -- dist)
+          test -z "$status" || { printf '%s\n' "$status"; exit 1; }
       # Builds a fixture package with the kit and drives the staged copy over stdio; CI sets CI, so nothing skips.
       - run: pnpm test:smoke
 
@@ -53,7 +55,9 @@ jobs:
       - name: dist/ matches the sources
         run: |
           git diff --exit-code -- dist
-          test -z "$(git status --porcelain -- dist)" || { git status --porcelain -- dist; exit 1; }
+          # Its own command, so a failed read stops the step (bash -e) instead of reading as an empty status.
+          status=$(git status --porcelain -- dist)
+          test -z "$status" || { printf '%s\n' "$status"; exit 1; }
       - run: pnpm test:smoke
 
   # A package made from the template, with the kit pinned at this commit, passes its own CI steps at once.
