@@ -365,7 +365,7 @@ export const launchDetachedWindows = (launch, graceMs) => {
             api.TerminateProcess(hProcess, FORCED_EXIT_CODE);
             api.WaitForSingleObject(hProcess, graceMs);
             throw new ToolError(`${launch.program} was not started: it is not proven outside the Jobs of this process (${reason}), so it ` +
-                'could end with them.', 'INTERNAL_ERROR');
+                `could end with them; its process ${dwProcessId} was ended before it ran.`, 'INTERNAL_ERROR');
         }
         const start = creationTime(api, hProcess);
         closeChildEnds(slots, held);

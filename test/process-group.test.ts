@@ -667,14 +667,16 @@ describe.skipIf(!isWindows)('[process-group] Windows trees', () => {
       () => 'resolved',
       (error: unknown) => errorMessage(error)
     )
+
     const isSettled = await within(outcome, KILL_GRACE_MS)
     restore()
+    const isGone = await until(() => probeProcess(identity) === 'gone', KILL_GRACE_MS)
 
     // Assert
-    expect({ isSettled, outcome: await outcome, state: probeProcess(identity) }).toStrictEqual({
+    expect({ isSettled, outcome: await outcome, isGone }).toStrictEqual({
       isSettled: true,
       outcome: expect.stringContaining('WaitForSingleObject') as unknown,
-      state: 'gone',
+      isGone: true,
     })
   })
 

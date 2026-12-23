@@ -13,12 +13,13 @@ import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vites
 import { startDetached } from '../src/detached.js'
 import { sleep } from '../src/format.js'
 import { GROUP_POLL_MS, KILL_GRACE_MS, spawnGroup } from '../src/process-group.js'
-import { endProcess, type IProcessIdentity, probeProcess } from '../src/process-identity.js'
+import { endProcess, inspectProcess, type IProcessIdentity, probeProcess } from '../src/process-identity.js'
 import {
   JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
   JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
   PROCESS_QUERY_LIMITED_INFORMATION,
   PROCESS_TERMINATE,
+  replaceWin32Calls,
   win32,
 } from '../src/win32.js'
 
@@ -97,7 +98,21 @@ const answerOf = async (stdout: Readable): Promise<{ identity?: IProcessIdentity
 
 describe('[detached] startDetached', () => {
   it('should start a program that runs on its own, its identity read and its stdin a pipe the caller writes', async () => {
-    // Arrange - a host that records what its stdin gives once it ends, then runs on
+    // Arrange - a host that records what its stdin gives once it ends, then runs on. On Windows the check that it left
+    // every Job of this process reports that it did: the CI runner holds each step in a Job no descendant can leave, so
+    // the real check refuses there (the Windows cases below show both outcomes); this case shows the rest of the start.
+    if (isWindows) {
+      onTestFinished(
+        replaceWin32Calls({
+          IsProcessInJob: (_process, _job, result) => {
+            result[0] = 0
+
+            return 1
+          },
+        })
+      )
+    }
+
     const root = await fixtureRoot()
     const received = join(root, 'received')
     const host = join(root, 'host.mjs')
@@ -169,9 +184,10 @@ describe.skipIf(!isWindows)('[detached] Windows Jobs', () => {
     expect(await answer).toStrictEqual({ error: expect.stringContaining('allows no breakaway') as unknown })
   })
 
-  it('should start a program outside a Job that allows breakaway, so that it outlives the Job', async () => {
+  it('should leave a Job that allows breakaway, starting a program that outlives it or refusing when an outer Job keeps it', async () => {
     // Arrange - a Job of the test's own that allows breakaway and ends its members once its handle closes; the starter
-    // is put in it before it starts anything
+    // is put in it before it starts anything. The test runs inside whatever Jobs its runner holds it in: where one of
+    // them keeps every descendant (GitHub's Windows runner does), the start must be refused, its program ended.
     const api = win32()
     const { default: koffi } = await import('koffi')
 
@@ -218,21 +234,36 @@ describe.skipIf(!isWindows)('[detached] Windows Jobs', () => {
     const isAssigned = assign(job, handle) !== 0
     api.CloseHandle(handle)
     const answer = answerOf(starter.stdout)
-    starter.stdin.write('go\n')
-    const { identity } = await answer
 
+    // Act
+    starter.stdin.write('go\n')
+    const { identity, error } = await answer
+
+    // Assert - a refusal names the outer Job, never this Job's breakaway, and the program it ended is gone
     if (identity === undefined) {
-      throw new Error('the starter reported no identity')
+      const ended = Number(/its process (\d+) was ended/u.exec(error ?? '')?.[1])
+      const inspection = inspectProcess(ended)
+
+      expect({
+        isAssigned,
+        error,
+        isEnded: inspection.kind === 'absent' || (inspection.kind === 'present' && inspection.entry.isZombie),
+      }).toStrictEqual({
+        isAssigned: true,
+        error: expect.stringContaining(
+          'it was created inside a Job of this process although breakaway was asked for'
+        ) as unknown,
+        isEnded: true,
+      })
+
+      return
     }
 
+    // Assert - a start outlives the Job it was made in, and runs in no Job at all
     ownHost(identity)
-
-    // Act - closing the Job ends the starter
     api.CloseHandle(job)
     isJobOpen = false
     await starterExited
-
-    // Assert
     const hostHandle = api.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, identity.pid)
     const inJob = [1]
     api.IsProcessInJob(hostHandle, 0, inJob)
