@@ -15,6 +15,7 @@ import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from 'v
 import { sleep } from '../src/format.js'
 import { ownerClient } from '../src/owner-client.js'
 import { GROUP_POLL_MS } from '../src/process-group.js'
+import { mergeEnvironment } from '../src/program.js'
 import { createSignIn, type ISignIn, type IStartResult, NO_TARGET, type NoTarget } from '../src/sign-in.js'
 import { mockOpeningBrowser } from '../src/testing/browsers.js'
 import { boundPort } from '../src/testing/listeners.js'
@@ -32,6 +33,7 @@ vi.mock('node:os', async (importOriginal) => {
 
 home.path = await mkdtemp(join(tmpdir(), 'mcp-kit-sign-in-processes-'))
 
+const isWindows = process.platform === 'win32'
 const CHILD_SOURCE = fileURLToPath(new URL('fixtures/sign-in-child.ts', import.meta.url))
 const UNCANCELLED = new AbortController().signal
 
@@ -81,7 +83,8 @@ const spawnChild = (
   env: Record<string, string> = {}
 ): IChild => {
   const child: ChildProcess = spawn(process.execPath, [bundle, mode, server], {
-    env: { ...process.env, ...env, HOME: home.path },
+    // os.homedir() reads HOME on POSIX and USERPROFILE on Windows.
+    env: mergeEnvironment(process.env, { ...env, HOME: home.path, USERPROFILE: home.path }),
     stdio: ['pipe', 'pipe', 'inherit'],
   })
 
@@ -212,6 +215,8 @@ const isGroupAlive = (group: number): boolean => {
   }
 }
 
+// The CLI cases run the kit's CLI sign-in, whose guard and stand-ins are POSIX shell programs (with a FIFO, pgrep and
+// pkill): on Windows a CLI sign-in is refused before it starts, as test/sign-in-cli.test.ts covers, so they are skipped.
 describe('[sign-in] Attempts - across processes', () => {
   it('should give the attempt to one of two contenders and the same attempt to the other', async () => {
     // Arrange
@@ -363,7 +368,7 @@ describe('[sign-in] Attempts - across processes', () => {
     expect(await parent.store('newer')).toMatchObject({ outcome: 'started', attempt: { phase: 'signed_in' } })
   })
 
-  it('should return from a cancel by another process only once the owner’s CLI is gone', async () => {
+  it.skipIf(isWindows)('should return from a cancel by another process only once the owner’s CLI is gone', async () => {
     // Arrange
     const server = nextServer()
     const parent = parentFor(server)
@@ -378,97 +383,109 @@ describe('[sign-in] Attempts - across processes', () => {
     expect(isProcessRunning(pid)).toBe(false)
   })
 
-  it('should end the CLI’s whole process group when its owner is killed with SIGKILL mid-approval', async () => {
-    // Arrange
-    const server = nextServer()
-    const cli = await cliWork()
-    const owner = spawnChild('cli', server, cli.env)
-    await started(owner)
-    const group = groupOf(await cli.pid())
+  it.skipIf(isWindows)(
+    'should end the CLI’s whole process group when its owner is killed with SIGKILL mid-approval',
+    async () => {
+      // Arrange
+      const server = nextServer()
+      const cli = await cliWork()
+      const owner = spawnChild('cli', server, cli.env)
+      await started(owner)
+      const group = groupOf(await cli.pid())
 
-    // Act
-    await owner.kill()
+      // Act
+      await owner.kill()
 
-    while (isGroupAlive(group)) {
-      await sleep(GROUP_POLL_MS)
+      while (isGroupAlive(group)) {
+        await sleep(GROUP_POLL_MS)
+      }
+
+      // Assert - reaching here means the group is gone; the test's timeout is the bound
+      expect(isGroupAlive(group)).toBe(false)
     }
+  )
 
-    // Assert - reaching here means the group is gone; the test's timeout is the bound
-    expect(isGroupAlive(group)).toBe(false)
-  })
+  it.skipIf(isWindows)(
+    'should return from a cancel of a dead owner’s CLI attempt only once the CLI’s process group is gone',
+    async () => {
+      // Arrange - the owner dies mid-approval; its guard kills the CLI on its own schedule
+      const server = nextServer()
+      const parent = parentFor(server)
+      const cli = await cliWork()
+      const owner = spawnChild('cli', server, cli.env)
+      const { attempt } = await started(owner)
+      const group = groupOf(await cli.pid())
+      await owner.kill()
 
-  it('should return from a cancel of a dead owner’s CLI attempt only once the CLI’s process group is gone', async () => {
-    // Arrange - the owner dies mid-approval; its guard kills the CLI on its own schedule
-    const server = nextServer()
-    const parent = parentFor(server)
-    const cli = await cliWork()
-    const owner = spawnChild('cli', server, cli.env)
-    const { attempt } = await started(owner)
-    const group = groupOf(await cli.pid())
-    await owner.kill()
+      // Act
+      const cancelled = await parent.signIn.cancel(attempt.attemptId, UNCANCELLED)
 
-    // Act
-    const cancelled = await parent.signIn.cancel(attempt.attemptId, UNCANCELLED)
-
-    // Assert
-    expect(isGroupAlive(group)).toBe(false)
-    expect(cancelled).toMatchObject({ phase: 'interrupted', outcome: 'The server process that owned it ended.' })
-  })
-
-  it('should never start the CLI when its owner dies before the CLI’s group is recorded', async () => {
-    // Arrange - the owner's record of the group waits for a state database it holds itself, and its guard is up
-    const server = nextServer()
-    const cli = await cliWork()
-    const owner = spawnChild('cli', server, { ...cli.env, CHILD_HOLD_STATE: '1' })
-    await owner.next((event) => event.holding === true)
-    const isGuardRunning = (): boolean => matchProcesses('pgrep', [], join(cli.work, 'cli'))
-
-    while (!isGuardRunning()) {
-      await sleep(GROUP_POLL_MS)
+      // Assert
+      expect(isGroupAlive(group)).toBe(false)
+      expect(cancelled).toMatchObject({ phase: 'interrupted', outcome: 'The server process that owned it ended.' })
     }
+  )
 
-    // Ten poll periods: far longer than a CLI the guard had started would take to write its pid, its first command.
-    await sleep(GROUP_POLL_MS * 10)
+  it.skipIf(isWindows)(
+    'should never start the CLI when its owner dies before the CLI’s group is recorded',
+    async () => {
+      // Arrange - the owner's record of the group waits for a state database it holds itself, and its guard is up
+      const server = nextServer()
+      const cli = await cliWork()
+      const owner = spawnChild('cli', server, { ...cli.env, CHILD_HOLD_STATE: '1' })
+      await owner.next((event) => event.holding === true)
+      const isGuardRunning = (): boolean => matchProcesses('pgrep', [], join(cli.work, 'cli'))
 
-    // Act
-    await owner.kill()
+      while (!isGuardRunning()) {
+        await sleep(GROUP_POLL_MS)
+      }
 
-    while (isGuardRunning()) {
-      await sleep(GROUP_POLL_MS)
+      // Ten poll periods: far longer than a CLI the guard had started would take to write its pid, its first command.
+      await sleep(GROUP_POLL_MS * 10)
+
+      // Act
+      await owner.kill()
+
+      while (isGuardRunning()) {
+        await sleep(GROUP_POLL_MS)
+      }
+
+      // Assert - the guard ended without starting the CLI, which writes its pid first thing
+      expect(existsSync(join(cli.work, 'pid'))).toBe(false)
     }
+  )
 
-    // Assert - the guard ended without starting the CLI, which writes its pid first thing
-    expect(existsSync(join(cli.work, 'pid'))).toBe(false)
-  })
+  it.skipIf(isWindows)(
+    'should keep the guard watching through a cancel’s SIGTERM, so the owner’s death during the grace ends the CLI',
+    async () => {
+      // Arrange - a CLI that survives SIGTERM, whose owner stops it on a cancel
+      const server = nextServer()
+      const parent = parentFor(server)
+      const cli = await cliWork(FAKE_CLI_IGNORING_TERM)
+      const owner = spawnChild('cli', server, cli.env)
+      const { attempt } = await started(owner)
+      const group = groupOf(await cli.pid())
+      const stopWaiting = new AbortController()
+      onTestFinished(() => stopWaiting.abort())
+      const cancelling = parent.signIn.cancel(attempt.attemptId, stopWaiting.signal).catch((error: unknown) => error)
 
-  it('should keep the guard watching through a cancel’s SIGTERM, so the owner’s death during the grace ends the CLI', async () => {
-    // Arrange - a CLI that survives SIGTERM, whose owner stops it on a cancel
-    const server = nextServer()
-    const parent = parentFor(server)
-    const cli = await cliWork(FAKE_CLI_IGNORING_TERM)
-    const owner = spawnChild('cli', server, cli.env)
-    const { attempt } = await started(owner)
-    const group = groupOf(await cli.pid())
-    const stopWaiting = new AbortController()
-    onTestFinished(() => stopWaiting.abort())
-    const cancelling = parent.signIn.cancel(attempt.attemptId, stopWaiting.signal).catch((error: unknown) => error)
+      while (!existsSync(join(cli.work, 'termed'))) {
+        await sleep(GROUP_POLL_MS)
+      }
 
-    while (!existsSync(join(cli.work, 'termed'))) {
-      await sleep(GROUP_POLL_MS)
+      // Act - the owner dies during the SIGTERM grace, so its own SIGKILL never comes
+      await owner.kill()
+
+      while (isGroupAlive(group)) {
+        await sleep(GROUP_POLL_MS)
+      }
+
+      // Assert - reaching here means the group is gone; the test's timeout is the bound
+      expect(isGroupAlive(group)).toBe(false)
+      // Recorded while the owner still held the claim; the cancel returns once the group is gone.
+      expect(await cancelling).toMatchObject({ phase: 'cancelled', outcome: 'Cancelled with test_login_cancel.' })
     }
-
-    // Act - the owner dies during the SIGTERM grace, so its own SIGKILL never comes
-    await owner.kill()
-
-    while (isGroupAlive(group)) {
-      await sleep(GROUP_POLL_MS)
-    }
-
-    // Assert - reaching here means the group is gone; the test's timeout is the bound
-    expect(isGroupAlive(group)).toBe(false)
-    // Recorded while the owner still held the claim; the cancel returns once the group is gone.
-    expect(await cancelling).toMatchObject({ phase: 'cancelled', outcome: 'Cancelled with test_login_cancel.' })
-  })
+  )
 
   it('should never let a commit undo a logout that races it', async () => {
     // Arrange
