@@ -9,34 +9,41 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { errorMessage, ToolError } from './errors.js';
 import { Logger } from './logger.js';
-import { GROUP_POLL_MS, KILL_GRACE_MS, ownWindowsTree, terminateGroup, within, } from './process-group.js';
+import { confirmGroupEnded, GROUP_POLL_MS, KILL_GRACE_MS, within } from './process-group.js';
 import { readProcessIdentity } from './process-identity.js';
 import { HEADLESS_SPAWN, resolveProgram } from './program.js';
 import { launchWindows } from './windows-launch.js';
-// The gate: `read` takes only its own line from the pipe (a shell reads a pipe a byte at a time, so the program's input
-// stays whole), and `exec` keeps the pid and the start time, so the registered identity is the program's; the
-// gated-launch tests check both.
+// The gate: `read` takes the release line from descriptor 3, a pipe only the kit writes, and `exec` closes that
+// descriptor for the program, so the program's stdin is its own and no input releases it. `exec` keeps the pid and the
+// start time, so the registered identity is the program's; the gated-launch tests check all three.
 const GATE_SHELL = '/bin/sh';
-const GATE_SCRIPT = 'read -r _ && exec "$0" "$@"';
+const GATE_SCRIPT = 'read -r _ <&3 && exec "$0" "$@" 3<&-';
 const GATE_RELEASE = '\n';
+const RELEASE_FD = 3;
 const isWindows = process.platform === 'win32';
 const logger = new Logger('GatedLaunch');
 // Starts the program gated and reads its identity. A signal aborted before or during the launch ends what was started
 // and rejects with a ToolError coded ABORTED; a program gone before its identity could be read rejects too, after the
-// same cleanup.
+// same cleanup. The signal covers the launch until this settles: from then on the caller owns the gate, and on a
+// cancellation (or a failure of its own while registering the identity) it must await abort(). release() refuses once
+// the signal is aborted.
 export const launchGated = async (launch, signal) => {
     if (signal.aborted) {
         throw new ToolError('The launch was aborted before it started.', 'ABORTED');
     }
     return isWindows ? launchGatedWindows(launch, signal) : launchGatedPosix(launch, signal);
 };
+const abortedRelease = () => new ToolError('The launch was aborted before the program was released.', 'ABORTED');
 const launchGatedPosix = async ({ program, args, cwd, env }, signal) => {
     const child = spawn(GATE_SHELL, ['-c', GATE_SCRIPT, program, ...args], {
         cwd,
         env,
-        stdio: ['pipe', 'pipe', 'pipe'],
+        stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
         ...HEADLESS_SPAWN,
     });
+    const gate = child.stdio[RELEASE_FD];
+    // The shell ends without running the program when the gate closes unreleased; its exit reports that.
+    gate.on('error', () => undefined);
     const exited = once(child, 'exit').then(() => undefined);
     exited.catch(() => undefined);
     let isAborted = false;
@@ -53,6 +60,9 @@ const launchGatedPosix = async ({ program, args, cwd, env }, signal) => {
     try {
         await once(child, 'spawn');
         const identity = await readIdentity(child.pid, signal);
+        if (signal.aborted) {
+            throw abortedRelease();
+        }
         return {
             identity,
             child,
@@ -63,9 +73,13 @@ const launchGatedPosix = async ({ program, args, cwd, env }, signal) => {
                 if (isAborted) {
                     throw new Error('The gated program was aborted; it can no longer be released.');
                 }
+                if (signal.aborted) {
+                    abort().catch((error) => logger.warn(errorMessage(error)));
+                    throw abortedRelease();
+                }
                 if (!isReleased) {
                     isReleased = true;
-                    child.stdin.write(GATE_RELEASE);
+                    gate.end(GATE_RELEASE);
                 }
             },
             abort,
@@ -77,21 +91,20 @@ const launchGatedPosix = async ({ program, args, cwd, env }, signal) => {
     }
 };
 const launchGatedWindows = async ({ program, args, cwd, env }, signal) => {
-    const child = launchWindows({ program: resolveProgram(program, env), args, cwd, env, stdio: ['pipe', 'pipe', 'pipe'] }, GROUP_POLL_MS);
-    ownWindowsTree(child);
+    const child = launchWindows({ program: resolveProgram(program, env), args, cwd, env, stdio: ['pipe', 'pipe', 'pipe'] }, { pollMs: GROUP_POLL_MS, graceMs: KILL_GRACE_MS });
+    const exited = new Promise((resolve) => child.once('exit', () => resolve()));
+    const streamsClosed = new Promise((resolve) => child.once('close', () => resolve()));
+    // A failure to observe the program ends its tree and is reported here; abort() then fails on the missing exit.
+    child.on('error', (error) => logger.warn(errorMessage(error)));
     let isAborted = false;
     let isReleased = false;
     let ending;
-    // Ends the Job once: at an abort, or once the program has exited, so nothing it started outlives it.
+    // Ends the Job once: at an abort, or once the program has exited, so nothing it started outlives it; then waits, within
+    // the grace, for the exit to be recorded and the pipes to close, and destroys a pipe a process outside the tree held.
     const endTree = () => {
         ending ??= (async () => {
-            let isGone = false;
-            await terminateGroup(child.pid, KILL_GRACE_MS, () => {
-                isGone = true;
-            });
-            if (!isGone) {
-                throw new ToolError(`The Job of the gated program (pid ${child.pid}) still has members after it was terminated.`, 'INTERNAL_ERROR');
-            }
+            const isGone = await child.endTree();
+            await confirmGroupEnded({ child, exited, streamsClosed }, isGone, KILL_GRACE_MS);
         })();
         return ending;
     };
@@ -110,7 +123,7 @@ const launchGatedWindows = async ({ program, args, cwd, env }, signal) => {
     // The identity comes from the creation time read at the launch; an abort that arrived meanwhile wins.
     if (signal.aborted) {
         await abort();
-        throw new ToolError('The launch was aborted before the program was released.', 'ABORTED');
+        throw abortedRelease();
     }
     return {
         identity: { pid: child.pid, start: child.start },
@@ -122,12 +135,21 @@ const launchGatedWindows = async ({ program, args, cwd, env }, signal) => {
             if (isAborted) {
                 throw new Error('The gated program was aborted; it can no longer be released.');
             }
-            if (!isReleased) {
-                isReleased = true;
-                if (!child.resume()) {
-                    throw new Error(`The gated program (pid ${child.pid}) could not be resumed.`);
-                }
+            if (signal.aborted) {
+                abort().catch((error) => logger.warn(errorMessage(error)));
+                throw abortedRelease();
             }
+            if (isReleased) {
+                return;
+            }
+            try {
+                child.resume();
+            }
+            catch (error) {
+                abort().catch((abortError) => logger.warn(errorMessage(abortError)));
+                throw error;
+            }
+            isReleased = true;
         },
         abort,
     };

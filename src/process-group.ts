@@ -7,7 +7,7 @@ import { errorMessage, hasErrorCode, ToolError } from './errors.js'
 import { sleep } from './format.js'
 import { Logger } from './logger.js'
 import { HEADLESS_SPAWN, resolveProgram } from './program.js'
-import { launchWindows, type StdioSlot, WindowsChild } from './windows-launch.js'
+import { launchWindows, ownedTree, type StdioSlot, WindowsChild } from './windows-launch.js'
 
 const logger = new Logger('ProcessGroup')
 
@@ -103,7 +103,7 @@ export const spawnGroup = (
   signal: AbortSignal
 ): IGroupProcess => {
   const child: IOwnedChild = isWindows
-    ? startWindowsTree({ program, args, cwd, env, stdio })
+    ? startWindowsTree({ program, args, cwd, env, stdio, killGraceMs })
     : spawn(program, args, { cwd, env, stdio, detached: true, ...HEADLESS_SPAWN })
   let stopReason: StopReason | null = null
   let finishing: Promise<IGroupExit> | null = null
@@ -136,11 +136,16 @@ export const spawnGroup = (
   const streamsClosed = new Promise<void>((resolve) => child.once('close', () => resolve()))
   const spawnFailed = new Promise<never>((_, reject) => child.once('error', reject))
 
+  // On Windows a timeout is recorded only when the kit's termination ended the leader while it still ran: one that
+  // exited on its own just before the timeout was noticed keeps its own exit.
+  const recordedStop = (): StopReason | null =>
+    stopReason === 'timeout' && child instanceof WindowsChild && !child.isForcedEnd ? null : stopReason
+
   const finish = (): Promise<IGroupExit> => {
     finishing ??= (async () => {
       await endGroup({ child, exited, streamsClosed }, killGraceMs)
 
-      return { ...(await exited), stopReason }
+      return { ...(await exited), stopReason: recordedStop() }
     })()
 
     return finishing
@@ -170,12 +175,16 @@ export interface IGroupLeader {
 // SIGKILL after the grace. Resolves once the leader has exited, the group is gone and the pipes have closed, and every
 // wait is bounded by the grace: it fails when the leader or a group member survives SIGKILL, and a pipe still held open
 // past the grace by a process that left the group is destroyed.
+// On Windows the group's own child ends its tree, so the end joins any stop already made through terminateGroup instead
+// of looking the tree up by a pid.
 const endGroup = async (leader: IGroupLeader, killGraceMs: number): Promise<void> => {
-  const { pid } = leader.child
-  let isGone = pid === undefined
+  const { child } = leader
+  let isGone = child.pid === undefined
 
-  if (pid !== undefined) {
-    await terminateGroup(pid, killGraceMs, () => {
+  if (child instanceof WindowsChild) {
+    isGone = await child.endTree()
+  } else if (child.pid !== undefined) {
+    await terminateGroup(child.pid, killGraceMs, () => {
       isGone = true
     })
   }
@@ -190,10 +199,12 @@ const endGroup = async (leader: IGroupLeader, killGraceMs: number): Promise<void
 // synchronously at the observation, before anything else does (a signal listener later in the same dispatch, the
 // host's exit), so a caller with other paths that signal the group retires them in it, not after this promise settles.
 // Windows: pid names a tree this process started (spawnGroup, launchGated); its Job is terminated at once and onGone
-// runs once the Job holds no process, within the grace. Any other pid is a ToolError: a pid names no Job.
+// runs once the Job holds no process, within the grace the tree was started with. A tree already being ended is joined:
+// onGone runs when that end proves the tree gone, at once when it already has. Any other pid is a ToolError: a pid
+// names no Job.
 export const terminateGroup = async (pid: number, killGraceMs: number, onGone: () => void): Promise<void> => {
   if (isWindows) {
-    return terminateWindowsTree(pid, killGraceMs, onGone)
+    return terminateWindowsTree(pid, onGone)
   }
 
   for (const signalName of ['SIGTERM', 'SIGKILL'] as const) {
@@ -226,8 +237,8 @@ export const confirmGroupEnded = async (
 
   if (!isGone) {
     throw new ToolError(
-      isWindows
-        ? `The Job of process ${child.pid} still has members after it was terminated.`
+      child instanceof WindowsChild
+        ? `The Job of process ${child.pid} was not proven empty after it was terminated: ${child.endProblem ?? 'unknown'}.`
         : `Process group ${child.pid} still has members after SIGKILL.`,
       'INTERNAL_ERROR'
     )
@@ -335,48 +346,45 @@ const signalGroup = (pid: number, signalName: NodeJS.Signals): boolean => {
   return true
 }
 
-// Windows: the trees this process owns, by the pid of the program that leads each, so terminateGroup finds a Job by the
-// id POSIX would signal. A tree leaves the map once its Job is proven empty and released.
-const ownedTrees = new Map<number, WindowsChild>()
-
-// Registers a tree launched suspended, for terminateGroup to find. Used by launchGated too.
-export const ownWindowsTree = (child: WindowsChild): void => {
-  ownedTrees.set(child.pid, child)
-}
-
 const startWindowsTree = ({
   program,
   args,
   cwd,
   env,
   stdio,
-}: Omit<IGroupSpawn, 'timeoutMs' | 'killGraceMs'>): IOwnedChild => {
+  killGraceMs,
+}: Omit<IGroupSpawn, 'timeoutMs'>): IOwnedChild => {
   let child: WindowsChild
 
   try {
     child = launchWindows(
       { program: resolveProgram(program, env), args, cwd, env, stdio: windowsSlots(stdio) },
-      GROUP_POLL_MS
+      { pollMs: GROUP_POLL_MS, graceMs: killGraceMs }
     )
   } catch (error) {
     return failedChild(program, error)
   }
 
-  ownWindowsTree(child)
+  try {
+    child.resume()
+  } catch (error) {
+    // The program never ran: its tree is ended, and the failure is the start's.
+    const ended = child
+    ended.on('error', (watchError: unknown) => logger.warn(errorMessage(watchError)))
+    void ended.endTree().then((isGone) => {
+      if (!isGone) {
+        logger.warn(`The tree of ${program} (pid ${ended.pid}) that could not be resumed was not proven gone.`)
+      }
+    })
 
-  if (!child.resume()) {
-    child.kill()
-    child.release()
-    ownedTrees.delete(child.pid)
-
-    return failedChild(program, new Error(`The program ${program} (pid ${child.pid}) could not be resumed`))
+    return failedChild(program, error)
   }
 
   return child
 }
 
-const terminateWindowsTree = async (pid: number, killGraceMs: number, onGone: () => void): Promise<void> => {
-  const tree = ownedTrees.get(pid)
+const terminateWindowsTree = async (pid: number, onGone: () => void): Promise<void> => {
+  const tree = ownedTree(pid)
 
   if (tree === undefined) {
     throw new ToolError(
@@ -385,24 +393,7 @@ const terminateWindowsTree = async (pid: number, killGraceMs: number, onGone: ()
     )
   }
 
-  tree.kill()
-  const deadline = performance.now() + killGraceMs
-
-  for (;;) {
-    if (tree.activeProcesses() === 0) {
-      tree.release()
-      ownedTrees.delete(pid)
-      onGone()
-
-      return
-    }
-
-    if (performance.now() >= deadline) {
-      return
-    }
-
-    await sleep(GROUP_POLL_MS)
-  }
+  await tree.endTree(onGone)
 }
 
 // The three standard streams as Windows carries them; Node's other stdio forms (an IPC channel, a stream object, extra

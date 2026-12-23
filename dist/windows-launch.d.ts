@@ -9,6 +9,11 @@ export interface IWindowsLaunch {
     readonly env: NodeJS.ProcessEnv;
     readonly stdio: readonly [StdioSlot, StdioSlot, StdioSlot];
 }
+export interface IWindowsTiming {
+    readonly pollMs: number;
+    readonly graceMs: number;
+}
+export declare const ownedTree: (pid: number) => WindowsChild | undefined;
 export declare class WindowsChild extends EventEmitter {
     readonly pid: number;
     readonly spawnfile: string;
@@ -18,24 +23,38 @@ export declare class WindowsChild extends EventEmitter {
     readonly start: string;
     exitCode: number | null;
     signalCode: NodeJS.Signals | null;
+    endProblem: string | null;
     private processHandle;
     private threadHandle;
     private jobHandle;
-    private isTerminatedByKit;
+    private readonly timing;
+    private readonly outputsClosed;
+    private readonly goneListeners;
+    private ending;
+    private isForced;
     private hasExited;
+    private isWatchFailed;
+    private isProvenGone;
+    private isRetired;
     constructor(info: IProcessInformation, job: number, start: string, spawnfile: string, streams: {
         stdin: Writable | null;
         stdout: Readable | null;
         stderr: Readable | null;
-    });
-    resume(): boolean;
+    }, timing: IWindowsTiming);
+    get isForcedEnd(): boolean;
+    resume(): void;
     kill(_signal?: NodeJS.Signals): boolean;
-    activeProcesses(): number | null;
-    release(): void;
+    endTree(onGone?: () => void): Promise<boolean>;
     checkExit(): boolean;
-    private emitCloseAfterStreams;
+    private runEnd;
+    private terminate;
+    private activeProcesses;
+    private retire;
+    private recordExit;
+    private failWatch;
+    private closeProcessIfDone;
 }
-export declare const launchWindows: (launch: IWindowsLaunch, pollMs: number) => WindowsChild;
+export declare const launchWindows: (launch: IWindowsLaunch, timing: IWindowsTiming) => WindowsChild;
 export declare const commandLineOf: (program: string, args: readonly string[]) => Buffer;
 export declare const quoteArgument: (argument: string) => string;
 export declare const environmentBlock: (env: NodeJS.ProcessEnv) => Buffer;

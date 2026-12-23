@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { closeSync, openSync, readFileSync, writeFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -7,7 +8,19 @@ import { promiseHooks } from 'node:v8'
 
 import { describe, expect, it, onTestFinished } from 'vitest'
 
-import { confirmGroupEnded, spawnGroup, terminateGroup } from '../src/process-group.js'
+import { errorMessage } from '../src/errors.js'
+import { sleep } from '../src/format.js'
+import {
+  confirmGroupEnded,
+  GROUP_POLL_MS,
+  type IGroupProcess,
+  type IGroupSpawn,
+  KILL_GRACE_MS,
+  spawnGroup,
+  terminateGroup,
+  within,
+} from '../src/process-group.js'
+import { endProcess, inspectProcess, type IProcessIdentity, probeProcess } from '../src/process-identity.js'
 import {
   isProcessRunning,
   killRecorded,
@@ -15,6 +28,17 @@ import {
   recordPidSource,
   writeDeafScript,
 } from '../src/testing/process-fixture.js'
+import {
+  type IProcessInformation,
+  type IWin32,
+  replaceWin32Calls,
+  SYNCHRONIZE,
+  WAIT_FAILED,
+  WAIT_OBJECT_0,
+  WAIT_TIMEOUT,
+  win32,
+} from '../src/win32.js'
+import { type WindowsChild } from '../src/windows-launch.js'
 
 // Far longer than any group here takes, so only the cases that wait on purpose meet a deadline.
 const LONG_TIMEOUT_MS = 30_000
@@ -34,6 +58,36 @@ const fixtureRoot = async (): Promise<string> => {
   return root
 }
 
+// A leader that starts the deaf script in the background and exits once that child has recorded its pid. On Windows
+// the child is detached: Node puts a child that is not into a kill-on-close Job of its own, which would end it with the
+// leader whatever the kit did, while a detached one stays in the leader's Job alone. On POSIX detached would start a
+// group of its own, outside the leader's.
+const writeLeaderScript = (leader: string, script: string, pidFile: string): void => {
+  writeFileSync(
+    leader,
+    [
+      "import { spawn } from 'node:child_process'",
+      "import { existsSync } from 'node:fs'",
+      `spawn(process.execPath, [${JSON.stringify(script)}], { stdio: 'ignore', windowsHide: true, detached: ${String(isWindows)} }).unref()`,
+      `const ready = setInterval(() => existsSync(${JSON.stringify(pidFile)}) && clearInterval(ready), 10)`,
+    ].join('\n')
+  )
+}
+
+// A group the test owns: the teardown stops it and waits for its call to settle, however the case ended.
+const ownedGroup = (spawned: Omit<IGroupSpawn, 'cwd' | 'env'> & { cwd: string }): IGroupProcess => {
+  const group = spawnGroup({ env: process.env, ...spawned }, new AbortController().signal)
+
+  onTestFinished(async () => {
+    group.stop('release')
+    await group.closed.catch(() => undefined)
+  })
+
+  return group
+}
+
+const SLEEPER = { program: process.execPath, args: ['-e', 'setInterval(() => undefined, 1000)'] }
+
 describe('[process-group] spawnGroup', () => {
   it('should end the group once its leader exits, so a background child does not outlive it', async () => {
     // Arrange - a leader that starts a deaf child in the background, as Node starts any child, and exits once that
@@ -43,17 +97,7 @@ describe('[process-group] spawnGroup', () => {
     const script = join(root, 'deaf.mjs')
     const leader = join(root, 'leader.mjs')
     writeDeafScript(script, pidFile)
-
-    writeFileSync(
-      leader,
-      [
-        "import { spawn } from 'node:child_process'",
-        "import { existsSync } from 'node:fs'",
-        `spawn(process.execPath, [${JSON.stringify(script)}], { stdio: 'ignore', windowsHide: true }).unref()`,
-        `const ready = setInterval(() => existsSync(${JSON.stringify(pidFile)}) && clearInterval(ready), 10)`,
-      ].join('\n')
-    )
-
+    writeLeaderScript(leader, script, pidFile)
     onTestFinished(async () => killRecorded(pidFile))
     const signal = new AbortController().signal
 
@@ -171,6 +215,35 @@ describe('[process-group] spawnGroup', () => {
     expect(exit).toStrictEqual({ code: 3, signalName: null, stopReason: null })
     expect(Buffer.concat(stdout).toString()).toBe('ping\n')
     expect(Buffer.concat(stderr).toString()).toBe('done')
+  })
+
+  it('should destroy the stdin of an exited program and drain the output nobody reads', async () => {
+    // Arrange - a program that writes and exits without reading its stdin, which the caller never ends nor reads
+    const root = await fixtureRoot()
+
+    const group = ownedGroup({
+      program: process.execPath,
+      args: ['-e', "process.stdout.write('unread')"],
+      cwd: root,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      timeoutMs: LONG_TIMEOUT_MS,
+      killGraceMs: TEST_GRACE_MS,
+    })
+
+    let isStdinDestroyedAtExit: boolean | undefined
+    let isStdoutEnded = false
+    group.child.once('exit', () => (isStdinDestroyedAtExit = group.child.stdin?.destroyed))
+    group.child.stdout?.once('end', () => (isStdoutEnded = true))
+
+    // Act
+    const exit = await group.closed
+
+    // Assert
+    expect({ exit, isStdinDestroyedAtExit, isStdoutEnded }).toStrictEqual({
+      exit: { code: 0, signalName: null, stopReason: null },
+      isStdinDestroyedAtExit: true,
+      isStdoutEnded: true,
+    })
   })
 
   it('should hand the program its arguments and its environment exactly as given', async () => {
@@ -334,6 +407,60 @@ describe.skipIf(isWindows)('[process-group] terminateGroup and confirmGroupEnded
   })
 })
 
+// The handles this process holds (GetProcessHandleCount), read through Koffi directly: the kit binds no call it does
+// not use itself.
+const handleCounter = async (): Promise<() => number> => {
+  const { default: koffi } = await import('koffi')
+
+  const count = koffi
+    .load('kernel32.dll')
+    .func('__stdcall', 'GetProcessHandleCount', 'int', ['intptr_t', koffi.out(koffi.pointer('uint32_t'))]) as (
+    process: number,
+    count: number[]
+  ) => number
+
+  return () => {
+    const handles = [0]
+    count(win32().GetCurrentProcess(), handles)
+
+    return handles[0] ?? 0
+  }
+}
+
+// True once the check holds, looked at every GROUP_POLL_MS; false when the time runs out first.
+const until = async (check: () => boolean, timeoutMs: number): Promise<boolean> => {
+  const deadline = performance.now() + timeoutMs
+
+  while (!check()) {
+    if (performance.now() >= deadline) {
+      return false
+    }
+
+    await sleep(GROUP_POLL_MS)
+  }
+
+  return true
+}
+
+const identityOf = (group: IGroupProcess): IProcessIdentity => ({
+  pid: group.child.pid ?? 0,
+  start: (group.child as WindowsChild).start,
+})
+
+// Ends a process the case may leave behind when it fails, through its verified identity.
+const endLeftover = (identity: IProcessIdentity): void => {
+  onTestFinished(async () => {
+    if (probeProcess(identity) !== 'gone') {
+      await endProcess(identity, KILL_GRACE_MS)
+    }
+  })
+}
+
+// Failed launches made in the handle-leak case: enough that a launch leaking even one handle shows above a stray
+// handle Node's own threads may open meanwhile, while each of the leaks it guards against holds two (the process and
+// its thread).
+const LEAK_LAUNCHES = 10
+
 describe.skipIf(!isWindows)('[process-group] Windows trees', () => {
   it('should refuse to end a pid it did not start, since a pid names no Job', async () => {
     // Act
@@ -343,8 +470,28 @@ describe.skipIf(!isWindows)('[process-group] Windows trees', () => {
     await expect(ending).rejects.toMatchObject({ code: 'INTERNAL_ERROR' })
   })
 
+  it('should leave running the detached child of a leader it did not start, the control for the cases that end one', async () => {
+    // Arrange - the leader started by Node, unowned
+    const root = await fixtureRoot()
+    const pidFile = join(root, 'pid')
+    const script = join(root, 'deaf.mjs')
+    const leader = join(root, 'leader.mjs')
+    writeDeafScript(script, pidFile)
+    writeLeaderScript(leader, script, pidFile)
+    onTestFinished(async () => killRecorded(pidFile))
+    const control = spawn(process.execPath, [leader], { stdio: 'ignore', windowsHide: true })
+    const controlExited = once(control, 'exit')
+
+    // Act
+    const pid = await recordedPid(pidFile, controlExited)
+    await controlExited
+
+    // Assert
+    expect(isProcessRunning(pid)).toBe(true)
+  })
+
   it('should end the whole tree, the background child included, when the call is aborted', async () => {
-    // Arrange - a leader whose own child records its pid, both deaf to everything but the end of their Job
+    // Arrange - a leader whose detached child records its pid, both deaf to everything but the end of their Job
     const root = await fixtureRoot()
     const pidFile = join(root, 'pid')
     const script = join(root, 'deaf.mjs')
@@ -355,7 +502,7 @@ describe.skipIf(!isWindows)('[process-group] Windows trees', () => {
       leader,
       [
         "import { spawn } from 'node:child_process'",
-        `spawn(process.execPath, [${JSON.stringify(script)}], { stdio: 'ignore', windowsHide: true })`,
+        `spawn(process.execPath, [${JSON.stringify(script)}], { stdio: 'ignore', windowsHide: true, detached: true })`,
         'setInterval(() => undefined, 1000)',
         recordPidSource(`${pidFile}.leader`),
       ].join('\n')
@@ -388,5 +535,335 @@ describe.skipIf(!isWindows)('[process-group] Windows trees', () => {
       exit: { code: null, signalName: 'SIGKILL', stopReason: 'abort' },
       isChildRunning: false,
     })
+  })
+
+  it('should let a tree ended directly through terminateGroup settle its own call with that end', async () => {
+    // Arrange
+    const root = await fixtureRoot()
+
+    const group = ownedGroup({
+      ...SLEEPER,
+      cwd: root,
+      stdio: 'ignore',
+      timeoutMs: null,
+      killGraceMs: TEST_GRACE_MS,
+    })
+
+    await once(group.child, 'spawn')
+    let isGone = false
+
+    // Act
+    await terminateGroup(group.child.pid ?? 0, TEST_GRACE_MS, () => (isGone = true))
+    const exit = await group.closed
+
+    // Assert
+    expect({ isGone, exit }).toStrictEqual({
+      isGone: true,
+      exit: { code: null, signalName: 'SIGKILL', stopReason: null },
+    })
+  })
+
+  it.for<[string, (real: IWin32) => Partial<IWin32>]>([
+    ['a termination that fails', () => ({ TerminateProcess: () => 0, TerminateJobObject: () => 0 })],
+    ['an accounting that cannot be read', () => ({ QueryInformationJobObject: () => 0 })],
+    ['members left after the grace', () => ({ TerminateProcess: () => 1, TerminateJobObject: () => 1 })],
+  ])('should retire the tree and close its Job, claiming no proof, after %s', async ([, failing]) => {
+    // Arrange
+    const root = await fixtureRoot()
+
+    const group = ownedGroup({
+      ...SLEEPER,
+      cwd: root,
+      stdio: 'ignore',
+      timeoutMs: null,
+      killGraceMs: TEST_GRACE_MS,
+    })
+
+    await once(group.child, 'spawn')
+    const identity = identityOf(group)
+    endLeftover(identity)
+    const restore = replaceWin32Calls(failing(win32()))
+    onTestFinished(restore)
+
+    // Act
+    group.stop('release')
+    const failure = await group.closed.then(
+      () => null,
+      (error: unknown) => error
+    )
+    restore()
+    const isGone = await until(() => probeProcess(identity) === 'gone', KILL_GRACE_MS)
+
+    const registration = await terminateGroup(identity.pid, TEST_GRACE_MS, () => undefined).then(
+      () => 'still registered',
+      (error: unknown) => errorMessage(error)
+    )
+
+    // Assert
+    expect({ failure, isGone, registration }).toStrictEqual({
+      failure: expect.objectContaining({ code: 'INTERNAL_ERROR' }) as unknown,
+      isGone: true,
+      registration: expect.stringContaining('No process tree') as unknown,
+    })
+  })
+
+  it('should keep the exit of a leader that ended on its own just before a timeout was acted on', async () => {
+    // Arrange - the leader's end is hidden from the kit's watch until the timeout has been issued
+    const root = await fixtureRoot()
+    const pidFile = join(root, 'pid')
+    const real = win32()
+    let isHidden = true
+    onTestFinished(
+      replaceWin32Calls({
+        WaitForSingleObject: (handle, ms) => (isHidden ? WAIT_TIMEOUT : real.WaitForSingleObject(handle, ms)),
+      })
+    )
+
+    const group = ownedGroup({
+      program: process.execPath,
+      args: ['--input-type=module', '-e', `${recordPidSource(pidFile)}\nprocess.exitCode = 7`],
+      cwd: root,
+      stdio: 'ignore',
+      timeoutMs: null,
+      killGraceMs: TEST_GRACE_MS,
+    })
+
+    const pid = await recordedPid(pidFile, group.closed)
+    const handle = real.OpenProcess(SYNCHRONIZE, 0, pid)
+    onTestFinished(() => {
+      real.CloseHandle(handle)
+    })
+    await until(() => real.WaitForSingleObject(handle, 0) === WAIT_OBJECT_0, KILL_GRACE_MS)
+
+    // Act
+    group.stop('timeout')
+    isHidden = false
+    const exit = await group.closed
+
+    // Assert
+    expect(exit).toStrictEqual({ code: 7, signalName: null, stopReason: null })
+  })
+
+  it('should fail the call, once its tree is ended, when the exit of its leader cannot be observed', async () => {
+    // Arrange
+    const root = await fixtureRoot()
+    const restore = replaceWin32Calls({ WaitForSingleObject: () => WAIT_FAILED })
+    onTestFinished(restore)
+
+    const group = ownedGroup({
+      ...SLEEPER,
+      cwd: root,
+      stdio: 'ignore',
+      timeoutMs: null,
+      killGraceMs: TEST_GRACE_MS,
+    })
+
+    await once(group.child, 'spawn')
+    const identity = identityOf(group)
+    endLeftover(identity)
+
+    // Act - the end the call waits on is bounded by the grace, after one poll of the watch
+    const outcome = group.closed.then(
+      () => 'resolved',
+      (error: unknown) => errorMessage(error)
+    )
+    const isSettled = await within(outcome, KILL_GRACE_MS)
+    restore()
+
+    // Assert
+    expect({ isSettled, outcome: await outcome, state: probeProcess(identity) }).toStrictEqual({
+      isSettled: true,
+      outcome: expect.stringContaining('WaitForSingleObject') as unknown,
+      state: 'gone',
+    })
+  })
+
+  it.for<[string, number]>([
+    ['a failed ResumeThread', 0xffff_ffff],
+    ['a suspend count above 1, which leaves it suspended', 2],
+    ['a thread that was not suspended', 0],
+  ])('should fail the start and end the program when its resume meets %s', async ([, previous]) => {
+    // Arrange - the created program's pid, taken from CreateProcessW's answer
+    const root = await fixtureRoot()
+    const real = win32()
+    let created: IProcessInformation | undefined
+
+    onTestFinished(
+      replaceWin32Calls({
+        CreateProcessW: (...args) => {
+          const isCreated = real.CreateProcessW(...args)
+          created = args[9] as IProcessInformation
+
+          return isCreated
+        },
+        ResumeThread: () => previous,
+      })
+    )
+
+    // Act
+    const closed = ownedGroup({
+      ...SLEEPER,
+      cwd: root,
+      stdio: 'ignore',
+      timeoutMs: TEST_GRACE_MS,
+      killGraceMs: TEST_GRACE_MS,
+    }).closed
+    const failure = await closed.then(
+      () => null,
+      (error: unknown) => errorMessage(error)
+    )
+    const pid = created?.dwProcessId ?? 0
+
+    const isGone = await until(() => {
+      const inspection = inspectProcess(pid)
+
+      return inspection.kind === 'absent' || (inspection.kind === 'present' && inspection.entry.isZombie)
+    }, KILL_GRACE_MS)
+
+    // Assert
+    expect({ failure, isGone }).toStrictEqual({
+      failure: expect.stringContaining('could not be resumed') as unknown,
+      isGone: true,
+    })
+  })
+
+  it('should refuse a stdio descriptor past what a C int holds, whose low bits would name another one', async () => {
+    // Arrange
+    const root = await fixtureRoot()
+
+    // Act
+    const closed = ownedGroup({
+      ...SLEEPER,
+      cwd: root,
+      stdio: ['ignore', 2 ** 32 + 1, 'ignore'],
+      timeoutMs: TEST_GRACE_MS,
+      killGraceMs: TEST_GRACE_MS,
+    }).closed
+
+    // Assert
+    await expect(closed).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+  })
+
+  it('should refuse a standard descriptor that names no handle rather than duplicate it', async () => {
+    // Arrange - the C runtime gives -2 for an unattached standard descriptor, which DuplicateHandle would take as the
+    // current thread
+    const root = await fixtureRoot()
+    const real = win32()
+    onTestFinished(replaceWin32Calls({ uv_get_osfhandle: (fd) => (fd === 1 ? -2 : real.uv_get_osfhandle(fd)) }))
+
+    // Act
+    const closed = ownedGroup({
+      ...SLEEPER,
+      cwd: root,
+      stdio: ['ignore', 1, 'ignore'],
+      timeoutMs: TEST_GRACE_MS,
+      killGraceMs: TEST_GRACE_MS,
+    }).closed
+
+    // Assert
+    await expect(closed).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+  })
+
+  it('should hand Windows the attribute list and its arrays in memory no collection moves, freed after the list', async () => {
+    // Arrange - every allocation the launch makes, and the order of its uses
+    const root = await fixtureRoot()
+    const real = win32()
+    const allocated = new Set<unknown>()
+    const events: string[] = []
+
+    const track = (memory: unknown): unknown => {
+      allocated.add(memory)
+
+      return memory
+    }
+
+    onTestFinished(
+      replaceWin32Calls({
+        alloc: (bytes) => track(real.alloc(bytes)),
+        allocHandles: (handles) => track(real.allocHandles(handles)),
+        UpdateProcThreadAttribute: (list, flags, attribute, value, size, previous, returned) => {
+          events.push(allocated.has(list) && allocated.has(value) ? 'update stable' : 'update movable')
+
+          return real.UpdateProcThreadAttribute(list, flags, attribute, value, size, previous, returned)
+        },
+        DeleteProcThreadAttributeList: (list) => {
+          events.push('delete')
+          real.DeleteProcThreadAttributeList(list)
+        },
+        free: (memory) => {
+          events.push(allocated.delete(memory) ? 'free' : 'free unknown')
+          real.free(memory)
+        },
+      })
+    )
+
+    // Act
+    const exit = await ownedGroup({
+      program: process.execPath,
+      args: ['-e', ''],
+      cwd: root,
+      stdio: 'ignore',
+      timeoutMs: LONG_TIMEOUT_MS,
+      killGraceMs: TEST_GRACE_MS,
+    }).closed
+
+    // Assert
+    expect({ exit, events }).toStrictEqual({
+      exit: { code: 0, signalName: null, stopReason: null },
+      events: ['update stable', 'update stable', 'delete', 'free', 'free', 'free'],
+    })
+  })
+
+  it('should leave no handle behind when a launch fails after it adopted its first pipe end', async () => {
+    // Arrange - each launch's second pipe gets a file as its host end, which a socket refuses: the launch fails having
+    // adopted the first pipe end and opened the others
+    const root = await fixtureRoot()
+    const file = join(root, 'not-a-pipe')
+    writeFileSync(file, '')
+    const real = win32()
+    let pipes = 0
+
+    onTestFinished(
+      replaceWin32Calls({
+        uv_pipe: (fds, readFlags, writeFlags) => {
+          const status = real.uv_pipe(fds, readFlags, writeFlags)
+          pipes += 1
+
+          if (pipes % 3 === 2) {
+            closeSync(fds[0] ?? -1)
+            fds[0] = openSync(file, 'r')
+          }
+
+          return status
+        },
+      })
+    )
+
+    const count = await handleCounter()
+    const before = count()
+
+    // Act
+    for (let launch = 0; launch < LEAK_LAUNCHES; launch += 1) {
+      const closed = spawnGroup(
+        {
+          ...SLEEPER,
+          cwd: root,
+          env: process.env,
+          stdio: 'pipe',
+          timeoutMs: TEST_GRACE_MS,
+          killGraceMs: TEST_GRACE_MS,
+        },
+        new AbortController().signal
+      ).closed
+
+      await expect(closed).rejects.toThrow()
+    }
+
+    // A destroyed socket closes its handle on a later turn of the event loop.
+    await sleep(GROUP_POLL_MS)
+    const after = count()
+
+    // Assert
+    expect(after - before).toBeLessThan(LEAK_LAUNCHES)
   })
 })

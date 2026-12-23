@@ -11,14 +11,7 @@ import { type Readable, type Writable } from 'node:stream'
 
 import { errorMessage, ToolError } from './errors.js'
 import { Logger } from './logger.js'
-import {
-  GROUP_POLL_MS,
-  type IOwnedChild,
-  KILL_GRACE_MS,
-  ownWindowsTree,
-  terminateGroup,
-  within,
-} from './process-group.js'
+import { confirmGroupEnded, GROUP_POLL_MS, type IOwnedChild, KILL_GRACE_MS, within } from './process-group.js'
 import { type IProcessIdentity, readProcessIdentity } from './process-identity.js'
 import { HEADLESS_SPAWN, resolveProgram } from './program.js'
 import { launchWindows, type WindowsChild } from './windows-launch.js'
@@ -35,23 +28,25 @@ export interface IGatedProcess {
   readonly identity: IProcessIdentity
   // The program: its exit events, pid and exit status. Its kill ends it (on Windows, its whole Job).
   readonly child: IOwnedChild
-  // Its standard streams, always pipes.
+  // Its standard streams, always pipes. stdin is the program's alone: nothing written to it releases the program.
   readonly stdin: Writable
   readonly stdout: Readable
   readonly stderr: Readable
-  // Lets the program run. Once; throws after abort.
+  // Lets the program run. Once; throws after abort, and when the launch's signal has been aborted, which starts the
+  // abort. A release that fails starts the abort too, which abort() then joins.
   readonly release: () => void
   // Ends the program, never released. Resolves once it is proven gone (on Windows, its whole Job); a ToolError when it
   // could not be proven within the kit's kill grace.
   readonly abort: () => Promise<void>
 }
 
-// The gate: `read` takes only its own line from the pipe (a shell reads a pipe a byte at a time, so the program's input
-// stays whole), and `exec` keeps the pid and the start time, so the registered identity is the program's; the
-// gated-launch tests check both.
+// The gate: `read` takes the release line from descriptor 3, a pipe only the kit writes, and `exec` closes that
+// descriptor for the program, so the program's stdin is its own and no input releases it. `exec` keeps the pid and the
+// start time, so the registered identity is the program's; the gated-launch tests check all three.
 const GATE_SHELL = '/bin/sh'
-const GATE_SCRIPT = 'read -r _ && exec "$0" "$@"'
+const GATE_SCRIPT = 'read -r _ <&3 && exec "$0" "$@" 3<&-'
 const GATE_RELEASE = '\n'
+const RELEASE_FD = 3
 
 const isWindows = process.platform === 'win32'
 
@@ -59,7 +54,9 @@ const logger = new Logger('GatedLaunch')
 
 // Starts the program gated and reads its identity. A signal aborted before or during the launch ends what was started
 // and rejects with a ToolError coded ABORTED; a program gone before its identity could be read rejects too, after the
-// same cleanup.
+// same cleanup. The signal covers the launch until this settles: from then on the caller owns the gate, and on a
+// cancellation (or a failure of its own while registering the identity) it must await abort(). release() refuses once
+// the signal is aborted.
 export const launchGated = async (launch: IGatedLaunch, signal: AbortSignal): Promise<IGatedProcess> => {
   if (signal.aborted) {
     throw new ToolError('The launch was aborted before it started.', 'ABORTED')
@@ -68,6 +65,9 @@ export const launchGated = async (launch: IGatedLaunch, signal: AbortSignal): Pr
   return isWindows ? launchGatedWindows(launch, signal) : launchGatedPosix(launch, signal)
 }
 
+const abortedRelease = (): ToolError =>
+  new ToolError('The launch was aborted before the program was released.', 'ABORTED')
+
 const launchGatedPosix = async (
   { program, args, cwd, env }: IGatedLaunch,
   signal: AbortSignal
@@ -75,10 +75,13 @@ const launchGatedPosix = async (
   const child = spawn(GATE_SHELL, ['-c', GATE_SCRIPT, program, ...args], {
     cwd,
     env,
-    stdio: ['pipe', 'pipe', 'pipe'],
+    stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
     ...HEADLESS_SPAWN,
   })
 
+  const gate = child.stdio[RELEASE_FD] as Writable
+  // The shell ends without running the program when the gate closes unreleased; its exit reports that.
+  gate.on('error', () => undefined)
   const exited = once(child, 'exit').then(() => undefined)
   exited.catch(() => undefined)
   let isAborted = false
@@ -100,6 +103,10 @@ const launchGatedPosix = async (
     await once(child, 'spawn')
     const identity = await readIdentity(child.pid, signal)
 
+    if (signal.aborted) {
+      throw abortedRelease()
+    }
+
     return {
       identity,
       child,
@@ -111,9 +118,14 @@ const launchGatedPosix = async (
           throw new Error('The gated program was aborted; it can no longer be released.')
         }
 
+        if (signal.aborted) {
+          abort().catch((error: unknown) => logger.warn(errorMessage(error)))
+          throw abortedRelease()
+        }
+
         if (!isReleased) {
           isReleased = true
-          child.stdin.write(GATE_RELEASE)
+          gate.end(GATE_RELEASE)
         }
       },
       abort,
@@ -130,28 +142,23 @@ const launchGatedWindows = async (
 ): Promise<IGatedProcess> => {
   const child: WindowsChild = launchWindows(
     { program: resolveProgram(program, env), args, cwd, env, stdio: ['pipe', 'pipe', 'pipe'] },
-    GROUP_POLL_MS
+    { pollMs: GROUP_POLL_MS, graceMs: KILL_GRACE_MS }
   )
 
-  ownWindowsTree(child)
+  const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()))
+  const streamsClosed = new Promise<void>((resolve) => child.once('close', () => resolve()))
+  // A failure to observe the program ends its tree and is reported here; abort() then fails on the missing exit.
+  child.on('error', (error: unknown) => logger.warn(errorMessage(error)))
   let isAborted = false
   let isReleased = false
   let ending: Promise<void> | undefined
 
-  // Ends the Job once: at an abort, or once the program has exited, so nothing it started outlives it.
+  // Ends the Job once: at an abort, or once the program has exited, so nothing it started outlives it; then waits, within
+  // the grace, for the exit to be recorded and the pipes to close, and destroys a pipe a process outside the tree held.
   const endTree = (): Promise<void> => {
     ending ??= (async () => {
-      let isGone = false
-      await terminateGroup(child.pid, KILL_GRACE_MS, () => {
-        isGone = true
-      })
-
-      if (!isGone) {
-        throw new ToolError(
-          `The Job of the gated program (pid ${child.pid}) still has members after it was terminated.`,
-          'INTERNAL_ERROR'
-        )
-      }
+      const isGone = await child.endTree()
+      await confirmGroupEnded({ child, exited, streamsClosed }, isGone, KILL_GRACE_MS)
     })()
 
     return ending
@@ -177,7 +184,7 @@ const launchGatedWindows = async (
   // The identity comes from the creation time read at the launch; an abort that arrived meanwhile wins.
   if (signal.aborted) {
     await abort()
-    throw new ToolError('The launch was aborted before the program was released.', 'ABORTED')
+    throw abortedRelease()
   }
 
   return {
@@ -191,13 +198,23 @@ const launchGatedWindows = async (
         throw new Error('The gated program was aborted; it can no longer be released.')
       }
 
-      if (!isReleased) {
-        isReleased = true
-
-        if (!child.resume()) {
-          throw new Error(`The gated program (pid ${child.pid}) could not be resumed.`)
-        }
+      if (signal.aborted) {
+        abort().catch((error: unknown) => logger.warn(errorMessage(error)))
+        throw abortedRelease()
       }
+
+      if (isReleased) {
+        return
+      }
+
+      try {
+        child.resume()
+      } catch (error) {
+        abort().catch((abortError: unknown) => logger.warn(errorMessage(abortError)))
+        throw error
+      }
+
+      isReleased = true
     },
     abort,
   }

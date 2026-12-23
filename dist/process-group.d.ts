@@ -1,7 +1,6 @@
 import { type StdioOptions } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { type Readable, type Writable } from 'node:stream';
-import { WindowsChild } from './windows-launch.js';
 export declare const KILL_GRACE_MS = 2000;
 export declare const GROUP_POLL_MS = 50;
 export declare const skipKillGrace: () => void;
@@ -45,4 +44,3 @@ export interface IGroupLeader {
 export declare const terminateGroup: (pid: number, killGraceMs: number, onGone: () => void) => Promise<void>;
 export declare const confirmGroupEnded: ({ child, exited, streamsClosed }: IGroupLeader, isGone: boolean, killGraceMs: number) => Promise<void>;
 export declare const within: (promise: Promise<unknown>, timeoutMs: number) => Promise<boolean>;
-export declare const ownWindowsTree: (child: WindowsChild) => void;
