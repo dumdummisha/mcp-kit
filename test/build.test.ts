@@ -7,8 +7,9 @@ import { fileURLToPath } from 'node:url'
 import { describe, expect, it, onTestFinished } from 'vitest'
 
 import { buildPackage, writeLaunchDescriptor } from '../src/build/index.js'
-import { removeKoffiCopies, shipKoffi } from '../src/build/koffi.js'
+import { shipKoffi } from '../src/build/koffi.js'
 import { statIfPresent } from '../src/fs.js'
+import { stagePackage } from '../src/testing/stdio.js'
 import { isProcessRunning } from '../src/testing/process-fixture.js'
 
 const KIT_ROOT = fileURLToPath(new URL('..', import.meta.url))
@@ -389,9 +390,9 @@ describe('[build] buildPackage - the package layout', () => {
     expect((await lstat(join(root, 'dist', 'node_modules', 'dep'))).isDirectory()).toBe(true)
   })
 
-  it("should ship Koffi with this machine's one native package only from a build on Windows, removing earlier copies", async () => {
+  it("should ship Koffi with this machine's one native package only from a build on Windows, deleting nothing outside dist/", async () => {
     // Arrange - a server outside the kit that imports the kit's Win32 module, which imports Koffi on Windows; hooks/
-    // holds copies an earlier build made of Koffi and a native package, beside a file of the package's own
+    // holds packages of its own, Koffi's names among them, which no bundle of this build writes
     const root = await packageWith({
       'package.json': JSON.stringify(VALID_PACKAGE),
       'src/cli.ts': `import { win32 } from ${JSON.stringify(join(KIT_ROOT, 'src', 'win32.ts'))}\n\nprocess.stdout.write(typeof win32)\n`,
@@ -414,14 +415,14 @@ describe('[build] buildPackage - the package layout', () => {
       output,
       shipped: shipped === undefined ? [] : (await readdir(join(root, 'dist', 'node_modules'))).sort(),
       natives: isWindows ? await readdir(join(root, 'dist', 'node_modules', '@koromix')) : [],
-      hooks: await readdir(join(root, 'hooks', 'node_modules', '@koromix')),
-      hasOldKoffi: (await statIfPresent(join(root, 'hooks', 'node_modules', 'koffi'))) !== undefined,
+      hooks: (await readdir(join(root, 'hooks', 'node_modules', '@koromix'))).sort(),
+      hasHooksKoffi: (await statIfPresent(join(root, 'hooks', 'node_modules', 'koffi'))) !== undefined,
     }).toStrictEqual({
       output: 'function',
       shipped: isWindows ? ['@koromix', 'koffi'] : [],
       natives: isWindows ? [`koffi-${process.platform}-${process.arch}`] : [],
-      hooks: ['other'],
-      hasOldKoffi: false,
+      hooks: ['koffi-win32-x64', 'other'],
+      hasHooksKoffi: true,
     })
   })
 
@@ -449,6 +450,53 @@ describe('[build] buildPackage - the package layout', () => {
     }).toStrictEqual({ output: isWindows ? 'function' : 'no koffi', hasKoffi: isWindows })
   })
 
+  it('should build and stage a hook package whose files name the whole hooks folder, on every system', async () => {
+    // Arrange - the portable files entry the refusal below advises
+    const root = await packageWith({
+      'package.json': JSON.stringify({
+        ...NO_SERVER_PACKAGE,
+        files: ['hooks'],
+        mcpKit: { entries: { 'src/hooks/guard.ts': 'hooks/guard.js' } },
+      }),
+      'src/hooks/guard.ts':
+        "const koffi = process.platform === 'win32' ? await import('koffi') : null\n\n" +
+        "process.stdout.write(koffi === null ? 'no koffi' : typeof koffi.default.load)\n",
+    })
+
+    // Act
+    await buildPackage(root)
+    const staged = await stagePackage(root, onTestFinished)
+
+    // Assert
+    const output = execFileSync(process.execPath, [join(staged, 'hooks', 'guard.js')], { encoding: 'utf8' })
+
+    expect(output).toBe(isWindows ? 'function' : 'no koffi')
+  })
+
+  it.skipIf(!isWindows)(
+    'should fail a build on Windows whose external ships a native package of Koffi, which the kit ships itself',
+    async () => {
+      // Arrange - a server that imports the kit's Win32 module and declares one of Koffi's native packages external,
+      // from an install of its own
+      const native = '@koromix/koffi-win32-x64'
+
+      const root = await packageWith({
+        'package.json': withExternal([{ name: native, dependencies: 'none' }], { [native]: '3.5.1' }),
+        'src/cli.ts':
+          `import { win32 } from ${JSON.stringify(join(KIT_ROOT, 'src', 'win32.ts'))}\n` +
+          `import ${JSON.stringify(native)}\n\nprocess.stdout.write(typeof win32)\n`,
+        [`node_modules/${native}/package.json`]: JSON.stringify({ name: native, main: 'index.js' }),
+        [`node_modules/${native}/index.js`]: '',
+      })
+
+      // Act
+      const building = buildPackage(root)
+
+      // Assert
+      await expect(building).rejects.toThrow(`mcpKit.external ships ${native} in dist/node_modules/`)
+    }
+  )
+
   it.skipIf(!isWindows)(
     'should fail a build on Windows whose files would not ship the Koffi a hook needs',
     async () => {
@@ -466,7 +514,9 @@ describe('[build] buildPackage - the package layout', () => {
       const building = buildPackage(root)
 
       // Assert
-      await expect(building).rejects.toThrow('package.json files does not ship hooks/node_modules')
+      await expect(building).rejects.toThrow(
+        /package\.json files does not ship hooks\/node_modules.*; add hooks to files/u
+      )
     }
   )
 
@@ -842,6 +892,9 @@ const koffiInstall = async (natives: Record<string, string[]>): Promise<string> 
     'node_modules/koffi/README.md': '',
     'node_modules/koffi/src/koffi/index.js': '',
     'node_modules/koffi/src/koffi/src/static.js': '',
+    'node_modules/koffi/src/koffi/src/static.cjs': '',
+    'node_modules/koffi/src/koffi/src/trampolines.cjs': '',
+    'node_modules/koffi/src/koffi/src/interp.js': '',
     'node_modules/koffi/src/koffi/src/ffi.cc': '',
     'node_modules/koffi/vendor/node-api-headers/index.js': '',
     'node_modules/koffi/lib/native/base/base.cc': '',
@@ -869,7 +922,7 @@ const filesUnder = async (folder: string): Promise<string[]> =>
     )
     .sort()
 
-describe('[build] shipKoffi and removeKoffiCopies', () => {
+describe('[build] shipKoffi', () => {
   it("should ship Koffi's run-time files and the one native package of the system named, nothing else", async () => {
     // Arrange
     const install = await koffiInstall({
@@ -892,6 +945,7 @@ describe('[build] shipKoffi and removeKoffiCopies', () => {
       'koffi/index.js',
       'koffi/package.json',
       'koffi/src/koffi/index.js',
+      'koffi/src/koffi/src/static.cjs',
       'koffi/src/koffi/src/static.js',
     ])
   })
@@ -912,25 +966,66 @@ describe('[build] shipKoffi and removeKoffiCopies', () => {
     expect(await statIfPresent(join(target, 'node_modules'))).toBeUndefined()
   })
 
-  it("should remove an earlier build's Koffi copies and leave the folder's other files", async () => {
-    // Arrange
-    const folder = await packageWith({
-      'node_modules/koffi/index.js': '',
-      'node_modules/@koromix/koffi-win32-x64/index.js': '',
+  it('should replace only the two package folders it writes, leaving every other package there', async () => {
+    // Arrange - an earlier copy of both, beside another native package and packages of the folder's own
+    const install = await koffiInstall({ 'koffi-win32-x64': ['package.json', 'index.js', 'win32_x64/koffi.node'] })
+
+    const target = await packageWith({
+      'node_modules/koffi/old.js': '',
+      'node_modules/@koromix/koffi-win32-x64/old.js': '',
       'node_modules/@koromix/koffi-darwin-arm64/index.js': '',
       'node_modules/@koromix/other/index.js': '',
       'node_modules/zod/index.js': '',
-      'guard.js': '',
     })
 
     // Act
-    await removeKoffiCopies(folder)
+    await shipKoffi(install, target, 'win32', 'x64')
 
     // Assert
-    expect(await filesUnder(folder)).toStrictEqual([
-      'guard.js',
-      'node_modules/@koromix/other/index.js',
-      'node_modules/zod/index.js',
+    expect(await filesUnder(join(target, 'node_modules'))).toStrictEqual([
+      '@koromix/koffi-darwin-arm64/index.js',
+      '@koromix/koffi-win32-x64/index.js',
+      '@koromix/koffi-win32-x64/package.json',
+      '@koromix/koffi-win32-x64/win32_x64/koffi.node',
+      '@koromix/other/index.js',
+      'koffi/LICENSE.txt',
+      'koffi/index.cjs',
+      'koffi/index.js',
+      'koffi/package.json',
+      'koffi/src/koffi/index.js',
+      'koffi/src/koffi/src/static.cjs',
+      'koffi/src/koffi/src/static.js',
+      'zod/index.js',
+    ])
+  })
+
+  it.for<[string, string]>([
+    ['node_modules', ''],
+    ['@koromix folder in node_modules', '@koromix'],
+  ])('should refuse a %s that is a link, leaving the install it points to as it was', async ([, linked]) => {
+    // Arrange - the folder's node_modules (or its @koromix) is a junction (a link on POSIX) into a shared install
+    const install = await koffiInstall({ 'koffi-win32-x64': ['package.json', 'index.js', 'win32_x64/koffi.node'] })
+
+    const shared = await packageWith({
+      'koffi/sentinel.js': '',
+      'koffi-win32-x64/sentinel.js': '',
+      '@koromix/koffi-win32-x64/sentinel.js': '',
+    })
+
+    const target = await packageWith({})
+    const link = join(target, 'node_modules', linked)
+    await mkdir(dirname(link), { recursive: true })
+    await symlink(shared, link, 'junction')
+
+    // Act
+    const shipping = shipKoffi(install, target, 'win32', 'x64')
+
+    // Assert
+    await expect(shipping).rejects.toThrow('is a link')
+    expect(await filesUnder(shared)).toStrictEqual([
+      '@koromix/koffi-win32-x64/sentinel.js',
+      'koffi-win32-x64/sentinel.js',
+      'koffi/sentinel.js',
     ])
   })
 })

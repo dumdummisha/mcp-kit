@@ -12,7 +12,7 @@ import { errorMessage } from '../errors.js'
 import { sleep } from '../format.js'
 import { isPackagePath, statIfPresent } from '../fs.js'
 import { KILL_GRACE_MS, within } from '../process-group.js'
-import { isPackageImport, KIT_NATIVE_PACKAGE, removeKoffiCopies, shipKoffi } from './koffi.js'
+import { isKoffiPackage, isPackageImport, KIT_NATIVE_PACKAGE, shipKoffi } from './koffi.js'
 
 export { KIT_NATIVE_PACKAGE } from './koffi.js'
 
@@ -205,8 +205,9 @@ const McpJsonSchema = z.object({ mcpServers: z.record(z.string(), z.record(z.str
 // that would hold a declared external fails the build. The kit's own Win32 binding (KIT_NATIVE_PACKAGE) is never inlined,
 // whatever the subpath imported. A build on Windows gives each bundle folder whose bundles import it Koffi's run-time
 // files and the native package of the machine that builds in its node_modules/, and fails when that native file is
-// missing or when package.json files would not ship that node_modules/; a build on macOS or Linux ships neither. Copies
-// an earlier build made are removed first on every system. The hooks declared in mcpKit.hooks must name files and a plugin
+// missing or when package.json files would not ship that node_modules/; a build on macOS or Linux ships neither. Apart
+// from dist/, which it rebuilds whole, the build deletes nothing but the two Koffi package folders a Windows build
+// writes. The hooks declared in mcpKit.hooks must name files and a plugin
 // folder the build leaves under hooks/, and are published in dist/hooks.json. A missing optional part is skipped; a
 // malformed one fails the build.
 export const buildPackage = async (root: string): Promise<void> => {
@@ -224,10 +225,6 @@ export const buildPackage = async (root: string): Promise<void> => {
   await assertMcpJson(join(root, 'mcp.json'))
 
   await rm(join(root, 'dist'), { recursive: true, force: true })
-
-  for (const folder of ENTRY_FOLDERS) {
-    await removeKoffiCopies(join(root, folder))
-  }
 
   for (const folder of new Set(bundles.map(({ output }) => output.split('/')[0] ?? ''))) {
     await declareModuleScope(root, folder)
@@ -272,8 +269,10 @@ export const buildPackage = async (root: string): Promise<void> => {
   for (const folder of koffiFolders) {
     assertShipsNodeModules(packageJson.files, folder)
 
-    if (folder === 'dist' && [...shipped.keys()].some((name) => isPackageImport(name, KIT_NATIVE_PACKAGE))) {
-      throw new Error(`mcpKit.external ships ${KIT_NATIVE_PACKAGE} in dist/node_modules/, where the kit ships its own`)
+    const collision = folder === 'dist' ? [...shipped.keys()].find(isKoffiPackage) : undefined
+
+    if (collision !== undefined) {
+      throw new Error(`mcpKit.external ships ${collision} in dist/node_modules/, where the kit ships its own Koffi`)
     }
   }
 
@@ -336,7 +335,8 @@ const assertShipsNodeModules = (files: string[] | undefined, folder: string): vo
 
   throw new Error(
     `package.json files does not ship ${needed}, where a build on Windows puts Koffi for the bundles under ${folder}/ ` +
-      `that import it; add ${folder} or ${needed} to files`
+      `that import it; add ${folder} to files (a build on macOS or Linux makes no ${needed}, so naming it alone would ` +
+      'fail staging there)'
   )
 }
 
