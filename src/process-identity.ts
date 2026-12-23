@@ -4,7 +4,7 @@
 //
 // POSIX: `ps` in the C locale, the token is `ps -o lstart=` trimmed. Windows: one process handle per operation, the
 // token is the creation time as a full FILETIME in decimal text (windows-identity.ts).
-import { execFile, execFileSync, spawnSync } from 'node:child_process'
+import { execFile, type ExecFileException, execFileSync, spawnSync } from 'node:child_process'
 import { performance } from 'node:perf_hooks'
 import { promisify } from 'node:util'
 
@@ -23,12 +23,15 @@ export type ProcessState = 'alive' | 'gone' | 'unverifiable'
 
 export interface IProcessEntry {
   readonly pid: number
-  readonly ppid: number
+  // The parent's pid. Null on Windows when it could not be read on the same handle as the token, so the row carries no
+  // parent edge; always a number on POSIX.
+  readonly ppid: number | null
   // The process group on POSIX; null on Windows, which has no process groups.
   readonly pgid: number | null
   // POSIX: exited and waiting to be reaped. Windows: exited while its process object is still held open.
   readonly isZombie: boolean
-  // The identity token, or null when it could not be read (Windows: the process could not be opened).
+  // The identity token, or null when no complete one could be read (Windows: the process could not be opened; POSIX:
+  // `ps` printed a placeholder, a truncated or a localized start).
   readonly start: string | null
 }
 
@@ -79,27 +82,34 @@ const PS_NO_MATCH_STATUS = 1
 
 const isCompleteStart = (start: string): boolean => (isWindows ? isCompleteFileTime(start) : LSTART.test(start))
 
-export const parseProcessTable = (output: string): ProcessTable => {
+// The rows of `ps -o pid=,ppid=,pgid=,stat=,lstart=`, a start that is not a complete token kept as null. Null when the
+// output is not a complete enumeration: a line that is not blank and does not parse drops a process whose absence would
+// then read as gone, and no row at all is no listing (`ps` lists at least itself).
+export const parseProcessTable = (output: string): ProcessTable | null => {
   const table = new Map<number, IProcessEntry>()
 
   for (const line of output.split('\n')) {
-    const match = TABLE_LINE.exec(line)
-    if (match === null) {
+    if (line.trim() === '') {
       continue
     }
 
-    const [, pid, ppid, pgid, stat, start] = match
+    const match = TABLE_LINE.exec(line)
+    if (match === null) {
+      return null
+    }
+
+    const [, pid, ppid, pgid, stat, start = ''] = match
 
     table.set(Number(pid), {
       pid: Number(pid),
       ppid: Number(ppid),
       pgid: Number(pgid),
       isZombie: stat?.startsWith('Z') ?? false,
-      start: start ?? '',
+      start: isCompleteStart(start) ? start : null,
     })
   }
 
-  return table
+  return table.size === 0 ? null : table
 }
 
 // Null when the table could not be read: every identity is then unverifiable.
@@ -128,10 +138,7 @@ const readTableWindows = (): ProcessTable | null => {
   }
 
   return new Map(
-    listed.map(({ pid, ppid, read }) => [
-      pid,
-      { pid, ppid, pgid: null, isZombie: read?.isExited ?? false, start: read?.start ?? null },
-    ])
+    listed.map(({ pid, ppid, isExited, start }) => [pid, { pid, ppid, pgid: null, isZombie: isExited, start }])
   )
 }
 
@@ -143,6 +150,8 @@ export interface IPsResult {
 }
 
 export type PsRunner = (args: readonly string[]) => IPsResult
+// The same run, asynchronous and stopped by the signal; a ps that could not run, or was stopped, rejects.
+export type AsyncPsRunner = (args: readonly string[], signal: AbortSignal | undefined) => Promise<IPsResult>
 export type PidPresence = (pid: number) => 'present' | 'absent' | 'unknown'
 
 const runPs: PsRunner = (args) => {
@@ -159,6 +168,56 @@ const runPs: PsRunner = (args) => {
     stderr: result.stderr,
     ...(result.error === undefined ? {} : { error: result.error }),
   }
+}
+
+const execFileAsync = promisify(execFile)
+
+const runPsAsync: AsyncPsRunner = async (args, signal) => {
+  try {
+    const { stdout, stderr } = await execFileAsync('ps', args, {
+      encoding: 'utf8',
+      env: PS_ENVIRONMENT,
+      windowsHide: true,
+      ...(signal === undefined ? {} : { signal }),
+    })
+
+    return { status: 0, stdout, stderr }
+  } catch (error) {
+    // An exit status is an answer to judge; a ps that could not start, was stopped or was killed is not.
+    const { code, stdout, stderr } = error as ExecFileException
+
+    if (typeof code !== 'number') {
+      throw error
+    }
+
+    return { status: code, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') }
+  }
+}
+
+// What a `ps -p <pid>` run proves before its output is read: absence only when it exited 1 having said nothing and kill
+// 0 answers ESRCH; nothing at all when it could not run, said something with that exit, or exited otherwise. Null when
+// it answered (exit 0), so its output is to be read.
+const psRunProof = (
+  result: IPsResult,
+  pid: number,
+  presence: PidPresence
+): Exclude<ProcessInspection, { kind: 'present' }> | null => {
+  if (result.error !== undefined) {
+    return { kind: 'unreadable', reason: `ps could not run: ${result.error.message}` }
+  }
+
+  const isSilent = result.stdout.trim() === '' && result.stderr.trim() === ''
+  if (result.status === PS_NO_MATCH_STATUS && isSilent) {
+    return presence(pid) === 'absent'
+      ? { kind: 'absent' }
+      : { kind: 'unreadable', reason: `ps listed no process ${String(pid)}, but the pid is not proven free` }
+  }
+
+  if (result.status !== 0) {
+    return { kind: 'unreadable', reason: `ps exited ${String(result.status)}: ${result.stderr.trim()}` }
+  }
+
+  return null
 }
 
 // kill 0: ESRCH means no process has the pid; EPERM means one does, which this process may not signal.
@@ -183,29 +242,19 @@ export const createProcessInspector =
   (run: PsRunner = runPs, presence: PidPresence = pidPresence): ProcessInspector =>
   (pid) => {
     const result = run(['-ww', '-o', 'pid=,ppid=,pgid=,stat=,lstart=', '-p', String(pid)])
-    if (result.error !== undefined) {
-      return { kind: 'unreadable', reason: `ps could not run: ${result.error.message}` }
+    const proof = psRunProof(result, pid, presence)
+    if (proof !== null) {
+      return proof
     }
 
-    const isSilent = result.stdout.trim() === '' && result.stderr.trim() === ''
-    if (result.status === PS_NO_MATCH_STATUS && isSilent) {
-      return presence(pid) === 'absent'
-        ? { kind: 'absent' }
-        : { kind: 'unreadable', reason: `ps listed no process ${String(pid)}, but the pid is not proven free` }
-    }
-
-    if (result.status !== 0) {
-      return { kind: 'unreadable', reason: `ps exited ${String(result.status)}: ${result.stderr.trim()}` }
-    }
-
-    const entry = parseProcessTable(result.stdout).get(pid)
+    const entry = parseProcessTable(result.stdout)?.get(pid)
     if (entry === undefined) {
       return { kind: 'unreadable', reason: `ps answered for pid ${String(pid)} in a form that does not parse` }
     }
 
-    return entry.start !== null && isCompleteStart(entry.start)
-      ? { kind: 'present', entry }
-      : { kind: 'unreadable', reason: `ps answered for pid ${String(pid)} with the start time "${entry.start}"` }
+    return entry.start === null
+      ? { kind: 'unreadable', reason: `ps answered for pid ${String(pid)} with a start time that is not complete` }
+      : { kind: 'present', entry }
   }
 
 const inspectWindows: ProcessInspector = (pid) => {
@@ -222,26 +271,23 @@ const inspectWindows: ProcessInspector = (pid) => {
 
 export const inspectProcess: ProcessInspector = isWindows ? inspectWindows : createProcessInspector()
 
-// The verdict on a present process: an exited one is gone; the recorded token is it; another complete token is a reused
-// pid. A token that could not be read, or a recorded token that is not complete (written by an older reader, or in
-// another locale), proves no reuse, so the live pid stays unverifiable and keeps whatever it holds.
+// The verdict on a present process with the identity's pid: an exited one is gone; otherwise only two complete tokens
+// decide, the same one alive and another one a reused pid. A token that could not be read, or one that is not complete
+// on either side (written by an older reader, or in another locale), proves neither, so the live pid stays unverifiable
+// and keeps whatever it holds.
 const presentState = (entry: IProcessEntry, identity: IProcessIdentity): ProcessState => {
   if (entry.isZombie) {
     return 'gone'
   }
 
-  if (entry.start === null) {
+  if (entry.start === null || !isCompleteStart(entry.start) || !isCompleteStart(identity.start)) {
     return 'unverifiable'
   }
 
-  if (entry.start === identity.start) {
-    return 'alive'
-  }
-
-  return isCompleteStart(identity.start) ? 'gone' : 'unverifiable'
+  return entry.start === identity.start ? 'alive' : 'gone'
 }
 
-// The verdict on one identity from one inspection.
+// The verdict on one identity from one inspection. An inspection of another pid says nothing about it.
 export const stateOf = (inspection: ProcessInspection, identity: IProcessIdentity): ProcessState => {
   switch (inspection.kind) {
     case 'unreadable':
@@ -249,7 +295,7 @@ export const stateOf = (inspection: ProcessInspection, identity: IProcessIdentit
     case 'absent':
       return 'gone'
     case 'present':
-      return presentState(inspection.entry, identity)
+      return inspection.entry.pid === identity.pid ? presentState(inspection.entry, identity) : 'unverifiable'
   }
 }
 
@@ -294,49 +340,51 @@ export const describeProcess = (pid: number): IProcessIdentity | null => {
   }
 }
 
-const execFileAsync = promisify(execFile)
-
 // The identity of a process, read as every reader judges it, for a process a caller is about to record: null when no
-// process has the pid. A token that is not complete throws rather than being recorded, since no reader could judge it.
-export const readProcessIdentity = async (pid: number, signal?: AbortSignal): Promise<IProcessIdentity | null> => {
-  if (isWindows) {
-    signal?.throwIfAborted()
-    const inspection = inspectWindowsProcess(pid)
+// process has the pid, proven as the inspector proves it. A token that is not complete, or a reading that proves
+// nothing, throws rather than being recorded, since no reader could judge it.
+export type IdentityReader = (pid: number, signal?: AbortSignal) => Promise<IProcessIdentity | null>
 
-    switch (inspection.kind) {
-      case 'absent':
-        return null
-      case 'unreadable':
-        throw new Error(`The identity of pid ${String(pid)} could not be read: ${inspection.reason}`)
-      case 'present':
-        return { pid, start: inspection.entry.start }
-    }
-  }
+// The POSIX reader over an asynchronous `ps` runner and a presence check, both replaceable so its proof of absence can
+// be tested against every answer `ps` gives.
+export const createIdentityReader =
+  (run: AsyncPsRunner = runPsAsync, presence: PidPresence = pidPresence): IdentityReader =>
+  async (pid, signal) => {
+    const result = await run(['-o', 'lstart=', '-p', String(pid)], signal)
+    const proof = psRunProof(result, pid, presence)
 
-  let stdout: string
-
-  try {
-    ;({ stdout } = await execFileAsync('ps', ['-o', 'lstart=', '-p', String(pid)], {
-      encoding: 'utf8',
-      env: PS_ENVIRONMENT,
-      windowsHide: true,
-      ...(signal === undefined ? {} : { signal }),
-    }))
-  } catch (error) {
-    if (typeof error === 'object' && error !== null && 'code' in error && error.code === PS_NO_MATCH_STATUS) {
+    if (proof?.kind === 'absent') {
       return null
     }
 
-    throw error
+    if (proof !== null) {
+      throw new Error(`The identity of pid ${String(pid)} could not be read: ${proof.reason}`)
+    }
+
+    const start = result.stdout.trim()
+    if (!isCompleteStart(start)) {
+      throw new Error(`ps answered for pid ${String(pid)} with the start time "${start}", which no reader could judge`)
+    }
+
+    return { pid, start }
   }
 
-  const start = stdout.trim()
-  if (!isCompleteStart(start)) {
-    throw new Error(`ps answered for pid ${String(pid)} with the start time "${start}", which no reader could judge`)
-  }
+// Async so that an aborted signal rejects, as the POSIX reader's does.
+const readIdentityWindows: IdentityReader = async (pid, signal) => {
+  signal?.throwIfAborted()
+  const inspection = inspectWindowsProcess(pid)
 
-  return { pid, start }
+  switch (inspection.kind) {
+    case 'absent':
+      return null
+    case 'unreadable':
+      throw new Error(`The identity of pid ${String(pid)} could not be read: ${inspection.reason}`)
+    case 'present':
+      return { pid, start: inspection.entry.start }
+  }
 }
+
+export const readProcessIdentity: IdentityReader = isWindows ? readIdentityWindows : createIdentityReader()
 
 // This process's own identity.
 export const ownProcessIdentity = (): IProcessIdentity => {

@@ -10,6 +10,7 @@ const loaded = process.platform === 'win32' ? await import('koffi') : undefined;
 // Win32 constants, from the Windows SDK headers (winnt.h, winbase.h, fileapi.h, processthreadsapi.h, tlhelp32.h,
 // winerror.h, minwinbase.h).
 export const ERROR_ACCESS_DENIED = 5;
+export const ERROR_NO_MORE_FILES = 18;
 export const ERROR_INVALID_PARAMETER = 87;
 export const ERROR_INSUFFICIENT_BUFFER = 122;
 export const PROCESS_TERMINATE = 0x0001;
@@ -17,11 +18,13 @@ export const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 export const SYNCHRONIZE = 0x0010_0000;
 export const WAIT_OBJECT_0 = 0;
 export const WAIT_TIMEOUT = 0x102;
+export const WAIT_FAILED = 0xffff_ffff;
 export const TH32CS_SNAPPROCESS = 0x2;
 export const INVALID_HANDLE_VALUE = -1;
 export const DUPLICATE_SAME_ACCESS = 0x2;
 export const CREATE_SUSPENDED = 0x4;
 export const CREATE_UNICODE_ENVIRONMENT = 0x400;
+export const CREATE_BREAKAWAY_FROM_JOB = 0x0100_0000;
 export const EXTENDED_STARTUPINFO_PRESENT = 0x8_0000;
 export const CREATE_NO_WINDOW = 0x0800_0000;
 export const STARTF_USESHOWWINDOW = 0x1;
@@ -45,13 +48,25 @@ export const FILE_RENAME_FLAG_POSIX_SEMANTICS = 0x2;
 // libuv's flag for the overlapped end of a pipe pair (uv.h, UV_NONBLOCK_PIPE).
 export const UV_NONBLOCK_PIPE = 0x40;
 let bound;
+let replaced;
 // The bindings, loaded once; only on Windows.
-export const win32 = () => {
+export const win32 = () => replaced ?? realWin32();
+const realWin32 = () => {
     if (loaded === undefined) {
         throw new Error('The Win32 bindings exist only on Windows');
     }
     bound ??= bind(loaded);
     return bound;
+};
+// Test seam: until the returned restore runs, the kit's Win32 calls go to these replacements, the rest to the real
+// bindings. A failure Windows gives only under conditions a test cannot arrange (a failed ResumeThread, a broken
+// process walk, a denied open) is injected here. Each operation reads the bindings once at its start, so a replacement
+// installed meanwhile reaches the next operation, not one already running.
+export const replaceWin32Calls = (calls) => {
+    replaced = { ...realWin32(), ...calls };
+    return () => {
+        replaced = undefined;
+    };
 };
 const bind = (koffi) => {
     const handle = 'intptr_t';
@@ -149,6 +164,7 @@ const bind = (koffi) => {
         GetLastError: k('GetLastError', dword, []),
         GetCurrentProcess: k('GetCurrentProcess', handle, []),
         OpenProcess: k('OpenProcess', handle, [dword, bool, dword]),
+        GetProcessId: k('GetProcessId', dword, [handle]),
         CloseHandle: k('CloseHandle', bool, [handle]),
         GetProcessTimes: k('GetProcessTimes', bool, [handle, out(fileTime), out(fileTime), out(fileTime), out(fileTime)]),
         WaitForSingleObject: k('WaitForSingleObject', dword, [handle, dword]),
@@ -210,6 +226,13 @@ const bind = (koffi) => {
         uv_pipe: runtime.func('uv_pipe', 'int', [pointer, 'int', 'int']),
         uv_get_osfhandle: runtime.func('uv_get_osfhandle', handle, ['int']),
         uv_translate_sys_error: runtime.func('uv_translate_sys_error', 'int', ['int']),
+        alloc: (bytes) => koffi.alloc('uint8_t', bytes),
+        allocHandles: (handles) => {
+            const memory = koffi.alloc(handle, handles.length);
+            koffi.encode(memory, handle, handles, handles.length);
+            return memory;
+        },
+        free: (memory) => koffi.free(memory),
         sizes: {
             extendedLimit: koffi.sizeof(extendedLimit),
             accounting: koffi.sizeof(accounting),

@@ -16,6 +16,7 @@ const loaded: KoffiModule | undefined = process.platform === 'win32' ? await imp
 // Win32 constants, from the Windows SDK headers (winnt.h, winbase.h, fileapi.h, processthreadsapi.h, tlhelp32.h,
 // winerror.h, minwinbase.h).
 export const ERROR_ACCESS_DENIED = 5
+export const ERROR_NO_MORE_FILES = 18
 export const ERROR_INVALID_PARAMETER = 87
 export const ERROR_INSUFFICIENT_BUFFER = 122
 export const PROCESS_TERMINATE = 0x0001
@@ -23,11 +24,13 @@ export const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 export const SYNCHRONIZE = 0x0010_0000
 export const WAIT_OBJECT_0 = 0
 export const WAIT_TIMEOUT = 0x102
+export const WAIT_FAILED = 0xffff_ffff
 export const TH32CS_SNAPPROCESS = 0x2
 export const INVALID_HANDLE_VALUE = -1
 export const DUPLICATE_SAME_ACCESS = 0x2
 export const CREATE_SUSPENDED = 0x4
 export const CREATE_UNICODE_ENVIRONMENT = 0x400
+export const CREATE_BREAKAWAY_FROM_JOB = 0x0100_0000
 export const EXTENDED_STARTUPINFO_PRESENT = 0x8_0000
 export const CREATE_NO_WINDOW = 0x0800_0000
 export const STARTF_USESHOWWINDOW = 0x1
@@ -75,7 +78,7 @@ export interface IStartupInfoEx {
   hStdInput: number
   hStdOutput: number
   hStdError: number
-  lpAttributeList: Buffer
+  lpAttributeList: unknown
 }
 
 export interface IProcessInformation {
@@ -93,6 +96,7 @@ export interface IWin32 {
   readonly GetLastError: () => number
   readonly GetCurrentProcess: () => number
   readonly OpenProcess: (access: number, inherit: number, pid: number) => number
+  readonly GetProcessId: (process: number) => number
   readonly CloseHandle: (handle: number) => number
   readonly GetProcessTimes: (process: number, creation: object, exit: object, kernel: object, user: object) => number
   readonly WaitForSingleObject: (handle: number, milliseconds: number) => number
@@ -122,22 +126,17 @@ export interface IWin32 {
     inherit: number,
     options: number
   ) => number
-  readonly InitializeProcThreadAttributeList: (
-    list: Buffer | null,
-    count: number,
-    flags: number,
-    size: number[]
-  ) => number
+  readonly InitializeProcThreadAttributeList: (list: unknown, count: number, flags: number, size: number[]) => number
   readonly UpdateProcThreadAttribute: (
-    list: Buffer,
+    list: unknown,
     flags: number,
     attribute: number,
-    value: Buffer,
+    value: unknown,
     size: number,
     previous: null,
     returned: null
   ) => number
-  readonly DeleteProcThreadAttributeList: (list: Buffer) => void
+  readonly DeleteProcThreadAttributeList: (list: unknown) => void
   readonly CreateProcessW: (
     application: string,
     commandLine: Buffer,
@@ -171,6 +170,12 @@ export interface IWin32 {
   readonly uv_get_osfhandle: (fd: number) => number
   // The libuv error (negative, as Node's errno) for a Windows error code, the one Node's own calls would report.
   readonly uv_translate_sys_error: (code: number) => number
+  // Native memory that Windows may read after the call that took it (an attribute list and the arrays it points to):
+  // Koffi's own allocation, which no garbage collection moves or frees, until it is freed (Koffi, "Stable pointers").
+  readonly alloc: (bytes: number) => unknown
+  // The same, holding these handles as an array of pointer-sized values.
+  readonly allocHandles: (handles: readonly number[]) => unknown
+  readonly free: (memory: unknown) => void
   readonly sizes: {
     readonly extendedLimit: number
     readonly accounting: number
@@ -181,9 +186,12 @@ export interface IWin32 {
 }
 
 let bound: IWin32 | undefined
+let replaced: IWin32 | undefined
 
 // The bindings, loaded once; only on Windows.
-export const win32 = (): IWin32 => {
+export const win32 = (): IWin32 => replaced ?? realWin32()
+
+const realWin32 = (): IWin32 => {
   if (loaded === undefined) {
     throw new Error('The Win32 bindings exist only on Windows')
   }
@@ -191,6 +199,18 @@ export const win32 = (): IWin32 => {
   bound ??= bind(loaded)
 
   return bound
+}
+
+// Test seam: until the returned restore runs, the kit's Win32 calls go to these replacements, the rest to the real
+// bindings. A failure Windows gives only under conditions a test cannot arrange (a failed ResumeThread, a broken
+// process walk, a denied open) is injected here. Each operation reads the bindings once at its start, so a replacement
+// installed meanwhile reaches the next operation, not one already running.
+export const replaceWin32Calls = (calls: Partial<IWin32>): (() => void) => {
+  replaced = { ...realWin32(), ...calls }
+
+  return () => {
+    replaced = undefined
+  }
 }
 
 const bind = (koffi: KoffiModule): IWin32 => {
@@ -302,6 +322,7 @@ const bind = (koffi: KoffiModule): IWin32 => {
     GetLastError: k('GetLastError', dword, []),
     GetCurrentProcess: k('GetCurrentProcess', handle, []),
     OpenProcess: k('OpenProcess', handle, [dword, bool, dword]),
+    GetProcessId: k('GetProcessId', dword, [handle]),
     CloseHandle: k('CloseHandle', bool, [handle]),
     GetProcessTimes: k('GetProcessTimes', bool, [handle, out(fileTime), out(fileTime), out(fileTime), out(fileTime)]),
     WaitForSingleObject: k('WaitForSingleObject', dword, [handle, dword]),
@@ -363,6 +384,14 @@ const bind = (koffi: KoffiModule): IWin32 => {
     uv_pipe: runtime.func('uv_pipe', 'int', [pointer, 'int', 'int']) as IWin32['uv_pipe'],
     uv_get_osfhandle: runtime.func('uv_get_osfhandle', handle, ['int']) as IWin32['uv_get_osfhandle'],
     uv_translate_sys_error: runtime.func('uv_translate_sys_error', 'int', ['int']) as IWin32['uv_translate_sys_error'],
+    alloc: (bytes) => koffi.alloc('uint8_t', bytes) as unknown,
+    allocHandles: (handles) => {
+      const memory: unknown = koffi.alloc(handle, handles.length)
+      koffi.encode(memory, handle, handles, handles.length)
+
+      return memory
+    },
+    free: (memory) => koffi.free(memory),
     sizes: {
       extendedLimit: koffi.sizeof(extendedLimit),
       accounting: koffi.sizeof(accounting),

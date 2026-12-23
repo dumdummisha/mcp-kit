@@ -14,17 +14,16 @@ export type WindowsInspection = {
     readonly kind: 'unreadable';
     readonly reason: string;
 };
+export interface IWindowsRow {
+    readonly pid: number;
+    readonly ppid: number | null;
+    readonly isExited: boolean;
+    readonly start: string | null;
+}
 export type EndOutcome = 'ended' | 'gone' | 'unverifiable' | 'survived';
 export declare const isCompleteFileTime: (start: string) => boolean;
 export declare const inspectWindowsProcess: (pid: number) => WindowsInspection;
-export declare const readWindowsTable: () => {
-    pid: number;
-    ppid: number;
-    read: {
-        start: string;
-        isExited: boolean;
-    } | null;
-}[] | null;
+export declare const readWindowsTable: () => IWindowsRow[] | null;
 export declare const endWindowsProcess: (identity: {
     pid: number;
     start: string;

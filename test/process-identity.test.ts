@@ -9,26 +9,64 @@ import { build } from 'esbuild'
 import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 
 import {
+  createIdentityReader,
   createProcessInspector,
   describeProcess,
   endProcess,
+  type IProcessEntry,
   type IProcessIdentity,
   type IPsResult,
   inspectProcess,
   ownProcessIdentity,
+  parseProcessTable,
   type ProcessState,
   probeProcess,
   probeWith,
   processStateIn,
   readProcessIdentity,
   readProcessTable,
+  stateOf,
 } from '../src/process-identity.js'
+import {
+  ERROR_ACCESS_DENIED,
+  type IFileTime,
+  PROCESS_QUERY_LIMITED_INFORMATION,
+  replaceWin32Calls,
+  SYNCHRONIZE,
+  WAIT_FAILED,
+  WAIT_OBJECT_0,
+  win32,
+} from '../src/win32.js'
 
 const run = promisify(execFile)
 const isWindows = process.platform === 'win32'
 
 // How long a test waits for a forced end to be proven: the kit's kill grace, the bound its own stops use.
 const END_WAIT_MS = 2_000
+
+// A complete token of this system, another complete one, and forms that are not complete: a placeholder, and on Windows
+// a decimal past the 64 bits a FILETIME holds, on POSIX a truncated start.
+const TOKENS = isWindows
+  ? { complete: '134112345678901234', other: '134112345678901235', placeholder: '-', overlong: '18446744073709551616' }
+  : {
+      complete: 'Mon Dec  7 09:00:00 2026',
+      other: 'Mon Dec  7 09:00:01 2026',
+      placeholder: '-',
+      overlong: 'Mon Dec  7 09:00',
+    }
+
+const entryOf = (pid: number, start: string | null, isZombie = false): IProcessEntry => ({
+  pid,
+  ppid: 1,
+  pgid: null,
+  isZombie,
+  start,
+})
+
+// Replaces Win32 calls for one test; restored when it finishes.
+const replaceCalls = (calls: Parameters<typeof replaceWin32Calls>[0]): void => {
+  onTestFinished(replaceWin32Calls(calls))
+}
 
 // A child that runs until it is ended, owned by the test from its start.
 const startSleeper = async (): Promise<{ child: ChildProcess; identity: IProcessIdentity }> => {
@@ -102,6 +140,51 @@ describe('[process-identity] probeProcess - identity by pid and token', () => {
   })
 })
 
+describe('[process-identity] stateOf - only two complete tokens decide a live pid', () => {
+  it.for<[string, IProcessEntry, IProcessIdentity, ProcessState]>([
+    ['the same complete token', entryOf(42, TOKENS.complete), { pid: 42, start: TOKENS.complete }, 'alive'],
+    ['another complete token', entryOf(42, TOKENS.other), { pid: 42, start: TOKENS.complete }, 'gone'],
+    ['an exited process', entryOf(42, TOKENS.complete, true), { pid: 42, start: TOKENS.complete }, 'gone'],
+    [
+      'two matching placeholders',
+      entryOf(42, TOKENS.placeholder),
+      { pid: 42, start: TOKENS.placeholder },
+      'unverifiable',
+    ],
+    [
+      'a placeholder read for a complete record',
+      entryOf(42, TOKENS.placeholder),
+      { pid: 42, start: TOKENS.complete },
+      'unverifiable',
+    ],
+    [
+      'an overlong token read for a complete record',
+      entryOf(42, TOKENS.overlong),
+      { pid: 42, start: TOKENS.complete },
+      'unverifiable',
+    ],
+    ['two matching overlong tokens', entryOf(42, TOKENS.overlong), { pid: 42, start: TOKENS.overlong }, 'unverifiable'],
+    [
+      'a row of another pid with the same token',
+      entryOf(43, TOKENS.complete),
+      { pid: 42, start: TOKENS.complete },
+      'unverifiable',
+    ],
+    [
+      'an exited row of another pid',
+      entryOf(43, TOKENS.complete, true),
+      { pid: 42, start: TOKENS.complete },
+      'unverifiable',
+    ],
+  ])('should judge %s', ([, entry, identity, expected]) => {
+    // Act
+    const state = stateOf({ kind: 'present', entry }, identity)
+
+    // Assert
+    expect(state).toBe(expected)
+  })
+})
+
 describe('[process-identity] endProcess - forced end of one verified process', () => {
   it('should end a live process and prove it, then find it gone', async () => {
     // Arrange
@@ -135,12 +218,178 @@ describe('[process-identity] endProcess - forced end of one verified process', (
 })
 
 describe.skipIf(!isWindows)('[process-identity] Windows evidence', () => {
-  it('should carry the creation time as a full FILETIME in decimal text', () => {
+  it('should carry the creation time as the full FILETIME, both of its words, in decimal text', () => {
+    // Arrange - the creation time read independently, through a handle of the test's own
+    const api = win32()
+    const handle = api.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process.pid)
+    const creation: Partial<IFileTime> = {}
+    api.GetProcessTimes(handle, creation, {}, {}, {})
+    api.CloseHandle(handle)
+
     // Act
-    const { start } = ownProcessIdentity()
+    const token = BigInt(ownProcessIdentity().start)
 
     // Assert
-    expect(start).toMatch(/^[1-9]\d{15,}$/u)
+    expect({ high: Number(token >> 32n), low: Number(token & 0xffff_ffffn) }).toStrictEqual({
+      high: creation.dwHighDateTime,
+      low: creation.dwLowDateTime,
+    })
+  })
+
+  it.for<[string, number]>([
+    ['a pid past the 32 bits Windows gives, whose low bits name this process', process.pid + 2 ** 32],
+    ['a fraction', process.pid + 0.5],
+    ['0, the Idle process, which cannot be opened', 0],
+    ['a negative number', -process.pid],
+  ])('should prove nothing for %s', ([, pid]) => {
+    // Act
+    const inspection = inspectProcess(pid)
+
+    // Assert
+    expect(inspection).toMatchObject({ kind: 'unreadable' })
+  })
+
+  it('should end nothing for a pid past 32 bits whose low bits name a live process', async () => {
+    // Arrange
+    const { child, identity } = await startSleeper()
+
+    // Act
+    const outcome = await endProcess({ pid: identity.pid + 2 ** 32, start: identity.start }, END_WAIT_MS)
+
+    // Assert
+    expect({ outcome, exitCode: child.exitCode, state: probeProcess(identity) }).toStrictEqual({
+      outcome: 'unverifiable',
+      exitCode: null,
+      state: 'alive',
+    })
+  })
+
+  it('should end nothing through a handle that names another process than the pid asked for', async () => {
+    // Arrange - an open of the first sleeper's pid answered with a handle to the second, whose token is the one given
+    const first = await startSleeper()
+    const second = await startSleeper()
+    const real = win32()
+
+    replaceCalls({
+      OpenProcess: (access, inherit, pid) =>
+        real.OpenProcess(access, inherit, pid === first.identity.pid ? second.identity.pid : pid),
+    })
+
+    // Act
+    const outcome = await endProcess({ pid: first.identity.pid, start: second.identity.start }, END_WAIT_MS)
+
+    // Assert
+    expect({ outcome, second: second.child.exitCode }).toStrictEqual({ outcome: 'unverifiable', second: null })
+  })
+
+  it('should keep a process unverifiable and send it nothing when its open is denied', async () => {
+    // Arrange
+    const { child, identity } = await startSleeper()
+    const real = win32()
+    let isDenied = false
+
+    replaceCalls({
+      OpenProcess: (access, inherit, pid) => {
+        isDenied = pid === identity.pid
+
+        return isDenied ? 0 : real.OpenProcess(access, inherit, pid)
+      },
+      GetLastError: () => (isDenied ? ERROR_ACCESS_DENIED : real.GetLastError()),
+    })
+
+    // Act
+    const outcome = await endProcess(identity, END_WAIT_MS)
+    const state = probeProcess(identity)
+
+    // Assert
+    expect({ outcome, state, exitCode: child.exitCode }).toStrictEqual({
+      outcome: 'unverifiable',
+      state: 'unverifiable',
+      exitCode: null,
+    })
+  })
+
+  it('should keep a process unverifiable when its exit state cannot be read', async () => {
+    // Arrange
+    const { identity } = await startSleeper()
+    replaceCalls({ WaitForSingleObject: () => WAIT_FAILED })
+
+    // Act
+    const state = probeProcess(identity)
+
+    // Assert
+    expect(state).toBe('unverifiable')
+  })
+
+  it('should prove an ended process exited, through a handle of its own, the moment endProcess resolves', async () => {
+    // Arrange - a handle opened before the end, so the pid cannot name another process when it is waited on
+    const { identity } = await startSleeper()
+    const api = win32()
+    const handle = api.OpenProcess(SYNCHRONIZE, 0, identity.pid)
+    onTestFinished(() => {
+      api.CloseHandle(handle)
+    })
+
+    // Act
+    const outcome = await endProcess(identity, END_WAIT_MS)
+    const waited = api.WaitForSingleObject(handle, 0)
+
+    // Assert
+    expect({ outcome, waited }).toStrictEqual({ outcome: 'ended', waited: WAIT_OBJECT_0 })
+  })
+
+  it('should read no table from a walk that gives no first row', () => {
+    // Arrange
+    replaceCalls({ Process32FirstW: () => 0 })
+
+    // Act
+    const table = readProcessTable()
+
+    // Assert
+    expect(table).toBeNull()
+  })
+
+  it('should read no table from a walk that stops on an error before its end', () => {
+    // Arrange - the walk fails at its fourth row with an error other than ERROR_NO_MORE_FILES
+    const real = win32()
+    let rows = 0
+    let isFailed = false
+
+    replaceCalls({
+      Process32NextW: (snapshot, entry) => {
+        rows += 1
+        isFailed = rows > 3
+
+        return isFailed ? 0 : real.Process32NextW(snapshot, entry)
+      },
+      GetLastError: () => (isFailed ? ERROR_ACCESS_DENIED : real.GetLastError()),
+    })
+
+    // Act
+    const table = readProcessTable()
+
+    // Assert
+    expect({ table, verdict: processStateIn(table, ownProcessIdentity()) }).toStrictEqual({
+      table: null,
+      verdict: 'unverifiable',
+    })
+  })
+
+  it("should give a row no parent when the parent cannot be read on the row's own handle", () => {
+    // Arrange - the snapshot lists every parent, but the handle that reads each token cannot read one
+    replaceCalls({ NtQueryInformationProcess: () => -1 })
+
+    // Act
+    const own = readProcessTable()?.get(process.pid)
+
+    // Assert
+    expect(own).toStrictEqual({
+      pid: process.pid,
+      ppid: null,
+      pgid: null,
+      isZombie: false,
+      start: expect.stringMatching(/^[1-9]\d+$/u) as unknown,
+    })
   })
 
   it('should prove absence only for a pid no process holds', () => {
@@ -227,6 +476,62 @@ describe.skipIf(isWindows)('[process-identity] createProcessInspector - what cou
 
     // Assert
     expect(state).toBe(expected)
+  })
+})
+
+// A table read is a complete enumeration or none: a dropped row would read as gone. POSIX only, where the table is `ps`
+// output; the Windows walk is checked below by injected failures.
+describe.skipIf(isWindows)('[process-identity] processStateIn - a table that is not complete proves nothing', () => {
+  const IDENTITY = { pid: 4242, start: 'Mon Dec  7 09:00:00 2026' }
+  const LINE = ` 4242     1  4242 S    ${IDENTITY.start}\n`
+
+  it.for<[string, string, IProcessIdentity, ProcessState]>([
+    ['a listed process', LINE, IDENTITY, 'alive'],
+    ['a pid the table does not list', LINE, { ...IDENTITY, pid: 5555 }, 'gone'],
+    [
+      'a pid missing beside a line that does not parse',
+      `${LINE}5555 garbage\n`,
+      { ...IDENTITY, pid: 5555 },
+      'unverifiable',
+    ],
+    ['an output with no row at all', '\n', IDENTITY, 'unverifiable'],
+    ['a listed process with a placeholder start', ' 4242     1  4242 S    -\n', IDENTITY, 'unverifiable'],
+    ['a listed process with a truncated start', LINE.replace(':00 2026', ''), IDENTITY, 'unverifiable'],
+  ])('should judge %s', ([, output, identity, expected]) => {
+    // Act
+    const state = processStateIn(parseProcessTable(output), identity)
+
+    // Assert
+    expect(state).toBe(expected)
+  })
+})
+
+// The asynchronous POSIX reader proves absence as the inspector does, never from an exit status alone.
+describe.skipIf(isWindows)('[process-identity] createIdentityReader - what counts as proof of absence', () => {
+  const START = 'Mon Dec  7 09:00:00 2026'
+
+  it.for<[string, IPsResult, 'present' | 'absent' | 'unknown', IProcessIdentity | null | 'throws']>([
+    ['a listed process', { status: 0, stdout: `${START}\n`, stderr: '' }, 'present', { pid: 4242, start: START }],
+    ['a silent no-match on a free pid', { status: 1, stdout: '', stderr: '' }, 'absent', null],
+    ['a silent no-match on a pid kill 0 still finds', { status: 1, stdout: '', stderr: '' }, 'present', 'throws'],
+    ['a no-match whose pid kill 0 cannot judge', { status: 1, stdout: '', stderr: '' }, 'unknown', 'throws'],
+    ['exit 1 with an error message', { status: 1, stdout: '', stderr: 'ps: illegal option' }, 'absent', 'throws'],
+    ['another exit status', { status: 2, stdout: '', stderr: '' }, 'absent', 'throws'],
+    ['a placeholder start time', { status: 0, stdout: '-\n', stderr: '' }, 'present', 'throws'],
+  ])('should read %s', async ([, result, presence, expected]) => {
+    // Arrange
+    const read = createIdentityReader(
+      () => Promise.resolve(result),
+      () => presence
+    )
+
+    // Act
+    const reading = read(4242)
+
+    // Assert
+    await (expected === 'throws'
+      ? expect(reading).rejects.toThrow('4242')
+      : expect(reading).resolves.toStrictEqual(expected))
   })
 })
 

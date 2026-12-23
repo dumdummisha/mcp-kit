@@ -1,4 +1,5 @@
 export declare const ERROR_ACCESS_DENIED = 5;
+export declare const ERROR_NO_MORE_FILES = 18;
 export declare const ERROR_INVALID_PARAMETER = 87;
 export declare const ERROR_INSUFFICIENT_BUFFER = 122;
 export declare const PROCESS_TERMINATE = 1;
@@ -6,11 +7,13 @@ export declare const PROCESS_QUERY_LIMITED_INFORMATION = 4096;
 export declare const SYNCHRONIZE = 1048576;
 export declare const WAIT_OBJECT_0 = 0;
 export declare const WAIT_TIMEOUT = 258;
+export declare const WAIT_FAILED = 4294967295;
 export declare const TH32CS_SNAPPROCESS = 2;
 export declare const INVALID_HANDLE_VALUE = -1;
 export declare const DUPLICATE_SAME_ACCESS = 2;
 export declare const CREATE_SUSPENDED = 4;
 export declare const CREATE_UNICODE_ENVIRONMENT = 1024;
+export declare const CREATE_BREAKAWAY_FROM_JOB = 16777216;
 export declare const EXTENDED_STARTUPINFO_PRESENT = 524288;
 export declare const CREATE_NO_WINDOW = 134217728;
 export declare const STARTF_USESHOWWINDOW = 1;
@@ -52,7 +55,7 @@ export interface IStartupInfoEx {
     hStdInput: number;
     hStdOutput: number;
     hStdError: number;
-    lpAttributeList: Buffer;
+    lpAttributeList: unknown;
 }
 export interface IProcessInformation {
     hProcess: number;
@@ -67,6 +70,7 @@ export interface IWin32 {
     readonly GetLastError: () => number;
     readonly GetCurrentProcess: () => number;
     readonly OpenProcess: (access: number, inherit: number, pid: number) => number;
+    readonly GetProcessId: (process: number) => number;
     readonly CloseHandle: (handle: number) => number;
     readonly GetProcessTimes: (process: number, creation: object, exit: object, kernel: object, user: object) => number;
     readonly WaitForSingleObject: (handle: number, milliseconds: number) => number;
@@ -82,9 +86,9 @@ export interface IWin32 {
     readonly Process32FirstW: (snapshot: number, entry: object) => number;
     readonly Process32NextW: (snapshot: number, entry: object) => number;
     readonly DuplicateHandle: (sourceProcess: number, source: number, targetProcess: number, target: number[], access: number, inherit: number, options: number) => number;
-    readonly InitializeProcThreadAttributeList: (list: Buffer | null, count: number, flags: number, size: number[]) => number;
-    readonly UpdateProcThreadAttribute: (list: Buffer, flags: number, attribute: number, value: Buffer, size: number, previous: null, returned: null) => number;
-    readonly DeleteProcThreadAttributeList: (list: Buffer) => void;
+    readonly InitializeProcThreadAttributeList: (list: unknown, count: number, flags: number, size: number[]) => number;
+    readonly UpdateProcThreadAttribute: (list: unknown, flags: number, attribute: number, value: unknown, size: number, previous: null, returned: null) => number;
+    readonly DeleteProcThreadAttributeList: (list: unknown) => void;
     readonly CreateProcessW: (application: string, commandLine: Buffer, processAttributes: null, threadAttributes: null, inherit: number, flags: number, environment: Buffer, directory: string, startup: IStartupInfoEx, information: object) => number;
     readonly NtQueryInformationProcess: (process: number, infoClass: number, info: object, length: number, returned: null) => number;
     readonly CreateFileW: (path: string, access: number, share: number, attributes: null, disposition: number, flags: number, template: number) => number;
@@ -92,6 +96,9 @@ export interface IWin32 {
     readonly uv_pipe: (fds: Int32Array, readFlags: number, writeFlags: number) => number;
     readonly uv_get_osfhandle: (fd: number) => number;
     readonly uv_translate_sys_error: (code: number) => number;
+    readonly alloc: (bytes: number) => unknown;
+    readonly allocHandles: (handles: readonly number[]) => unknown;
+    readonly free: (memory: unknown) => void;
     readonly sizes: {
         readonly extendedLimit: number;
         readonly accounting: number;
@@ -101,6 +108,7 @@ export interface IWin32 {
     };
 }
 export declare const win32: () => IWin32;
+export declare const replaceWin32Calls: (calls: Partial<IWin32>) => (() => void);
 export declare const fileTimeText: ({ dwLowDateTime, dwHighDateTime }: IFileTime) => string;
 export declare const errnoOf: (windowsCode: number) => {
     readonly errno: number;
