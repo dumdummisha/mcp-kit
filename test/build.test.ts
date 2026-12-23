@@ -388,6 +388,30 @@ describe('[build] buildPackage - the package layout', () => {
     expect((await lstat(join(root, 'dist', 'node_modules', 'dep'))).isDirectory()).toBe(true)
   })
 
+  it("should ship Koffi and this machine's native Koffi package beside a bundle that imports the kit's Win32 binding", async () => {
+    // Arrange - a server outside the kit that imports the kit's Win32 module, which imports Koffi on Windows
+    const root = await packageWith({
+      'package.json': JSON.stringify(VALID_PACKAGE),
+      'src/cli.ts': `import { win32 } from ${JSON.stringify(join(KIT_ROOT, 'src', 'win32.ts'))}\n\nprocess.stdout.write(typeof win32)\n`,
+    })
+
+    const staged = await packageWith({})
+
+    // Act
+    await buildPackage(root)
+    await cp(join(root, 'dist'), join(staged, 'dist'), { recursive: true })
+
+    // Assert - the staged copy runs, loading Koffi from beside the bundle on Windows
+    const output = execFileSync(process.execPath, [join(staged, 'dist', 'cli.js')], { encoding: 'utf8' })
+
+    expect(output).toBe('function')
+    expect((await readdir(join(root, 'dist', 'node_modules'))).sort()).toStrictEqual(['@koromix', 'koffi'])
+
+    expect(await readdir(join(root, 'dist', 'node_modules', '@koromix'))).toStrictEqual([
+      `koffi-${process.platform}-${process.arch}`,
+    ])
+  })
+
   it('should ship an external package declared without dependencies alone, though they hold two installs of one name', async () => {
     // Arrange - addon depends on two build tools, each with its own install of mini, as robot-ts's cmake-js brings two
     // minipass versions; at run time addon reads only its own files
