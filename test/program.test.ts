@@ -1,6 +1,6 @@
 import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, relative, resolve } from 'node:path'
 
 import { describe, expect, it, onTestFinished } from 'vitest'
 
@@ -57,21 +57,36 @@ describe('[program] mergeEnvironment and environmentValue', () => {
     expect(environmentValue({ Path: 'base' }, 'PATH')).toBe(isWindows ? 'base' : undefined)
   })
 
-  it.for<[string, NodeJS.ProcessEnv, string | undefined, Record<string, string>]>([
-    ['Path before PATH', { Path: 'old', PATH: 'new' }, 'new', { PATH: 'new' }],
-    ['PATH before Path', { PATH: 'new', Path: 'old' }, 'old', { Path: 'old' }],
-    ['an undefined spelling before a set one', { Path: undefined, PATH: 'new' }, 'new', { PATH: 'new' }],
-    ['a set spelling before an undefined one', { PATH: 'new', Path: undefined }, 'new', { PATH: 'new' }],
-  ])('should read and merge %s alike on Windows, by the last spelling that has a value', ([, env, value, merged]) => {
-    // Act
-    const read = environmentValue(env, 'PATH')
-    const passed = mergeEnvironment(env, {})
+  it.for<[string, NodeJS.ProcessEnv, string | undefined, Record<string, string>, Record<string, string>]>([
+    ['Path before PATH', { Path: 'old', PATH: 'new' }, 'new', { PATH: 'new' }, { Path: 'old', PATH: 'new' }],
+    ['PATH before Path', { PATH: 'new', Path: 'old' }, 'old', { Path: 'old' }, { PATH: 'new', Path: 'old' }],
+    [
+      'an undefined spelling before a set one',
+      { Path: undefined, PATH: 'new' },
+      'new',
+      { PATH: 'new' },
+      { PATH: 'new' },
+    ],
+    [
+      'a set spelling before an undefined one',
+      { PATH: 'new', Path: undefined },
+      'new',
+      { PATH: 'new' },
+      { PATH: 'new' },
+    ],
+  ])(
+    'should read and merge %s alike on Windows, by the last spelling that has a value, and keep both on POSIX',
+    ([, env, value, merged, posixMerged]) => {
+      // Act
+      const read = environmentValue(env, 'PATH')
+      const passed = mergeEnvironment(env, {})
 
-    // Assert
-    expect({ read, passed }).toStrictEqual(
-      isWindows ? { read: value, passed: merged } : { read: env.PATH, passed: mergeEnvironment(env, {}) }
-    )
-  })
+      // Assert
+      expect({ read, passed }).toStrictEqual(
+        isWindows ? { read: value, passed: merged } : { read: env.PATH, passed: posixMerged }
+      )
+    }
+  )
 })
 
 describe.skipIf(isWindows)('[program] resolveProgram on POSIX', () => {
@@ -174,6 +189,24 @@ describe.skipIf(!isWindows)('[program] resolveProgram on Windows', () => {
     expect(driveRelative).toThrow(/relative to the current folder of its drive/u)
   })
 
+  it('should take a program named relative to a folder from a relative launch folder once, not from a folder below it', async () => {
+    // Arrange - a launch folder named relative to this process's folder, and a decoy where that folder is applied twice
+    const cache = join(process.cwd(), 'node_modules', '.cache')
+    await mkdir(cache, { recursive: true })
+    const parent = await mkdtemp(join(cache, 'mcp-kit-program-'))
+    onTestFinished(() => rm(parent, { recursive: true, force: true }))
+    const launchFolder = relative(process.cwd(), join(parent, 'project'))
+    await mkdir(join(launchFolder, launchFolder), { recursive: true })
+    await copyFile(realExecutable(), join(launchFolder, 'tool.exe'))
+    await copyFile(realExecutable(), join(launchFolder, launchFolder, 'tool.exe'))
+
+    // Act
+    const found = resolveProgram('.\\tool.exe', { PATHEXT }, launchFolder)
+
+    // Assert
+    expect(sameFile(found)).toBe(sameFile(resolve(launchFolder, 'tool.exe')))
+  })
+
   it('should find the program in the PATH a child would get when PATH has two spellings', async () => {
     // Arrange
     const older = await folderWith(['tool.exe'])
@@ -234,9 +267,10 @@ describe('[windows-launch] Command line', () => {
       // Act
       const lengths = [commandLineLength('p', atLimit), commandLineLength('p', pastLimit)]
 
-      // Assert
+      // Assert - the limit as Microsoft documents it for CreateProcessW, and the buffer it is given: two bytes a unit
+      expect(WINDOWS_COMMAND_LINE_LIMIT).toBe(32_767)
       expect(lengths).toStrictEqual([WINDOWS_COMMAND_LINE_LIMIT, WINDOWS_COMMAND_LINE_LIMIT + 1])
-      expect(() => commandLineOf('p', atLimit)).not.toThrow()
+      expect(commandLineOf('p', atLimit).byteLength).toBe(2 * WINDOWS_COMMAND_LINE_LIMIT)
       expect(() => commandLineOf('p', pastLimit)).toThrow(expect.objectContaining({ code: 'VALIDATION_ERROR' }))
     }
   )
