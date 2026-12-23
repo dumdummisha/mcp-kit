@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
 import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 
-import { spawnedIdentity, startDetached } from '../src/detached.js'
+import { type IDetachedLaunch, spawnedIdentity, startDetached } from '../src/detached.js'
 import { errorMessage } from '../src/errors.js'
 import { sleep } from '../src/format.js'
 import { GROUP_POLL_MS, KILL_GRACE_MS, spawnGroup } from '../src/process-group.js'
@@ -181,6 +181,38 @@ describe('[detached] startDetached', () => {
       text: 'frame',
       state: 'alive',
     })
+  })
+
+  it.for<[string, readonly unknown[]]>([
+    ['an output pipe, whose reader no caller gets', ['ignore', 'pipe', 'ignore']],
+    ['an inherited slot', ['inherit', 'ignore', 'ignore']],
+    ['a fourth slot', ['ignore', 'ignore', 'ignore', 'ignore']],
+  ])('should refuse a stdio with %s before starting anything', async ([, stdio]) => {
+    // Arrange - a host that would run on, owned should it start
+    const root = await fixtureRoot()
+    const host = join(root, 'host.mjs')
+    writeFileSync(host, SLEEPER)
+
+    // Act
+    const refusal = await startDetached({
+      program: process.execPath,
+      args: [host],
+      cwd: root,
+      env: process.env,
+      stdio: stdio as unknown as IDetachedLaunch['stdio'],
+    }).then(
+      (started) => {
+        ownHost(started.identity)
+
+        return null
+      },
+      (error: unknown) => error
+    )
+
+    // Assert
+    expect(refusal).toStrictEqual(
+      expect.objectContaining({ code: 'VALIDATION_ERROR', message: expect.stringContaining('three stdio slots') })
+    )
   })
 })
 

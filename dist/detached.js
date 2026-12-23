@@ -11,8 +11,10 @@ import { HEADLESS_SPAWN, launchEnvironment, resolveProgram } from './program.js'
 import { launchDetachedWindows } from './windows-launch.js';
 const isWindows = process.platform === 'win32';
 // Starts the program detached and reads its identity. Rejects with the spawn error when it cannot start. A program whose
-// identity cannot be read is ended and the start rejects, since no caller could judge it later.
+// identity cannot be read is ended and the start rejects, since no caller could judge it later. A stdio that is not
+// three slots of the kinds IDetachedLaunch names is refused before anything is opened or started.
 export const startDetached = async ({ program, args, cwd, env, stdio }) => {
+    assertDetachedStdio(stdio);
     if (isWindows) {
         const launchEnv = launchEnvironment(env);
         return launchDetachedWindows({ program: resolveProgram(program, launchEnv, cwd), args, cwd, env: launchEnv, stdio }, KILL_GRACE_MS);
@@ -34,6 +36,15 @@ export const startDetached = async ({ program, args, cwd, env, stdio }) => {
     catch (error) {
         child.kill('SIGKILL');
         throw error;
+    }
+};
+// The type allows only these, but a JavaScript caller is not held to it: an output pipe would be opened with no reader
+// handed back, and a slot past the third would be inherited by the program.
+const assertDetachedStdio = (stdio) => {
+    const isSlot = (slot, index) => slot === 'ignore' || typeof slot === 'number' || (index === 0 && slot === 'pipe');
+    if (!Array.isArray(stdio) || stdio.length !== 3 || !stdio.every(isSlot)) {
+        throw new ToolError(`A detached start takes three stdio slots: stdin 'pipe', 'ignore' or a descriptor, stdout and stderr 'ignore' ` +
+            `or a descriptor; it was given ${JSON.stringify(stdio)}.`, 'VALIDATION_ERROR');
     }
 };
 // The identity a POSIX detached start hands back, from the inspection at its spawn handoff: a running process only. One

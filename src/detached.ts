@@ -18,7 +18,8 @@ export interface IDetachedLaunch {
   readonly cwd: string
   readonly env: NodeJS.ProcessEnv
   // stdin: a pipe the caller writes and ends, ignored, or a descriptor; stdout and stderr: ignored or a descriptor (a
-  // pipe would break once the starter is gone).
+  // pipe would break once the starter is gone). A descriptor must not be a pipe of a tree the program leaves (the
+  // starter's own 1 and 2 can be one): the program would hold that tree's pipe open after the tree ended.
   readonly stdio: readonly ['pipe' | 'ignore' | number, 'ignore' | number, 'ignore' | number]
 }
 
@@ -35,8 +36,11 @@ export interface IDetachedProcess {
 const isWindows = process.platform === 'win32'
 
 // Starts the program detached and reads its identity. Rejects with the spawn error when it cannot start. A program whose
-// identity cannot be read is ended and the start rejects, since no caller could judge it later.
+// identity cannot be read is ended and the start rejects, since no caller could judge it later. A stdio that is not
+// three slots of the kinds IDetachedLaunch names is refused before anything is opened or started.
 export const startDetached = async ({ program, args, cwd, env, stdio }: IDetachedLaunch): Promise<IDetachedProcess> => {
+  assertDetachedStdio(stdio)
+
   if (isWindows) {
     const launchEnv = launchEnvironment(env)
 
@@ -64,6 +68,21 @@ export const startDetached = async ({ program, args, cwd, env, stdio }: IDetache
   } catch (error) {
     child.kill('SIGKILL')
     throw error
+  }
+}
+
+// The type allows only these, but a JavaScript caller is not held to it: an output pipe would be opened with no reader
+// handed back, and a slot past the third would be inherited by the program.
+const assertDetachedStdio = (stdio: unknown): void => {
+  const isSlot = (slot: unknown, index: number): boolean =>
+    slot === 'ignore' || typeof slot === 'number' || (index === 0 && slot === 'pipe')
+
+  if (!Array.isArray(stdio) || stdio.length !== 3 || !stdio.every(isSlot)) {
+    throw new ToolError(
+      `A detached start takes three stdio slots: stdin 'pipe', 'ignore' or a descriptor, stdout and stderr 'ignore' ` +
+        `or a descriptor; it was given ${JSON.stringify(stdio)}.`,
+      'VALIDATION_ERROR'
+    )
   }
 }
 
