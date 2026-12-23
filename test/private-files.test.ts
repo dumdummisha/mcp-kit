@@ -64,15 +64,23 @@ describe('[private-files] Private state files', () => {
     expect(await readdir(join(path, '..'))).toStrictEqual(['secret'])
   })
 
-  it.skipIf(isWindows)('should write a file 0600 in a folder created 0700', async () => {
-    // Act
-    const path = await stateFile()
-    await writePrivateFile(path, 'first\n', UNCANCELLED)
+  it.skipIf(isWindows)(
+    'should write a file 0600 in a folder created 0700, and keep it 0600 when it replaces it',
+    async () => {
+      // Act
+      const path = await stateFile()
+      await writePrivateFile(path, 'first\n', UNCANCELLED)
+      const created = await modeOf(path)
+      await writePrivateFile(path, 'second\n', UNCANCELLED)
 
-    // Assert
-    expect(await modeOf(path)).toBe(0o600)
-    expect(await modeOf(join(path, '..'))).toBe(0o700)
-  })
+      // Assert
+      expect({ created, replaced: await modeOf(path), folder: await modeOf(join(path, '..')) }).toStrictEqual({
+        created: 0o600,
+        replaced: 0o600,
+        folder: 0o700,
+      })
+    }
+  )
 
   it('should replace a file another handle holds open for reading', async () => {
     // Arrange - a reader in this or another server process has the old content open
@@ -117,6 +125,12 @@ describe('[private-files] Private state files', () => {
     expect(replaced?.message.endsWith(` Remove the file ${path}.`) ?? true).toBe(true)
     expect(await readPrivateFile(path, UNCANCELLED)).toBe('new\n')
     expect(await readFile(`${path}.target`, 'utf8')).toBe('elsewhere')
+
+    // POSIX: the replacement is exactly 0600, which readPrivateFile alone would not show (it refuses only group and
+    // other access). Windows keeps no POSIX modes.
+    if (!isWindows) {
+      expect(await modeOf(path)).toBe(0o600)
+    }
   })
 
   it('should create a file once and give every later and concurrent creator the content that won', async () => {

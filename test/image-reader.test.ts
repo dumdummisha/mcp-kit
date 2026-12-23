@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, join, sep } from 'node:path'
 
 import { describe, expect, it, onTestFinished } from 'vitest'
 
@@ -142,7 +142,7 @@ describe('[image-reader] readImage - oversized images', () => {
       attached,
     ])
 
-    expect(basename(attached)).toBe('resized-1.png')
+    expect(attached.endsWith(`${sep}resized-1.png`)).toBe(true)
   })
 
   it('should fail without calling the model when the image cannot be scaled down', async () => {
