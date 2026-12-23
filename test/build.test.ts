@@ -11,6 +11,7 @@ import { statIfPresent } from '../src/fs.js'
 import { isProcessRunning } from '../src/testing/process-fixture.js'
 
 const KIT_ROOT = fileURLToPath(new URL('..', import.meta.url))
+const isWindows = process.platform === 'win32'
 
 const VALID_PACKAGE = { name: 'misha-fixture', bin: { 'misha-fixture': 'dist/cli.js' }, engines: { node: '>=24' } }
 const NO_SERVER_PACKAGE = { name: 'misha-fixture', engines: { node: '>=24' } }
@@ -680,14 +681,19 @@ describe('[build] writeLaunchDescriptor', () => {
     expect(await statIfPresent(join(root, 'dist', 'launch.json'))).toBeUndefined()
   })
 
+  // Windows has no SIGTERM to handle: a server still up past stdin EOF has its Job terminated at once there.
   it.for<[string, string, string]>([
-    [
-      'a line from its SIGTERM handler, once it stayed up past stdin EOF',
-      'setInterval(() => undefined, 1000)\n' +
-        "process.on('SIGTERM', () => process.stdout.write('stopping\\n', () => process.exit(0)))\n" +
-        'serve(() => new Promise(() => undefined))',
-      'stopping',
-    ],
+    ...(isWindows
+      ? []
+      : [
+          [
+            'a line from its SIGTERM handler, once it stayed up past stdin EOF',
+            'setInterval(() => undefined, 1000)\n' +
+              "process.on('SIGTERM', () => process.stdout.write('stopping\\n', () => process.exit(0)))\n" +
+              'serve(() => new Promise(() => undefined))',
+            'stopping',
+          ] satisfies [string, string, string],
+        ]),
     [
       'bytes without a newline as it exits',
       "serve(() => new Promise((resolve) => process.stdout.write('stopped', () => resolve())))",

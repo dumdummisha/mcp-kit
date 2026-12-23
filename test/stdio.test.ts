@@ -12,6 +12,10 @@ import { isProcessRunning, killRecorded, recordedPid } from '../src/testing/proc
 import { stagePackage, startStdioServer } from '../src/testing/stdio.js'
 
 const KIT_ROOT = fileURLToPath(new URL('..', import.meta.url))
+const isWindows = process.platform === 'win32'
+
+// A start that fails at once: its name, the entry and folder it is given, and the error code it fails with.
+type StartFailure = [string, (folder: string) => Promise<{ executable: string; cwd: string }>, string]
 
 // The helper's private HOME is made with mkdtemp; recording what it returns lets a test check that the folder is gone.
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -84,21 +88,26 @@ const packageWith = async (files: Record<string, string>): Promise<string> => {
 }
 
 describe('[testing] startStdioServer', () => {
-  it.for<[string, (folder: string) => Promise<{ executable: string; cwd: string }>, string]>([
+  it.for<StartFailure>([
     [
       'a working directory that does not exist',
       async (folder) => ({ executable: process.execPath, cwd: join(folder, 'missing') }),
       'ENOENT',
     ],
-    [
-      'an entry without execute permission',
-      async (folder) => {
-        await writeFile(join(folder, 'cli.js'), '#!/usr/bin/env node\n', { mode: 0o644 })
+    // Windows has no execute permission: an entry that is not an executable runs through Node there.
+    ...(isWindows
+      ? []
+      : [
+          [
+            'an entry without execute permission',
+            async (folder: string) => {
+              await writeFile(join(folder, 'cli.js'), '#!/usr/bin/env node\n', { mode: 0o644 })
 
-        return { executable: join(folder, 'cli.js'), cwd: folder }
-      },
-      'EACCES',
-    ],
+              return { executable: join(folder, 'cli.js'), cwd: folder }
+            },
+            'EACCES',
+          ] satisfies StartFailure,
+        ]),
   ])('should reject at once on %s and remove its HOME in the teardown', async ([, arrange, code]) => {
     // Arrange
     const folder = await mkdtemp(join(tmpdir(), 'mcp-kit-stdio-'))

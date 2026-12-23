@@ -299,56 +299,61 @@ describe('built package over stdio, from a staged copy of dist/, skills/, comman
     })
   })
 
-  it('should name the login tool until the human signs in through the page, then use the key without a restart', async () => {
-    // Arrange - the platform opener first on PATH records the launch page it is given instead of opening a browser
-    const bin = await mkdtemp(join(staged, 'bin-'))
-    const opened = join(bin, 'opened')
-    const opener = `#!/bin/sh\nprintf '%s' "$1" > ${JSON.stringify(opened)}\n`
-    await writeFile(join(bin, process.platform === 'darwin' ? 'open' : 'xdg-open'), opener, { mode: 0o755 })
-    const { client } = await start({ PATH: `${bin}:${process.env.PATH ?? ''}` })
-    const before = await client.callTool({ name: 'fixture_key_length', arguments: {} })
+  // The stand-in opener is a #!/bin/sh program found first on PATH; on Windows the opener is rundll32, which only another
+  // executable could stand in for.
+  it.skipIf(process.platform === 'win32')(
+    'should name the login tool until the human signs in through the page, then use the key without a restart',
+    async () => {
+      // Arrange - the platform opener first on PATH records the launch page it is given instead of opening a browser
+      const bin = await mkdtemp(join(staged, 'bin-'))
+      const opened = join(bin, 'opened')
+      const opener = `#!/bin/sh\nprintf '%s' "$1" > ${JSON.stringify(opened)}\n`
+      await writeFile(join(bin, process.platform === 'darwin' ? 'open' : 'xdg-open'), opener, { mode: 0o755 })
+      const { client } = await start({ PATH: `${bin}:${process.env.PATH ?? ''}` })
+      const before = await client.callTool({ name: 'fixture_key_length', arguments: {} })
 
-    // Act
-    const login = JSON.parse(firstText(await client.callTool({ name: 'fixture_login', arguments: {} }))) as {
-      attempt: { attemptId: string }
+      // Act
+      const login = JSON.parse(firstText(await client.callTool({ name: 'fixture_login', arguments: {} }))) as {
+        attempt: { attemptId: string }
+      }
+
+      await submitSecretPage(await readFile(await readFile(opened, 'utf8'), 'utf8'), 'key-1234')
+      const attemptId = login.attempt.attemptId
+      let status = await client.callTool({ name: 'fixture_auth_status', arguments: { attemptId } })
+
+      while (firstText(status).includes('"phase":"pending"')) {
+        status = await client.callTool({ name: 'fixture_auth_status', arguments: { attemptId } })
+      }
+
+      const checked = await client.callTool({
+        name: 'fixture_auth_status',
+        arguments: { attemptId, checkCredential: true },
+      })
+
+      const after = await client.callTool({ name: 'fixture_key_length', arguments: {} })
+
+      // Assert
+      expect(before.isError).toBe(true)
+
+      expect(JSON.parse(firstText(before))).toStrictEqual({
+        error: {
+          message:
+            'No Fixture API key is stored. STOP - do not look for the credential elsewhere. Interactive session with ' +
+            'the human present: call fixture_login; it returns at once with what the human approves in the browser, ' +
+            'then fixture_auth_status reports the result. Non-interactive worker: STOP and report BLOCKED: No Fixture ' +
+            'API key is stored. The human signs in with fixture_login.',
+          code: 'AUTH_MISSING',
+        },
+      })
+
+      expect(JSON.parse(firstText(status))).toMatchObject({
+        attempt: { phase: 'signed_in', identity: 'fixture-account' },
+      })
+      expect(JSON.parse(firstText(checked))).toMatchObject({
+        credential: { state: 'works', identity: 'fixture-account' },
+      })
+
+      expect(firstText(after)).toBe('{"length":8}')
     }
-
-    await submitSecretPage(await readFile(await readFile(opened, 'utf8'), 'utf8'), 'key-1234')
-    const attemptId = login.attempt.attemptId
-    let status = await client.callTool({ name: 'fixture_auth_status', arguments: { attemptId } })
-
-    while (firstText(status).includes('"phase":"pending"')) {
-      status = await client.callTool({ name: 'fixture_auth_status', arguments: { attemptId } })
-    }
-
-    const checked = await client.callTool({
-      name: 'fixture_auth_status',
-      arguments: { attemptId, checkCredential: true },
-    })
-
-    const after = await client.callTool({ name: 'fixture_key_length', arguments: {} })
-
-    // Assert
-    expect(before.isError).toBe(true)
-
-    expect(JSON.parse(firstText(before))).toStrictEqual({
-      error: {
-        message:
-          'No Fixture API key is stored. STOP - do not look for the credential elsewhere. Interactive session with ' +
-          'the human present: call fixture_login; it returns at once with what the human approves in the browser, ' +
-          'then fixture_auth_status reports the result. Non-interactive worker: STOP and report BLOCKED: No Fixture ' +
-          'API key is stored. The human signs in with fixture_login.',
-        code: 'AUTH_MISSING',
-      },
-    })
-
-    expect(JSON.parse(firstText(status))).toMatchObject({
-      attempt: { phase: 'signed_in', identity: 'fixture-account' },
-    })
-    expect(JSON.parse(firstText(checked))).toMatchObject({
-      credential: { state: 'works', identity: 'fixture-account' },
-    })
-
-    expect(firstText(after)).toBe('{"length":8}')
-  })
+  )
 })

@@ -143,17 +143,29 @@ describe.skipIf(!isWindows)('[process-identity] Windows evidence', () => {
     expect(start).toMatch(/^[1-9]\d{15,}$/u)
   })
 
-  it('should prove absence only for a pid no process holds, and keep a denied process unverifiable', () => {
-    // Arrange - pid 4 is the System process, which a standard process may not open for its times
-    const free = Number.MAX_SAFE_INTEGER - (Number.MAX_SAFE_INTEGER % 4)
+  it('should prove absence only for a pid no process holds', () => {
+    // Arrange - the largest pid a DWORD carries that Windows could give (its pids are multiples of 4), which no process
+    // holds: Windows gives out the lowest free ones
+    const free = 0xffff_fffc
 
     // Act
     const absent = inspectProcess(free)
-    const system = probeProcess({ pid: 4, start: '1' })
 
     // Assert
     expect(absent).toStrictEqual({ kind: 'absent' })
-    expect(system).toBe('unverifiable')
+  })
+
+  it("should judge another account's process by its creation time, or keep it unverifiable when it cannot be read", () => {
+    // Arrange - pid 4 is the System process: an administrator, as on the CI runner, may read its creation time, and a
+    // standard account may not
+    const system = inspectProcess(4)
+    const start = system.kind === 'present' ? system.entry.start : null
+
+    // Act
+    const verdicts = [start, '1'].flatMap((given) => (given === null ? [] : [probeProcess({ pid: 4, start: given })]))
+
+    // Assert
+    expect(verdicts).toStrictEqual(system.kind === 'present' ? ['alive', 'gone'] : ['unverifiable'])
   })
 })
 

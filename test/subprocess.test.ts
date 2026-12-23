@@ -11,6 +11,10 @@ import { isProcessRunning, killRecorded, recordedPid, writeDeafScript } from '..
 // Far longer than any child here takes, so only the cases that wait on purpose meet a deadline.
 const LONG_TIMEOUT_MS = 30_000
 const MISSING_BINARY = 'mcp-kit-missing-binary-for-test'
+const isWindows = process.platform === 'win32'
+// On Windows the kit looks the program up on PATH itself before it starts it, and refuses one it does not find; on POSIX
+// the start fails with ENOENT.
+const NOT_FOUND_ON_PATH = `^tool cannot start\\. The program ${MISSING_BINARY} is not installed or not on PATH \\(searched \\d+ folders of PATH\\)\\.`
 // How often and how long a test polls for a killed child to be gone: the kill is sent before the promise settles, the
 // exit is noticed a moment later.
 const POLL_MS = 20
@@ -114,8 +118,14 @@ describe('[subprocess] runSubprocess', () => {
   })
 
   it.for([
-    ['the install hint', 'Install it with brew.', /^tool is not installed or not on PATH\. Install it with brew\.$/u],
-    ['the spawn error', undefined, /^Failed to spawn tool: /u],
+    [
+      'the install hint',
+      'Install it with brew.',
+      isWindows
+        ? new RegExp(`${NOT_FOUND_ON_PATH} Install it with brew\\.$`, 'u')
+        : /^tool is not installed or not on PATH\. Install it with brew\.$/u,
+    ],
+    ['the spawn error', undefined, isWindows ? new RegExp(`${NOT_FOUND_ON_PATH}$`, 'u') : /^Failed to spawn tool: /u],
   ] as const)('should name %s when the binary is missing', async ([, notFoundHint, message]) => {
     // Act
     const attempt = runSubprocess({
@@ -127,7 +137,7 @@ describe('[subprocess] runSubprocess', () => {
     })
 
     // Assert
-    await expect(attempt).rejects.toMatchObject({ code: 'INTERNAL_ERROR', message })
+    await expect(attempt).rejects.toMatchObject({ code: isWindows ? 'VALIDATION_ERROR' : 'INTERNAL_ERROR', message })
   })
 
   it.for([
