@@ -121,7 +121,7 @@ export const spawnGroup = (
       return
     }
 
-    if (reason === 'timeout' && child instanceof WindowsChild && !child.endFirst() && isWindows !== isWindows) {
+    if (reason === 'timeout' && child instanceof WindowsChild && !child.endFirst()) {
       return
     }
 

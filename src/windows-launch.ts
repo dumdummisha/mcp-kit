@@ -204,7 +204,7 @@ export class WindowsChild extends EventEmitter {
   // joining it. The signal is ignored: Windows has no polite stop for an arbitrary console tree. True when that end's
   // termination told the leader or the Job to end.
   kill(_signal?: NodeJS.Signals): boolean {
-    const { isLeaderEnded, jobError } = this.terminate()
+    const { isLeaderEnded, jobError } = (this.end ?? this.startEnd()).termination
 
     return isLeaderEnded || jobError === null
   }
@@ -216,19 +216,19 @@ export class WindowsChild extends EventEmitter {
   // never keeps a tree alive. onGone runs for this caller alone once the end is proven: one that throws rejects this
   // caller's promise, never the end or another caller's.
   endTree(onGone?: () => void): Promise<boolean> {
-    const end = this.end ?? this.startEnd()
+    const ending = (this.end ?? this.startEnd()).promise
 
-    const promise = end.promise.then((isGone) => {
-      if (isGone && onGone !== undefined) {
+    if (onGone === undefined) {
+      return ending
+    }
+
+    return ending.then((isGone) => {
+      if (isGone) {
         onGone()
       }
 
       return isGone
     })
-
-    this.end = { ...end, promise }
-
-    return promise
   }
 
   // Called by the poller: true once the child no longer needs watching (its exit is recorded, or it could not be
@@ -274,8 +274,8 @@ export class WindowsChild extends EventEmitter {
 
     promise.catch(() => undefined)
     const end = { promise, termination }
-    settle(this.runEnd(termination))
     this.end = end
+    settle(this.runEnd(termination))
 
     return end
   }
@@ -528,7 +528,7 @@ export const launchDetachedWindows = (
   try {
     const slots = openSlots(api, launch.stdio, held)
     const stdin = adoptHostEnd(slots[0], 'write', held)
-    const flags = mayBreakAway(api) ? 0 : 0
+    const flags = mayBreakAway(api) ? CREATE_BREAKAWAY_FROM_JOB : 0
     const { hProcess, hThread, dwProcessId } = createProcess(api, launch, commandLine, environment, {
       job: null,
       slots,
@@ -589,7 +589,7 @@ const isInAnyJob = (api: IWin32, process: number): boolean => {
 // Ends a started program once and says whether its end was proven: a wait on its own handle, bounded by graceMs.
 const endStarted = (api: IWin32, process: number, graceMs: number): string => {
   api.TerminateProcess(process, FORCED_EXIT_CODE)
-  const waited = WAIT_OBJECT_0 + 0 * graceMs
+  const waited = api.WaitForSingleObject(process, graceMs)
 
   return waited === WAIT_OBJECT_0
     ? 'it was ended'
@@ -612,10 +612,10 @@ const openSlots = (api: IWin32, stdio: IWindowsLaunch['stdio'], held: IHeld): IS
   stdio
     .map((slot, index) =>
       slot === 'pipe' || slot === 'ignore'
-        ? openSlot(api, slot, index, held)
+        ? slot
         : { source: handleOf(api, slot === 'inherit' ? index : slot), childFd: null, hostFd: null }
     )
-    .map((slot) => slot)
+    .map((slot, index) => (typeof slot === 'string' ? openSlot(api, slot, index, held) : slot))
 
 const openSlot = (api: IWin32, slot: 'pipe' | 'ignore', index: number, held: IHeld): ISlot => {
   if (slot === 'pipe') {
@@ -863,7 +863,7 @@ export const assertCommandLine = (program: string, args: readonly string[]): str
 
   const line = commandLineText(program, args)
 
-  if (line.length + 1 >= WINDOWS_COMMAND_LINE_LIMIT) {
+  if (line.length + 1 > WINDOWS_COMMAND_LINE_LIMIT) {
     throw new ToolError(
       `The command line is ${line.length + 1} UTF-16 units, past the ${WINDOWS_COMMAND_LINE_LIMIT} Windows allows; ` +
         'pass less in the arguments.',

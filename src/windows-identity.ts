@@ -241,12 +241,13 @@ export const endWindowsProcess = async (
       return 'unverifiable'
     }
 
-    if (read.start !== identity.start) {
-      return isCompleteFileTime(identity.start) ? 'gone' : 'unverifiable'
-    }
-
+    // An exit of this pid's process, held open by this handle, is proof whatever the tokens say.
     if (read.isExited) {
       return 'gone'
+    }
+
+    if (read.start !== identity.start) {
+      return isCompleteFileTime(identity.start) ? 'gone' : 'unverifiable'
     }
 
     // TerminateProcess fails with ERROR_ACCESS_DENIED when the process exited first (libuv, src/win/process.c).
