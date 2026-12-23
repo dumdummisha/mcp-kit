@@ -1,0 +1,362 @@
+// The Win32 calls the kit makes, through Koffi. Koffi is loaded on first use and only on Windows, so macOS and Linux
+// never load it. Handles are carried as plain numbers (intptr_t): kernel handle values are small, and the pseudo-handle
+// of the current process is -1. Every type is anonymous: Koffi keeps named types for the life of the process, and a
+// second copy of this module (another test file in the same worker) would collide with the first one's names.
+import { createRequire } from 'node:module'
+
+type KoffiModule = typeof import('koffi')
+// koffi.out takes any type spec (a name, a type object or a direction marker), and Koffi does not export the type.
+type TypeSpec = Parameters<KoffiModule['out']>[0]
+
+const require = createRequire(import.meta.url)
+
+// Win32 constants, from the Windows SDK headers (winnt.h, winbase.h, processthreadsapi.h, tlhelp32.h, winerror.h).
+export const ERROR_ACCESS_DENIED = 5
+export const ERROR_INVALID_PARAMETER = 87
+export const ERROR_INSUFFICIENT_BUFFER = 122
+export const PROCESS_TERMINATE = 0x0001
+export const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+export const SYNCHRONIZE = 0x0010_0000
+export const WAIT_OBJECT_0 = 0
+export const WAIT_TIMEOUT = 0x102
+export const TH32CS_SNAPPROCESS = 0x2
+export const INVALID_HANDLE_VALUE = -1
+export const DUPLICATE_SAME_ACCESS = 0x2
+export const CREATE_SUSPENDED = 0x4
+export const CREATE_UNICODE_ENVIRONMENT = 0x400
+export const EXTENDED_STARTUPINFO_PRESENT = 0x8_0000
+export const CREATE_NO_WINDOW = 0x0800_0000
+export const STARTF_USESHOWWINDOW = 0x1
+export const STARTF_USESTDHANDLES = 0x100
+export const SW_HIDE = 0
+export const PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x2_0002
+export const PROC_THREAD_ATTRIBUTE_JOB_LIST = 0x2_000d
+export const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+export const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1
+export const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+export const PROCESS_BASIC_INFORMATION_CLASS = 0
+
+// libuv's flag for the overlapped end of a pipe pair (uv.h, UV_NONBLOCK_PIPE).
+export const UV_NONBLOCK_PIPE = 0x40
+
+export interface IFileTime {
+  dwLowDateTime: number
+  dwHighDateTime: number
+}
+
+export interface IJobAccounting {
+  ActiveProcesses: number
+}
+
+export interface IProcessEntry32 {
+  dwSize: number
+  th32ProcessID: number
+  th32ParentProcessID: number
+  szExeFile: string
+}
+
+export interface IStartupInfoEx {
+  cb: number
+  dwFlags: number
+  wShowWindow: number
+  hStdInput: number
+  hStdOutput: number
+  hStdError: number
+  lpAttributeList: Buffer
+}
+
+export interface IProcessInformation {
+  hProcess: number
+  hThread: number
+  dwProcessId: number
+  dwThreadId: number
+}
+
+export interface IBasicInformation {
+  InheritedFromUniqueProcessId: number
+}
+
+export interface IWin32 {
+  readonly GetLastError: () => number
+  readonly GetCurrentProcess: () => number
+  readonly OpenProcess: (access: number, inherit: number, pid: number) => number
+  readonly CloseHandle: (handle: number) => number
+  readonly GetProcessTimes: (process: number, creation: object, exit: object, kernel: object, user: object) => number
+  readonly WaitForSingleObject: (handle: number, milliseconds: number) => number
+  readonly GetExitCodeProcess: (process: number, code: number[]) => number
+  readonly TerminateProcess: (process: number, code: number) => number
+  readonly ResumeThread: (thread: number) => number
+  readonly CreateJobObjectW: (attributes: null, name: null) => number
+  readonly SetInformationJobObject: (job: number, infoClass: number, info: object, length: number) => number
+  readonly QueryInformationJobObject: (
+    job: number,
+    infoClass: number,
+    info: object,
+    length: number,
+    returned: null
+  ) => number
+  readonly TerminateJobObject: (job: number, code: number) => number
+  readonly IsProcessInJob: (process: number, job: number, result: number[]) => number
+  readonly CreateToolhelp32Snapshot: (flags: number, pid: number) => number
+  readonly Process32FirstW: (snapshot: number, entry: object) => number
+  readonly Process32NextW: (snapshot: number, entry: object) => number
+  readonly DuplicateHandle: (
+    sourceProcess: number,
+    source: number,
+    targetProcess: number,
+    target: number[],
+    access: number,
+    inherit: number,
+    options: number
+  ) => number
+  readonly InitializeProcThreadAttributeList: (
+    list: Buffer | null,
+    count: number,
+    flags: number,
+    size: number[]
+  ) => number
+  readonly UpdateProcThreadAttribute: (
+    list: Buffer,
+    flags: number,
+    attribute: number,
+    value: Buffer,
+    size: number,
+    previous: null,
+    returned: null
+  ) => number
+  readonly DeleteProcThreadAttributeList: (list: Buffer) => void
+  readonly CreateProcessW: (
+    application: string,
+    commandLine: Buffer,
+    processAttributes: null,
+    threadAttributes: null,
+    inherit: number,
+    flags: number,
+    environment: Buffer,
+    directory: string,
+    startup: IStartupInfoEx,
+    information: object
+  ) => number
+  readonly NtQueryInformationProcess: (
+    process: number,
+    infoClass: number,
+    info: object,
+    length: number,
+    returned: null
+  ) => number
+  readonly uv_pipe: (fds: Int32Array, readFlags: number, writeFlags: number) => number
+  readonly uv_get_osfhandle: (fd: number) => number
+  readonly sizes: {
+    readonly extendedLimit: number
+    readonly accounting: number
+    readonly processEntry: number
+    readonly startupInfoEx: number
+    readonly basicInformation: number
+  }
+}
+
+let bound: IWin32 | undefined
+
+// The bindings, loaded once; only on Windows.
+export const win32 = (): IWin32 => {
+  if (process.platform !== 'win32') {
+    throw new Error('The Win32 bindings exist only on Windows')
+  }
+
+  bound ??= bind()
+
+  return bound
+}
+
+const bind = (): IWin32 => {
+  const koffi = require('koffi') as KoffiModule
+  const handle = 'intptr_t'
+  const dword = 'uint32_t'
+  const bool = 'int'
+  const pointer = 'void *'
+  const out = (type: TypeSpec) => koffi.out(koffi.pointer(type))
+  const inout = (type: TypeSpec) => koffi.inout(koffi.pointer(type))
+
+  const fileTime = koffi.struct({ dwLowDateTime: dword, dwHighDateTime: dword })
+
+  const basicLimit = koffi.struct({
+    PerProcessUserTimeLimit: 'int64_t',
+    PerJobUserTimeLimit: 'int64_t',
+    LimitFlags: dword,
+    MinimumWorkingSetSize: 'size_t',
+    MaximumWorkingSetSize: 'size_t',
+    ActiveProcessLimit: dword,
+    Affinity: 'uintptr_t',
+    PriorityClass: dword,
+    SchedulingClass: dword,
+  })
+
+  const ioCounters = koffi.struct({
+    ReadOperationCount: 'uint64_t',
+    WriteOperationCount: 'uint64_t',
+    OtherOperationCount: 'uint64_t',
+    ReadTransferCount: 'uint64_t',
+    WriteTransferCount: 'uint64_t',
+    OtherTransferCount: 'uint64_t',
+  })
+
+  const extendedLimit = koffi.struct({
+    BasicLimitInformation: basicLimit,
+    IoInfo: ioCounters,
+    ProcessMemoryLimit: 'size_t',
+    JobMemoryLimit: 'size_t',
+    PeakProcessMemoryUsed: 'size_t',
+    PeakJobMemoryUsed: 'size_t',
+  })
+
+  const accounting = koffi.struct({
+    TotalUserTime: 'int64_t',
+    TotalKernelTime: 'int64_t',
+    ThisPeriodTotalUserTime: 'int64_t',
+    ThisPeriodTotalKernelTime: 'int64_t',
+    TotalPageFaultCount: dword,
+    TotalProcesses: dword,
+    ActiveProcesses: dword,
+    TotalTerminatedProcesses: dword,
+  })
+
+  const processEntry = koffi.struct({
+    dwSize: dword,
+    cntUsage: dword,
+    th32ProcessID: dword,
+    th32DefaultHeapID: 'uintptr_t',
+    th32ModuleID: dword,
+    cntThreads: dword,
+    th32ParentProcessID: dword,
+    pcPriClassBase: 'int32_t',
+    dwFlags: dword,
+    szExeFile: koffi.array('char16_t', 260, 'String'),
+  })
+
+  const startupInfoEx = koffi.struct({
+    cb: dword,
+    lpReserved: pointer,
+    lpDesktop: pointer,
+    lpTitle: pointer,
+    dwX: dword,
+    dwY: dword,
+    dwXSize: dword,
+    dwYSize: dword,
+    dwXCountChars: dword,
+    dwYCountChars: dword,
+    dwFillAttribute: dword,
+    dwFlags: dword,
+    wShowWindow: 'uint16_t',
+    cbReserved2: 'uint16_t',
+    lpReserved2: pointer,
+    hStdInput: handle,
+    hStdOutput: handle,
+    hStdError: handle,
+    lpAttributeList: pointer,
+  })
+
+  const processInformation = koffi.struct({ hProcess: handle, hThread: handle, dwProcessId: dword, dwThreadId: dword })
+
+  const basicInformation = koffi.struct({
+    ExitStatus: 'int32_t',
+    PebBaseAddress: pointer,
+    AffinityMask: 'uintptr_t',
+    BasePriority: 'int32_t',
+    UniqueProcessId: 'uintptr_t',
+    InheritedFromUniqueProcessId: 'uintptr_t',
+  })
+
+  const kernel32 = koffi.load('kernel32.dll')
+  const ntdll = koffi.load('ntdll.dll')
+  // libuv lives in the running executable (node.exe, or Electron's executable run as Node), which exports it.
+  const runtime = koffi.load(process.execPath)
+
+  const k = <T>(name: string, result: TypeSpec, parameters: TypeSpec[]): T =>
+    kernel32.func('__stdcall', name, result, parameters) as T
+
+  return {
+    GetLastError: k('GetLastError', dword, []),
+    GetCurrentProcess: k('GetCurrentProcess', handle, []),
+    OpenProcess: k('OpenProcess', handle, [dword, bool, dword]),
+    CloseHandle: k('CloseHandle', bool, [handle]),
+    GetProcessTimes: k('GetProcessTimes', bool, [handle, out(fileTime), out(fileTime), out(fileTime), out(fileTime)]),
+    WaitForSingleObject: k('WaitForSingleObject', dword, [handle, dword]),
+    GetExitCodeProcess: k('GetExitCodeProcess', bool, [handle, out(dword)]),
+    TerminateProcess: k('TerminateProcess', bool, [handle, dword]),
+    ResumeThread: k('ResumeThread', dword, [handle]),
+    CreateJobObjectW: k('CreateJobObjectW', handle, [pointer, 'str16']),
+    SetInformationJobObject: k('SetInformationJobObject', bool, [handle, 'int', koffi.pointer(extendedLimit), dword]),
+    QueryInformationJobObject: k('QueryInformationJobObject', bool, [
+      handle,
+      'int',
+      out(accounting),
+      dword,
+      out(dword),
+    ]),
+    TerminateJobObject: k('TerminateJobObject', bool, [handle, dword]),
+    IsProcessInJob: k('IsProcessInJob', bool, [handle, handle, out(bool)]),
+    CreateToolhelp32Snapshot: k('CreateToolhelp32Snapshot', handle, [dword, dword]),
+    Process32FirstW: k('Process32FirstW', bool, [handle, inout(processEntry)]),
+    Process32NextW: k('Process32NextW', bool, [handle, inout(processEntry)]),
+    DuplicateHandle: k('DuplicateHandle', bool, [handle, handle, handle, out(handle), dword, bool, dword]),
+    InitializeProcThreadAttributeList: k('InitializeProcThreadAttributeList', bool, [
+      pointer,
+      dword,
+      dword,
+      inout('size_t'),
+    ]),
+    UpdateProcThreadAttribute: k('UpdateProcThreadAttribute', bool, [
+      pointer,
+      dword,
+      'uintptr_t',
+      pointer,
+      'size_t',
+      pointer,
+      pointer,
+    ]),
+    DeleteProcThreadAttributeList: k('DeleteProcThreadAttributeList', 'void', [pointer]),
+    CreateProcessW: k('CreateProcessW', bool, [
+      'str16',
+      pointer,
+      pointer,
+      pointer,
+      bool,
+      dword,
+      pointer,
+      'str16',
+      koffi.pointer(startupInfoEx),
+      out(processInformation),
+    ]),
+    NtQueryInformationProcess: ntdll.func('__stdcall', 'NtQueryInformationProcess', 'int32_t', [
+      handle,
+      'int',
+      out(basicInformation),
+      dword,
+      out(dword),
+    ]) as IWin32['NtQueryInformationProcess'],
+    uv_pipe: runtime.func('uv_pipe', 'int', [pointer, 'int', 'int']) as IWin32['uv_pipe'],
+    uv_get_osfhandle: runtime.func('uv_get_osfhandle', handle, ['int']) as IWin32['uv_get_osfhandle'],
+    sizes: {
+      extendedLimit: koffi.sizeof(extendedLimit),
+      accounting: koffi.sizeof(accounting),
+      processEntry: koffi.sizeof(processEntry),
+      startupInfoEx: koffi.sizeof(startupInfoEx),
+      basicInformation: koffi.sizeof(basicInformation),
+    },
+  }
+}
+
+// A FILETIME as the full 64-bit count of 100 ns intervals since 1601, in decimal text.
+export const fileTimeText = ({ dwLowDateTime, dwHighDateTime }: IFileTime): string =>
+  ((BigInt(dwHighDateTime) << 32n) | BigInt(dwLowDateTime)).toString()
+
+// A Win32 failure, with the call that failed and its GetLastError code.
+export class Win32Error extends Error {
+  constructor(
+    public readonly call: string,
+    public readonly code: number
+  ) {
+    super(`${call} failed with Windows error ${code}`)
+    this.name = 'Win32Error'
+  }
+}
