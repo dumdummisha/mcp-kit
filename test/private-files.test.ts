@@ -34,6 +34,10 @@ const stateFile = async (name = 'secret'): Promise<string> => {
 
 const modeOf = async (path: string): Promise<number> => (await stat(path)).mode & 0o777
 
+// Windows keeps no POSIX modes and the kit reads no permissions there (the owner's ruling: no hardening against other
+// accounts on the same PC), so the tests of modes and of refusals for permissions run on POSIX only.
+const isWindows = process.platform === 'win32'
+
 describe('[private-files] Private state files', () => {
   it("should name the server's state folder in the home folder", () => {
     expect(stateDirectory('misha-example')).toBe(join(homedir(), '.misha-example'))
@@ -46,7 +50,7 @@ describe('[private-files] Private state files', () => {
     await expect(stat(join(path, '..'))).rejects.toThrow('ENOENT')
   })
 
-  it('should write a file 0600 in a folder created 0700, and replace it whole', async () => {
+  it('should replace a file whole, leaving only it in its folder', async () => {
     // Act
     const path = await stateFile()
     await writePrivateFile(path, 'first\n', UNCANCELLED)
@@ -54,19 +58,46 @@ describe('[private-files] Private state files', () => {
 
     // Assert
     expect(await readPrivateFile(path, UNCANCELLED)).toBe('second\n')
+    expect(await readdir(join(path, '..'))).toStrictEqual(['secret'])
+  })
+
+  it.skipIf(isWindows)('should write a file 0600 in a folder created 0700', async () => {
+    // Act
+    const path = await stateFile()
+    await writePrivateFile(path, 'first\n', UNCANCELLED)
+
+    // Assert
     expect(await modeOf(path)).toBe(0o600)
     expect(await modeOf(join(path, '..'))).toBe(0o700)
-    expect(await readdir(join(path, '..'))).toStrictEqual(['secret'])
+  })
+
+  it('should replace a file another handle holds open for reading', async () => {
+    // Arrange - a reader in this or another server process has the old content open
+    const path = await stateFile()
+    await writePrivateFile(path, 'old\n', UNCANCELLED)
+    const reader = await open(path, 'r')
+    onTestFinished(() => reader.close())
+
+    // Act
+    await writePrivateFile(path, 'new\n', UNCANCELLED)
+
+    // Assert
+    expect(await readPrivateFile(path, UNCANCELLED)).toBe('new\n')
+    expect(await reader.readFile('utf8')).toBe('old\n')
   })
 
   it.for<[string, (path: string) => Promise<unknown>, string | null]>([
     ['no file', () => Promise.resolve(), null],
     ['a private file', (path) => writeFile(path, 'old', { mode: 0o600 }), null],
-    [
-      'a file other accounts can read',
-      (path) => writeFile(path, 'old', { mode: 0o644 }),
-      'is readable by other accounts',
-    ],
+    ...(isWindows
+      ? []
+      : [
+          [
+            'a file other accounts can read',
+            (path: string) => writeFile(path, 'old', { mode: 0o644 }),
+            'is readable by other accounts',
+          ] as [string, (path: string) => Promise<unknown>, string | null],
+        ]),
     ['a symbolic link', (path) => symlink(`${path}.target`, path), 'is a symbolic link'],
   ])('should replace %s, returning what was unsafe about it with the recovery', async ([, arrange, problem]) => {
     // Arrange - the folder exists private, with the given file in place
@@ -82,7 +113,6 @@ describe('[private-files] Private state files', () => {
     expect(replaced?.problem ?? null).toStrictEqual(problem === null ? null : expect.stringContaining(problem))
     expect(replaced?.message.endsWith(` Remove the file ${path}.`) ?? true).toBe(true)
     expect(await readPrivateFile(path, UNCANCELLED)).toBe('new\n')
-    expect(await modeOf(path)).toBe(0o600)
     expect(await readFile(`${path}.target`, 'utf8')).toBe('elsewhere')
   })
 
@@ -132,7 +162,8 @@ describe('[private-files] Private state files', () => {
     )
   })
 
-  it('should stop as ABORTED, not as a failed step, when its signal is aborted', async () => {
+  // The signal stops the access-list check's child process, which only POSIX runs.
+  it.skipIf(isWindows)('should stop as ABORTED, not as a failed step, when its signal is aborted', async () => {
     // Arrange
     const path = await stateFile()
     const cancel = new AbortController()
@@ -149,13 +180,32 @@ describe('[private-files] Private state files', () => {
   })
 
   it.for<[string, (path: string) => Promise<unknown>, string, 'directory' | 'file']>([
-    ['a file other accounts can read', (path) => chmod(path, 0o644), 'is readable by other accounts', 'file'],
-    [
-      'a folder other accounts can enter',
-      (path) => chmod(join(path, '..'), 0o755),
-      'is readable by other accounts',
-      'directory',
-    ],
+    ...(isWindows
+      ? []
+      : ([
+          [
+            'a file other accounts can read',
+            (path: string) => chmod(path, 0o644),
+            'is readable by other accounts',
+            'file',
+          ],
+          [
+            'a folder other accounts can enter',
+            (path: string) => chmod(join(path, '..'), 0o755),
+            'is readable by other accounts',
+            'directory',
+          ],
+          // mkfifo is POSIX; Windows has no FIFO at a file path.
+          [
+            'a FIFO in place of the file, without blocking on it',
+            async (path: string) => {
+              await rm(path)
+              await promisify(execFile)('/usr/bin/mkfifo', ['-m', '600', path])
+            },
+            'is not a regular file',
+            'file',
+          ],
+        ] as [string, (path: string) => Promise<unknown>, string, 'directory' | 'file'][])),
     [
       'a symbolic link in place of the file',
       async (path) => {
@@ -164,15 +214,6 @@ describe('[private-files] Private state files', () => {
         await symlink(`${path}.target`, path)
       },
       'is a symbolic link',
-      'file',
-    ],
-    [
-      'a FIFO in place of the file, without blocking on it',
-      async (path) => {
-        await rm(path)
-        await promisify(execFile)('/usr/bin/mkfifo', ['-m', '600', path])
-      },
-      'is not a regular file',
       'file',
     ],
   ])('should refuse %s, with the recovery for the refused object', async ([, makeUnsafe, problem, kind]) => {
@@ -202,7 +243,7 @@ describe('[private-files] Private state files', () => {
 })
 
 describe('[private-files] ensurePrivateDirectory', () => {
-  it('should create a missing folder 0700 and accept it as it is on the next call', async () => {
+  it('should create a missing folder and accept it as it is on the next call', async () => {
     // Arrange
     const directory = dirname(await stateFile())
 
@@ -211,16 +252,20 @@ describe('[private-files] ensurePrivateDirectory', () => {
     await ensurePrivateDirectory(directory, UNCANCELLED)
 
     // Assert
-    expect(await modeOf(directory)).toBe(0o700)
     expect(await readdir(directory)).toStrictEqual([])
+    expect(isWindows || (await modeOf(directory)) === 0o700).toBe(true)
   })
 
   it.for<[string, (directory: string) => Promise<unknown>, string]>([
-    [
-      'a folder other accounts can enter',
-      (directory) => mkdir(directory, { mode: 0o755 }),
-      'is readable by other accounts',
-    ],
+    ...(isWindows
+      ? []
+      : [
+          [
+            'a folder other accounts can enter',
+            (directory: string) => mkdir(directory, { mode: 0o755 }),
+            'is readable by other accounts',
+          ] as [string, (directory: string) => Promise<unknown>, string],
+        ]),
     [
       'a symbolic link to a private folder',
       async (directory) => {

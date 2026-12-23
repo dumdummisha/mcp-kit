@@ -12,6 +12,10 @@ export const PRIVATE_FILE_MODE = 0o600;
 const SHARED_PERMISSIONS = 0o077;
 // 8 random bytes name a temporary file no other writer picks by chance.
 const TEMPORARY_NAME_BYTES = 8;
+// On Windows nothing reads a file's owner, permissions or access list (the owner's ruling: no hardening against other
+// accounts on the same PC); state stays under the user's profile folder, which Windows closes to other standard
+// accounts by default. The kind checks (a link or another kind of object in place of a private file) hold everywhere.
+const isWindows = process.platform === 'win32';
 // A server keeps its state and credentials in ~/.<server name>/, readable by the user only.
 export const stateDirectory = (serverName) => join(homedir(), `.${serverName}`);
 // A file or folder this module will not use: not what it should be (a link, a FIFO), another account's, or open to
@@ -157,13 +161,14 @@ const writeTemporary = (path, content, options) => ensureDirectoryThen(path, opt
 const readFileIn = async (path, options) => {
     let handle;
     try {
-        // O_NOFOLLOW refuses a symbolic link in place of the file; O_NONBLOCK keeps a FIFO from blocking the open, so it
-        // reaches the regular-file check below.
-        handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        handle = await openUnlinked(path, options);
     }
     catch (error) {
         if (hasErrorCode(error, 'ENOENT')) {
             return null;
+        }
+        if (error instanceof UnsafePrivateFileError) {
+            throw error;
         }
         if (hasErrorCode(error, 'ELOOP')) {
             throw new UnsafePrivateFileError({ path, kind: 'file' }, 'is a symbolic link', options.recovery);
@@ -178,6 +183,18 @@ const readFileIn = async (path, options) => {
     finally {
         await handle.close();
     }
+};
+// Opens the file for reading, refusing a symbolic link in place of it. POSIX: O_NOFOLLOW refuses the link at the open,
+// and O_NONBLOCK keeps a FIFO from blocking it, so it reaches the regular-file check. Windows has neither flag (Node
+// drops them silently), so the name is looked at first: Node reports a symbolic link and a junction alike as a link.
+const openUnlinked = async (path, options) => {
+    if (!isWindows) {
+        return open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    }
+    if ((await lstat(path)).isSymbolicLink()) {
+        throw new UnsafePrivateFileError({ path, kind: 'file' }, 'is a symbolic link', options.recovery);
+    }
+    return open(path, 'r');
 };
 // What is unsafe about the file at `path`, judged without following or opening it, or null when it is missing or private.
 const unsafeExisting = async (path, options) => {
@@ -207,14 +224,14 @@ const unsafeExisting = async (path, options) => {
     }
 };
 const assertPrivate = (stats, refused, recovery) => {
-    if (process.getuid === undefined) {
-        throw new Error('Private files need POSIX file ownership and permissions; Windows is not supported');
-    }
     const isExpectedKind = refused.kind === 'file' ? stats.isFile() : stats.isDirectory();
     if (!isExpectedKind) {
         throw new UnsafePrivateFileError(refused, `is not a regular ${refused.kind}`, recovery);
     }
-    if (stats.uid !== process.getuid()) {
+    if (isWindows) {
+        return;
+    }
+    if (stats.uid !== process.getuid?.()) {
         throw new UnsafePrivateFileError(refused, 'belongs to another account', recovery);
     }
     // Tightening the mode now would not take back what another account may already have read.
@@ -227,6 +244,9 @@ const assertPrivate = (stats, refused, recovery) => {
 // entries, such as the "group:everyone deny delete" macOS puts on home folders, grant nothing. On Linux `ls -ld` marks a
 // file with an ACL by a "+" after the mode, and any ACL there is refused.
 const assertNoAccessList = async (refused, { signal, recovery }) => {
+    if (isWindows) {
+        return;
+    }
     const { path } = refused;
     const isMac = process.platform === 'darwin';
     const listing = `Listing the access control list of ${path} with /bin/ls`;
