@@ -2,6 +2,7 @@ import { once } from 'node:events';
 import { chmod, cp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { loadSkills } from '@modelcontextprotocol/server/ext/skills/node';
 import { z } from 'zod';
 import { errorMessage } from '../errors.js';
@@ -40,6 +41,13 @@ const MODULE_SCOPE = { type: 'module' };
 const ENTRY_FOLDERS = ['dist', 'hooks'];
 // Where Node resolves a bare import from a bundle in dist/: the packages declared in mcpKit.external ship here.
 const SHIPPED_PACKAGES_FOLDER = 'dist/node_modules';
+// The kit's Win32 binding, a native addon no bundle can hold (it loads its .node file from beside its own install). It
+// stays an import in every bundle, and a bundle folder whose bundles import it gets the kit's own copy, with the native
+// package of the machine that builds, in its node_modules/: dist/ for the server and its entries, hooks/ for hooks.
+export const KIT_NATIVE_PACKAGE = 'koffi';
+// The kit's own folder (this file is dist/build/index.js, or src/build/index.ts in the kit's checkout), from which its
+// native dependency resolves.
+const KIT_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 // Packages a server bundle must hold exactly one copy of: two copies of the SDK or zod would mean two class identities
 // and two schema registries in one process.
 export const SINGLE_COPY_PACKAGES = ['@modelcontextprotocol/server', '@modelcontextprotocol/core', 'zod'];
@@ -111,7 +119,9 @@ const McpJsonSchema = z.object({ mcpServers: z.record(z.string(), z.record(z.str
 // its own file under dist/ or hooks/, and each of those folders gets a package.json marking it an ES module scope. The
 // dependencies declared in mcpKit.external stay imports in the bundles under dist/ and ship in dist/node_modules/ with
 // what they need at run time, or alone when declared so; a bundle under hooks/ still holds everything it runs, so one
-// that would hold a declared external fails the build. The hooks declared in mcpKit.hooks must name files and a plugin
+// that would hold a declared external fails the build. The kit's own Win32 binding (KIT_NATIVE_PACKAGE) is never inlined:
+// each bundle folder whose bundles import it gets the kit's copy in its node_modules/, and the build fails when the
+// native package of the machine that builds is missing. The hooks declared in mcpKit.hooks must name files and a plugin
 // folder the build leaves under hooks/, and are published in dist/hooks.json. A missing optional part is skipped; a
 // malformed one fails the build.
 export const buildPackage = async (root) => {
@@ -130,6 +140,8 @@ export const buildPackage = async (root) => {
     for (const folder of new Set(bundles.map(({ output }) => output.split('/')[0] ?? ''))) {
         await declareModuleScope(root, folder);
     }
+    // The bundle folders whose bundles import the kit's native dependency.
+    const nativeFolders = new Set();
     // One build per bundle, so each holds everything it runs and the copy checks judge it alone.
     for (const { source, output } of bundles) {
         // esbuild is an optional peer: a package with nothing to bundle builds without it.
@@ -143,7 +155,7 @@ export const buildPackage = async (root) => {
             format: 'esm',
             target: `node${packageJson.engines.node.slice(2)}`,
             banner: { js: REQUIRE_BANNER },
-            external: isUnderDist(output) ? external : [],
+            external: isUnderDist(output) ? [...external, KIT_NATIVE_PACKAGE] : [KIT_NATIVE_PACKAGE],
             metafile: true,
             logLevel: 'warning',
         });
@@ -152,15 +164,24 @@ export const buildPackage = async (root) => {
         if (!isUnderDist(output)) {
             await assertNoExternalInlined(root, metafile, output, external, shipped);
         }
+        if (importsPackage(metafile, output, KIT_NATIVE_PACKAGE)) {
+            nativeFolders.add(output.split('/')[0] ?? '');
+        }
+    }
+    const shipments = new Map([['dist', shipped]]);
+    for (const folder of nativeFolders) {
+        shipments.set(folder, mergeShipped(shipments.get(folder) ?? new Map(), await kitNativePackages()));
     }
     // Each install is copied whole with links resolved, apart from a node_modules/ of its own: what it needs at run time
     // ships beside it.
-    for (const [name, { directory }] of shipped) {
-        await cp(directory, join(root, SHIPPED_PACKAGES_FOLDER, name), {
-            recursive: true,
-            dereference: true,
-            filter: (source) => source !== join(directory, 'node_modules'),
-        });
+    for (const [folder, packages] of shipments) {
+        for (const [name, { directory }] of packages) {
+            await cp(directory, join(root, folder, 'node_modules', name), {
+                recursive: true,
+                dereference: true,
+                filter: (source) => source !== join(directory, 'node_modules'),
+            });
+        }
     }
     if (hasServer) {
         await chmod(join(root, ENTRY_OUTPUT), ENTRY_MODE);
@@ -182,6 +203,31 @@ export const writeLaunchDescriptor = async (root) => {
     const tools = await listBuiltTools(root, args, env);
     const descriptor = { name: packageJson.name, command: LAUNCH_COMMAND, args, env, tools };
     await writeFile(join(root, LAUNCH_OUTPUT), `${JSON.stringify(descriptor, null, 2)}\n`);
+};
+// Whether the bundle keeps an import of the package (esbuild lists each import it left external).
+const importsPackage = (metafile, output, name) => (metafile.outputs[output]?.imports ?? []).some(({ path, external }) => external === true && path === name);
+// The kit's native dependency as the kit has it installed, with the native package of this machine, which the build
+// requires: a bundle that would start without it fails here, not at its first Win32 call.
+const kitNativePackages = async () => {
+    const packages = await runtimePackages(KIT_ROOT, [{ name: KIT_NATIVE_PACKAGE, hasDependencies: true }]);
+    const native = `@koromix/koffi-${process.platform}-${process.arch}`;
+    if (!packages.has(native)) {
+        throw new Error(`The kit's Win32 binding ${KIT_NATIVE_PACKAGE} has no native package ${native} installed beside it, so a bundle ` +
+            `that imports it could not load it; install the package's dependencies with optional dependencies included`);
+    }
+    return packages;
+};
+// One install per name in a node_modules/ folder: the same name from two installs fails the build.
+const mergeShipped = (into, from) => {
+    const merged = new Map(into);
+    for (const [name, installed] of from) {
+        const seen = merged.get(name);
+        if (seen !== undefined && seen.directory !== installed.directory) {
+            throw new Error(`node_modules/ holds one install per name, and the build needs two of ${name}: ${seen.directory} and ${installed.directory}`);
+        }
+        merged.set(name, installed);
+    }
+    return merged;
 };
 // The SDK client is an optional peer, loaded only for a package with a server.
 const listBuiltTools = async (root, args, env) => {

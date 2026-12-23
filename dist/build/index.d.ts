@@ -3,6 +3,7 @@ export declare const ENTRY_OUTPUT = "dist/cli.js";
 export declare const LAUNCH_OUTPUT = "dist/launch.json";
 export declare const HOOKS_OUTPUT = "dist/hooks.json";
 declare const HOOK_EVENTS: readonly ['PreCompact', 'SessionStart', 'Stop'];
+export declare const KIT_NATIVE_PACKAGE = "koffi";
 export declare const SINGLE_COPY_PACKAGES: readonly ['@modelcontextprotocol/server', '@modelcontextprotocol/core', 'zod'];
 export interface ILaunchDescriptor {
     readonly name: string;
