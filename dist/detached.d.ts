@@ -1,5 +1,5 @@
 import { type Writable } from 'node:stream';
-import { type IProcessIdentity } from './process-identity.js';
+import { type IProcessIdentity, type ProcessInspection } from './process-identity.js';
 export interface IDetachedLaunch {
     readonly program: string;
     readonly args: readonly string[];
@@ -13,3 +13,4 @@ export interface IDetachedProcess {
     readonly isInJob: boolean;
 }
 export declare const startDetached: ({ program, args, cwd, env, stdio }: IDetachedLaunch) => Promise<IDetachedProcess>;
+export declare const spawnedIdentity: (program: string, inspection: ProcessInspection) => IProcessIdentity;

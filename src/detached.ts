@@ -8,7 +8,7 @@ import { type Writable } from 'node:stream'
 
 import { ToolError } from './errors.js'
 import { KILL_GRACE_MS } from './process-group.js'
-import { type IProcessIdentity, readProcessIdentity } from './process-identity.js'
+import { inspectProcess, type IProcessIdentity, type ProcessInspection } from './process-identity.js'
 import { HEADLESS_SPAWN, launchEnvironment, resolveProgram } from './program.js'
 import { launchDetachedWindows } from './windows-launch.js'
 
@@ -57,14 +57,28 @@ export const startDetached = async ({ program, args, cwd, env, stdio }: IDetache
     throw new ToolError(`${program} started without a pid.`, 'INTERNAL_ERROR')
   }
 
-  const identity = await readProcessIdentity(pid).catch((error: unknown) => {
+  // Read at the spawn handoff, before this process's event loop turns again: until it does, Node cannot reap the child,
+  // so the pid still names it, running or exited, and no other process can have taken it.
+  try {
+    return { identity: spawnedIdentity(program, inspectProcess(pid)), stdin: child.stdin, isInJob: false }
+  } catch (error) {
     child.kill('SIGKILL')
     throw error
-  })
+  }
+}
 
-  if (identity === null) {
+// The identity a POSIX detached start hands back, from the inspection at its spawn handoff: a running process only. One
+// that has exited already (absent, or a zombie not yet reaped) or cannot be read is refused.
+export const spawnedIdentity = (program: string, inspection: ProcessInspection): IProcessIdentity => {
+  if (inspection.kind === 'absent' || (inspection.kind === 'present' && inspection.entry.isZombie)) {
     throw new ToolError(`${program} exited before its identity could be read.`, 'INTERNAL_ERROR')
   }
 
-  return { identity, stdin: child.stdin, isInJob: false }
+  if (inspection.kind === 'unreadable' || inspection.entry.start === null) {
+    const reason = inspection.kind === 'unreadable' ? inspection.reason : 'its start time could not be read'
+
+    throw new ToolError(`The identity of ${program} could not be read: ${reason}.`, 'INTERNAL_ERROR')
+  }
+
+  return { pid: inspection.entry.pid, start: inspection.entry.start }
 }

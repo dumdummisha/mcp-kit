@@ -10,11 +10,18 @@ import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
 import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 
-import { startDetached } from '../src/detached.js'
+import { spawnedIdentity, startDetached } from '../src/detached.js'
 import { errorMessage } from '../src/errors.js'
 import { sleep } from '../src/format.js'
 import { GROUP_POLL_MS, KILL_GRACE_MS, spawnGroup } from '../src/process-group.js'
-import { endProcess, inspectProcess, type IProcessIdentity, probeProcess } from '../src/process-identity.js'
+import {
+  endProcess,
+  inspectProcess,
+  type IProcessEntry,
+  type IProcessIdentity,
+  type ProcessInspection,
+  probeProcess,
+} from '../src/process-identity.js'
 import {
   type IWin32,
   JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -174,6 +181,33 @@ describe('[detached] startDetached', () => {
       text: 'frame',
       state: 'alive',
     })
+  })
+})
+
+// A POSIX row as `ps` lists a process; the start is a complete C-locale token.
+const ENTRY: IProcessEntry = { pid: 4242, ppid: 1, pgid: 4242, isZombie: false, start: 'Mon Dec  7 09:00:00 2026' }
+
+describe('[detached] spawnedIdentity', () => {
+  it.for<[string, ProcessInspection, string]>([
+    ['an exited one not yet reaped', { kind: 'present', entry: { ...ENTRY, isZombie: true } }, 'exited before'],
+    ['an absent one', { kind: 'absent' }, 'exited before'],
+    ['one that cannot be read', { kind: 'unreadable', reason: 'ps could not run' }, 'could not be read: ps could not'],
+  ])('should refuse to hand back %s', ([, inspection, message]) => {
+    // Act
+    const reading = (): IProcessIdentity => spawnedIdentity('host', inspection)
+
+    // Assert
+    expect(reading).toThrow(
+      expect.objectContaining({ code: 'INTERNAL_ERROR', message: expect.stringContaining(message) })
+    )
+  })
+
+  it('should hand back the identity of a running process', () => {
+    // Act
+    const identity = spawnedIdentity('host', { kind: 'present', entry: ENTRY })
+
+    // Assert
+    expect(identity).toStrictEqual({ pid: 4242, start: 'Mon Dec  7 09:00:00 2026' })
   })
 })
 
