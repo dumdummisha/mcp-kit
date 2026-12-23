@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import { Socket } from 'node:net';
 import { type Readable, type Writable } from 'node:stream';
 import { type IProcessInformation } from './win32.js';
 export type StdioSlot = 'pipe' | 'ignore' | 'inherit' | number;
@@ -55,6 +56,13 @@ export declare class WindowsChild extends EventEmitter {
     private closeProcessIfDone;
 }
 export declare const launchWindows: (launch: IWindowsLaunch, timing: IWindowsTiming) => WindowsChild;
+export declare const launchDetachedWindows: (launch: IWindowsLaunch, graceMs: number) => {
+    readonly identity: {
+        readonly pid: number;
+        readonly start: string;
+    };
+    readonly stdin: Socket | null;
+};
 export declare const commandLineOf: (program: string, args: readonly string[]) => Buffer;
 export declare const quoteArgument: (argument: string) => string;
 export declare const environmentBlock: (env: NodeJS.ProcessEnv) => Buffer;

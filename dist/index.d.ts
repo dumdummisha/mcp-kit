@@ -7,6 +7,7 @@ export { fetchWithDeadline, type IDeadline, readErrorJson, statusErrorCode } fro
 export { readImageMetadata, type IImageMetadata } from './image-metadata.js';
 export { DEFAULT_IMAGE_PROMPT, IMAGE_MIME_TO_EXTENSION, type IImageReading, type IMediaSource, type IVisionRequest, readImage, readImageBytes, readImages, } from './image-reader.js';
 export { parseJsonLines, parseJsonObject } from './json-lines.js';
+export { type IDetachedLaunch, type IDetachedProcess, startDetached } from './detached.js';
 export { type IGatedLaunch, type IGatedProcess, launchGated } from './gated-launch.js';
 export { type ILoadOnce, loadOnce } from './load-once.js';
 export { Logger } from './logger.js';

@@ -34,6 +34,7 @@ export {
   readImages,
 } from './image-reader.js'
 export { parseJsonLines, parseJsonObject } from './json-lines.js'
+export { type IDetachedLaunch, type IDetachedProcess, startDetached } from './detached.js'
 export { type IGatedLaunch, type IGatedProcess, launchGated } from './gated-launch.js'
 export { type ILoadOnce, loadOnce } from './load-once.js'
 export { Logger } from './logger.js'

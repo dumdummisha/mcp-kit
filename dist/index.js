@@ -7,6 +7,7 @@ export { fetchWithDeadline, readErrorJson, statusErrorCode } from './http.js';
 export { readImageMetadata } from './image-metadata.js';
 export { DEFAULT_IMAGE_PROMPT, IMAGE_MIME_TO_EXTENSION, readImage, readImageBytes, readImages, } from './image-reader.js';
 export { parseJsonLines, parseJsonObject } from './json-lines.js';
+export { startDetached } from './detached.js';
 export { launchGated } from './gated-launch.js';
 export { loadOnce } from './load-once.js';
 export { Logger } from './logger.js';

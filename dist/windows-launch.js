@@ -16,7 +16,7 @@ import { performance } from 'node:perf_hooks';
 import { ToolError } from './errors.js';
 import { sleep } from './format.js';
 import { FORCED_EXIT_CODE } from './windows-identity.js';
-import { CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, DUPLICATE_SAME_ACCESS, ERROR_INSUFFICIENT_BUFFER, errnoOf, EXTENDED_STARTUPINFO_PRESENT, fileTimeText, INVALID_HANDLE_VALUE, JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES, SW_HIDE, UV_NONBLOCK_PIPE, WAIT_OBJECT_0, WAIT_TIMEOUT, Win32Error, win32, } from './win32.js';
+import { CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, DUPLICATE_SAME_ACCESS, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, errnoOf, EXTENDED_STARTUPINFO_PRESENT, fileTimeText, INVALID_HANDLE_VALUE, JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES, SW_HIDE, UV_NONBLOCK_PIPE, WAIT_OBJECT_0, WAIT_TIMEOUT, Win32Error, win32, } from './win32.js';
 // The variables libuv adds from the parent when a child's environment lacks them, as Node's spawn does on Windows
 // (libuv 1.52.1, src/win/process.c, required_vars).
 const REQUIRED_VARIABLES = [
@@ -324,6 +324,58 @@ export const launchWindows = (launch, timing) => {
         watch(child, timing.pollMs);
         process.nextTick(() => child.emit('spawn'));
         return child;
+    }
+    catch (error) {
+        releaseHeld(api, held);
+        throw error;
+    }
+};
+// Starts a program meant to outlive this process outside every Job this process is in: created suspended, with
+// CREATE_BREAKAWAY_FROM_JOB and in no Job of the kit's, inheriting only its stdio handles. Before it may run it must be
+// in no Job at all (IsProcessInJob with no Job named): a process just created and still suspended can only be in Jobs it
+// inherited from this process, since nothing else holds a handle to it yet. Its identity is read, then it is resumed and
+// this process keeps no handle to it. A start Windows refuses because a Job of this process allows no breakaway, and a
+// failed verification, refuse the launch with a ToolError; a program that was created is terminated first and waited
+// for up to graceMs (it is suspended at its first instruction, so its end is the kernel's work alone).
+export const launchDetachedWindows = (launch, graceMs) => {
+    const api = win32();
+    const commandLine = commandLineOf(launch.program, launch.args);
+    const environment = environmentBlock(launch.env);
+    assertCarried(launch.cwd, 'The working folder');
+    const held = { job: 0, fds: new Set(), sockets: [], info: null };
+    try {
+        const slots = launch.stdio.map((slot, index) => openSlot(api, slot, index, held));
+        const stdin = adoptHostEnd(slots[0], 'write', held);
+        held.info = createSuspended(api, launch, commandLine, environment, {
+            job: null,
+            slots,
+            flags: CREATE_BREAKAWAY_FROM_JOB,
+            refusal: (code) => code === ERROR_ACCESS_DENIED
+                ? new ToolError(`Windows refused to start ${launch.program} outside the Job this process runs in (Windows error ` +
+                    `${code}): that Job allows no breakaway, so a program started from here would end with it.`, 'INTERNAL_ERROR')
+                : spawnError(launch, code),
+        });
+        const { hProcess, hThread, dwProcessId } = held.info;
+        const inJob = [0];
+        if (api.IsProcessInJob(hProcess, 0, inJob) === 0 || inJob[0] !== 0) {
+            const reason = inJob[0] === 0
+                ? `IsProcessInJob failed with Windows error ${api.GetLastError()}`
+                : 'it was created inside a Job of this process although breakaway was asked for';
+            api.TerminateProcess(hProcess, FORCED_EXIT_CODE);
+            api.WaitForSingleObject(hProcess, graceMs);
+            throw new ToolError(`${launch.program} was not started: it is not proven outside the Jobs of this process (${reason}), so it ` +
+                'could end with them.', 'INTERNAL_ERROR');
+        }
+        const start = creationTime(api, hProcess);
+        closeChildEnds(slots, held);
+        const previous = api.ResumeThread(hThread);
+        if (previous !== CREATED_SUSPEND_COUNT) {
+            throw new Win32Error('ResumeThread', previous === RESUME_FAILED ? api.GetLastError() : 0);
+        }
+        api.CloseHandle(hThread);
+        api.CloseHandle(hProcess);
+        held.info = null;
+        return { identity: { pid: dwProcessId, start }, stdin };
     }
     catch (error) {
         releaseHeld(api, held);
