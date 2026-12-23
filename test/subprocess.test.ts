@@ -166,17 +166,14 @@ describe('[subprocess] runSubprocess', () => {
 
 // Windows starts a program with one command line: runSubprocess checks it as spawnGroup does, before anything starts.
 describe.skipIf(!isWindows)('[subprocess] runSubprocess on Windows', () => {
-  it.for<[string, string[]]>([
-    ['an argument holding a NUL', ['a\0b']],
-    ['a command line one unit past the Windows limit', ['x'.repeat(WINDOWS_COMMAND_LINE_LIMIT)]],
-  ])('should refuse %s with a validation error before it starts', async ([, args]) => {
+  it('should refuse an argument holding a NUL with a validation error before it starts', async () => {
     // Arrange
     let spawns = 0
 
     // Act
     const attempt = runSubprocess({
       command: process.execPath,
-      args,
+      args: ['a\0b'],
       timeoutMs: LONG_TIMEOUT_MS,
       label: 'tool',
       onSpawn: () => {
@@ -187,6 +184,39 @@ describe.skipIf(!isWindows)('[subprocess] runSubprocess on Windows', () => {
     // Assert
     await expect(attempt).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
     expect(spawns).toBe(0)
+  })
+
+  it.for<[string, number]>([
+    ['exactly the Windows limit', 0],
+    ['one unit past the Windows limit', 1],
+  ])('should start a command line of %s only when it fits', async ([, past]) => {
+    // Arrange - the line is the program (quoted when it holds a space or a tab), a space, -e, a space, the code and the
+    // terminating NUL, counted here without the kit; the code is a comment that fills the rest, plus past
+    const program = /[ \t"]/u.test(process.execPath) ? `"${process.execPath}"` : process.execPath
+    const rest = WINDOWS_COMMAND_LINE_LIMIT - program.length - ' -e '.length - 1
+    const code = `//${'x'.repeat(rest - 2 + past)}`
+    let spawns = 0
+
+    // Act
+    const outcome = await runSubprocess({
+      command: process.execPath,
+      args: ['-e', code],
+      timeoutMs: LONG_TIMEOUT_MS,
+      label: 'tool',
+      onSpawn: () => {
+        spawns += 1
+      },
+    }).then(
+      () => 'ran',
+      (error: unknown) => error
+    )
+
+    // Assert
+    expect({ outcome, spawns }).toStrictEqual(
+      past === 0
+        ? { outcome: 'ran', spawns: 1 }
+        : { outcome: expect.objectContaining({ code: 'VALIDATION_ERROR' }) as unknown, spawns: 0 }
+    )
   })
 })
 

@@ -234,6 +234,25 @@ describe('[gated-launch] launchGated', () => {
     expect(() => gated.release()).toThrow('aborted')
   })
 
+  it.skipIf(isWindows)(
+    'should run the released program, and a child of it, without the release descriptor',
+    async () => {
+      // Arrange - a shell that says whether descriptor 3 is open before it opens anything, then has a child say the same
+      const context = await fixture()
+      const check = 'if { true >&3; } 2>/dev/null; then echo open; else echo closed; fi'
+      const gated = await launchOwned(context.root, '/bin/sh', ['-c', `${check}; /bin/sh -c '${check}'`])
+      const stdout = readToEnd(gated.stdout)
+
+      // Act
+      gated.release()
+      gated.stdin.end()
+      await once(gated.child, 'exit')
+
+      // Assert
+      expect(await stdout).toBe('closed\nclosed\n')
+    }
+  )
+
   it.skipIf(isWindows)('should send one SIGKILL however many aborts are asked for before the exit', async () => {
     // Arrange
     const context = await fixture()
