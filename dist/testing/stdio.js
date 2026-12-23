@@ -18,7 +18,7 @@ const LINE_START_CHARS = 80;
 // the user's own state. A child that cannot be started rejects at once. The child runs as an owned process tree of the
 // kit (spawnGroup): the tree is ended when the child exits or at the teardown, whichever comes first; the teardown,
 // registered before the folder exists, waits for that and for the exit, and then always removes the home. Ending the
-// tree ends its members only: a program the server starts through startDetached has left the tree and can still be
+// tree ends its members only: a program the server starts through startDetached can outlive the tree and still be
 // using the home, so a test that has the server start one stops it by its identity (endProcess) before this teardown
 // runs, in a cleanup that runs first, and the home is removed only after it has stopped. Windows runs
 // no shebang, so there a bin that is not an executable of its own runs through this Node, as a client there runs it.

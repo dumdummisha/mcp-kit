@@ -93,12 +93,12 @@ export interface IGroupProcess {
 // POSIX sends the group SIGTERM, then SIGKILL after the grace; Windows terminates the Job at once, since it has no polite
 // stop for an arbitrary console tree, and waits up to the grace for it to empty. The tree is also ended once the leader
 // exits, so no member it left in the background outlives the call; these guarantees cover the tree's members, and a
-// program started through startDetached has left the tree. One path settles the call, whichever comes first, the
-// leader's exit or a stop, and every wait on it is bounded: the call fails when the leader or a member
-// survives the forced end, and a pipe still held open past the grace by a process that left the group is destroyed. An
-// abort counts until the call settles; a timeout only while the leader runs. On Windows the program must resolve to a
-// real executable (resolveProgram) and stdio takes 'pipe', 'ignore', 'inherit' or a descriptor for the three standard
-// streams; anything else fails the call as the spawn error.
+// program started through startDetached can outlive the tree, so it is tracked by its own identity. One path settles
+// the call, whichever comes first, the leader's exit or a stop, and every wait on it is bounded: the call fails when
+// the leader or a member survives the forced end, and a pipe still held open past the grace by a process that left the
+// group is destroyed. An abort counts until the call settles; a timeout only while the leader runs. On Windows the
+// program must resolve to a real executable (resolveProgram) and stdio takes 'pipe', 'ignore', 'inherit' or a
+// descriptor for the three standard streams; anything else fails the call as the spawn error.
 export const spawnGroup = (
   { program, args, cwd, env, stdio, timeoutMs, killGraceMs }: IGroupSpawn,
   signal: AbortSignal
