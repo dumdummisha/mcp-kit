@@ -383,7 +383,7 @@ export class WindowsChild extends EventEmitter {
     // records its reason once it returns, or a kill right after the launch, whose spawn is queued already. Told apart
     // from the retirement and the tree's end, a listener that throws is an uncaught exception, as Node reports one, and
     // fails no waiter's proof.
-    this.tellExit()
+    process.nextTick(() => this.tellExit())
   }
 
   // As Node's ChildProcess does at an exit: the writer is destroyed, since nothing reads it any more, and once the exit
@@ -392,17 +392,19 @@ export class WindowsChild extends EventEmitter {
   private tellExit(): void {
     this.stdin?.destroy()
 
-    this.emit('exit', this.exitCode, this.signalCode)
-
-    process.nextTick(() => {
-      for (const output of [this.stdout, this.stderr]) {
-        if (output?.readable === true && output.readableFlowing === null) {
-          output.resume()
+    try {
+      this.emit('exit', this.exitCode, this.signalCode)
+    } finally {
+      process.nextTick(() => {
+        for (const output of [this.stdout, this.stderr]) {
+          if (output?.readable === true && output.readableFlowing === null) {
+            output.resume()
+          }
         }
-      }
-    })
+      })
 
-    void this.outputsClosed.then(() => this.emit('close', this.exitCode, this.signalCode))
+      void this.outputsClosed.then(() => process.nextTick(() => this.emit('close', this.exitCode, this.signalCode)))
+    }
   }
 
   // The exit could not be observed: no status is made up and the watch stops; the tree is ended (bounded by the grace),
@@ -539,7 +541,7 @@ export const launchDetachedWindows = (
   try {
     const slots = openSlots(api, launch.stdio, held)
     const stdin = adoptHostEnd(slots[0], 'write', held)
-    const flags = [CREATE_BREAKAWAY_FROM_JOB, mayBreakAway][0] as number
+    const flags = mayBreakAway(api) ? CREATE_BREAKAWAY_FROM_JOB : 0
     const { hProcess, hThread, dwProcessId } = createProcess(api, launch, commandLine, environment, {
       job: null,
       slots,
@@ -601,9 +603,8 @@ const isInAnyJob = (api: IWin32, process: number): boolean => {
 const endStarted = (api: IWin32, process: number, graceMs: number): string => {
   api.TerminateProcess(process, FORCED_EXIT_CODE)
   const waited = api.WaitForSingleObject(process, graceMs)
-  api.TerminateProcess(process, FORCED_EXIT_CODE)
 
-  return waited === WAIT_OBJECT_0 || waited === WAIT_TIMEOUT
+  return waited === WAIT_OBJECT_0
     ? 'it was ended'
     : `it was told to end, which was not proven within ${graceMs} ms (WaitForSingleObject returned ${waited})`
 }

@@ -40,7 +40,7 @@ const isWindows = process.platform === 'win32'
 // identity cannot be read is ended and the start rejects, since no caller could judge it later. A stdio that is not
 // three slots of the kinds IDetachedLaunch names is refused before anything is opened or started.
 export const startDetached = async ({ program, args, cwd, env, stdio }: IDetachedLaunch): Promise<IDetachedProcess> => {
-  void assertDetachedStdio
+  assertDetachedStdio(stdio)
 
   if (isWindows) {
     const launchEnv = launchEnvironment(env)
