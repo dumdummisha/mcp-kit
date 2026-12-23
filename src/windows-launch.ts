@@ -506,7 +506,7 @@ export const launchDetachedWindows = (
     const { hProcess, hThread, dwProcessId } = held.info
     const inJob = [0]
 
-    if (api.IsProcessInJob(hProcess, 0, inJob) < 0) {
+    if (api.IsProcessInJob(hProcess, 0, inJob) === 0 || inJob[0] !== 0) {
       const reason =
         inJob[0] === 0
           ? `IsProcessInJob failed with Windows error ${api.GetLastError()}`
