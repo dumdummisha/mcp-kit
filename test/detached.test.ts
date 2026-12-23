@@ -11,6 +11,7 @@ import { build } from 'esbuild'
 import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 
 import { startDetached } from '../src/detached.js'
+import { errorMessage } from '../src/errors.js'
 import { sleep } from '../src/format.js'
 import { GROUP_POLL_MS, KILL_GRACE_MS, spawnGroup } from '../src/process-group.js'
 import { endProcess, inspectProcess, type IProcessIdentity, probeProcess } from '../src/process-identity.js'
@@ -273,6 +274,63 @@ describe.skipIf(!isWindows)('[detached] Windows Jobs', () => {
       isAssigned: true,
       state: 'alive',
       isHostInJob: false,
+    })
+  })
+
+  it.for<[string, (result: number[]) => number]>([
+    [
+      'the check finds it inside a Job',
+      (result) => {
+        result[0] = 1
+
+        return 1
+      },
+    ],
+    ['the check itself fails', () => 0],
+  ])('should end the program before it runs and refuse the start when %s', async ([, check]) => {
+    // Arrange - the check that the program left every Job of this process answers through the seam; a host that ran
+    // would write its marker at once
+    onTestFinished(replaceWin32Calls({ IsProcessInJob: (_process, _job, result) => check(result) }))
+    const root = await fixtureRoot()
+    const marker = join(root, 'ran')
+    const host = join(root, 'host.mjs')
+    writeFileSync(
+      host,
+      `import { writeFileSync } from 'node:fs'\nwriteFileSync(${JSON.stringify(marker)}, '')\n${SLEEPER}`
+    )
+
+    // Act
+    const refusal = await startDetached({
+      program: process.execPath,
+      args: [host],
+      cwd: root,
+      env: process.env,
+      stdio: ['ignore', 'ignore', 'ignore'],
+    }).then(
+      (started) => {
+        ownHost(started.identity)
+
+        return null
+      },
+      (error: unknown) => error
+    )
+
+    const ended = Number(/its process (\d+) was ended/u.exec(errorMessage(refusal))?.[1])
+
+    const isEnded = await until(() => {
+      const inspection = inspectProcess(ended)
+
+      return inspection.kind === 'absent' || (inspection.kind === 'present' && inspection.entry.isZombie)
+    }, KILL_GRACE_MS)
+
+    // Assert
+    expect({ refusal, isEnded, hasRun: existsSync(marker) }).toStrictEqual({
+      refusal: expect.objectContaining({
+        code: 'INTERNAL_ERROR',
+        message: expect.stringContaining('is not proven outside the Jobs of this process') as unknown,
+      }) as unknown,
+      isEnded: true,
+      hasRun: false,
     })
   })
 })
