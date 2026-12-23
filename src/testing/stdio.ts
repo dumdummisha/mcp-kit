@@ -12,6 +12,7 @@ import { z } from 'zod'
 import { STATE_FOLDER_VARIABLE, SYNC_VARIABLES } from '../client-files.js'
 import { isPackagePath, statIfPresent } from '../fs.js'
 import { type IGroupProcess, type IOwnedChild, KILL_GRACE_MS, spawnGroup } from '../process-group.js'
+import { environmentKey, environmentValue, mergeEnvironment } from '../program.js'
 import { type CleanupRegistrar } from './in-memory.js'
 
 // How much of a stray stdout line an error quotes: one 80-column terminal line, so the message stays readable.
@@ -24,12 +25,13 @@ export interface IStdioServerOptions {
   args?: string[]
   // The child's working directory: the staged folder, so nothing it reads resolves from the source checkout.
   cwd: string
-  // Added to the child's environment, which otherwise holds only HOME and PATH (on Windows also USERPROFILE, which
-  // os.homedir() reads there, set to the same private folder, and the variables Windows itself needs, which Node's
-  // spawn adds). HOME and USERPROFILE are the helper's own private temporary folder, so neither may be set here. The
-  // variables that move the clients' folders (CLAUDE_CONFIG_DIR, OPENCODE_CONFIG_DIR, XDG_CONFIG_HOME) are dropped and
-  // MCP_KIT_STATE_DIR is set inside that HOME, so the links a server makes on start, and the kit's record of them, stay
-  // in it.
+  // Added to the child's environment, which otherwise holds only HOME and PATH (on Windows also PATHEXT, which the
+  // kit's program search needs, USERPROFILE, which os.homedir() reads there, set to the same private folder, and the
+  // variables Windows itself needs, which Node's spawn adds). HOME and USERPROFILE are the helper's own private
+  // temporary folder, so neither may be set here. The variables that move the clients' folders (CLAUDE_CONFIG_DIR,
+  // OPENCODE_CONFIG_DIR, XDG_CONFIG_HOME) are dropped and MCP_KIT_STATE_DIR is set inside that HOME, so the links a
+  // server makes on start, and the kit's record of them, stay in it. Names compare as the system compares them: on
+  // Windows any spelling of these names counts as them.
   env?: Record<string, string>
 }
 
@@ -59,9 +61,15 @@ export const startStdioServer = async (
   onCleanup: CleanupRegistrar
 ): Promise<IStdioServer> => {
   for (const name of PRIVATE_HOME_VARIABLES) {
-    if (Object.hasOwn(env, name)) {
+    if (Object.keys(env).some((key) => environmentKey(key) === environmentKey(name))) {
       throw new Error(`${name} is the helper's private folder; arrange files under the home it returns instead`)
     }
+  }
+
+  const extension = extname(executable).toLowerCase()
+
+  if (isWindows && SHIM_EXTENSIONS.has(extension)) {
+    throw new Error(`${executable} is a ${extension} shim that only cmd.exe runs; start the server's own bin instead`)
   }
 
   let home: string | undefined
@@ -82,19 +90,20 @@ export const startStdioServer = async (
   })
 
   home = await mkdtemp(join(tmpdir(), 'mcp-kit-home-'))
-  const isScript = isWindows && !WINDOWS_EXECUTABLES.has(extname(executable).toLowerCase())
+  const isScript = isWindows && !WINDOWS_EXECUTABLES.has(extension)
+  const privateHome = home
 
   group = spawnGroup(
     {
       program: isScript ? process.execPath : executable,
       args: isScript ? [executable, ...args] : args,
       cwd,
-      env: {
-        PATH: process.env.PATH ?? '',
-        ...withoutSyncVariables(env),
-        [STATE_FOLDER_VARIABLE]: join(home, '.mcp-kit'),
-        ...Object.fromEntries(PRIVATE_HOME_VARIABLES.map((name) => [name, home])),
-      },
+      // The sync variables are dropped from the caller's in every spelling, and the private folders laid over last, so no
+      // spelling of them from the caller reaches the child.
+      env: mergeEnvironment(mergeEnvironment(baseEnvironment(), env, SYNC_VARIABLES), {
+        [STATE_FOLDER_VARIABLE]: join(privateHome, '.mcp-kit'),
+        ...Object.fromEntries(PRIVATE_HOME_VARIABLES.map((name) => [name, privateHome])),
+      }),
       stdio: ['pipe', 'pipe', 'inherit'],
       timeoutMs: null,
       killGraceMs: KILL_GRACE_MS,
@@ -136,16 +145,18 @@ const isWindows = process.platform === 'win32'
 // The variables that name the home: HOME on every system, and USERPROFILE, which os.homedir() reads on Windows.
 const PRIVATE_HOME_VARIABLES = isWindows ? ['HOME', 'USERPROFILE'] : ['HOME']
 
-// What Windows starts as a program of its own.
+// What Windows starts as a program of its own, and the batch files only cmd.exe runs, which an npm shim is.
 const WINDOWS_EXECUTABLES: ReadonlySet<string> = new Set(['.exe', '.com'])
+const SHIM_EXTENSIONS: ReadonlySet<string> = new Set(['.cmd', '.bat'])
 
 // The server runs until its teardown; nothing aborts it.
 const NEVER_ABORTED = new AbortController().signal
 
-// The build lists a package's tools through this helper with the environment the package declares, which may name a
-// real client or state folder; without these variables a server's sync can only reach the private HOME.
-const withoutSyncVariables = (env: Record<string, string>): Record<string, string> =>
-  Object.fromEntries(Object.entries(env).filter(([name]) => !(SYNC_VARIABLES as readonly string[]).includes(name)))
+// What the child gets of this process's environment: PATH, and on Windows PATHEXT, which the kit's program search reads.
+const baseEnvironment = (): Record<string, string | undefined> => ({
+  PATH: environmentValue(process.env, 'PATH') ?? '',
+  ...(isWindows ? { PATHEXT: environmentValue(process.env, 'PATHEXT') } : {}),
+})
 
 // Splits stdout into lines as the SDK's stdio framing does (newline-delimited, a trailing carriage return dropped) and
 // rejects at the first line that does not parse as a JSON-RPC message. Bytes left without a newline when stdout ends

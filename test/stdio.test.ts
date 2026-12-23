@@ -8,8 +8,9 @@ import { describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { sleep } from '../src/format.js'
 import { GROUP_POLL_MS, KILL_GRACE_MS } from '../src/process-group.js'
+import { environmentValue } from '../src/program.js'
 import { isProcessRunning, killRecorded, recordedPid } from '../src/testing/process-fixture.js'
-import { stagePackage, startStdioServer } from '../src/testing/stdio.js'
+import { type IStdioServerOptions, stagePackage, startStdioServer } from '../src/testing/stdio.js'
 
 const KIT_ROOT = fileURLToPath(new URL('..', import.meta.url))
 const isWindows = process.platform === 'win32'
@@ -52,6 +53,17 @@ const leavingHelperServer = (pidFile: string): string =>
     "const helper = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })",
     `writeFileSync(${JSON.stringify(`${pidFile}.part`)}, String(helper.pid))`,
     `renameSync(${JSON.stringify(`${pidFile}.part`)}, ${JSON.stringify(pidFile)})`,
+    "serveStdio(() => new McpServer({ name: 'misha-fixture', version: '0.0.0' }), { legacy: 'reject' })",
+    "process.stdin.on('end', () => process.exit(0))",
+  ].join('\n')
+
+// A server, run like the one above, that records the environment it was given in envFile before it serves.
+const recordingServer = (envFile: string): string =>
+  [
+    "import { writeFileSync } from 'node:fs'",
+    "import { McpServer } from '@modelcontextprotocol/server'",
+    "import { serveStdio } from '@modelcontextprotocol/server/stdio'",
+    `writeFileSync(${JSON.stringify(envFile)}, JSON.stringify(process.env))`,
     "serveStdio(() => new McpServer({ name: 'misha-fixture', version: '0.0.0' }), { legacy: 'reject' })",
     "process.stdin.on('end', () => process.exit(0))",
   ].join('\n')
@@ -162,6 +174,43 @@ describe('[testing] startStdioServer', () => {
     )
   })
 
+  it('should give the server its private folders and drop the sync variables whatever their spelling', async () => {
+    // Arrange - a server that records the environment it got; the caller's variables come in two spellings on Windows,
+    // the exact one first, so a merge by exact names would let the later spelling win there
+    await mkdir(join(KIT_ROOT, 'node_modules', '.cache'), { recursive: true })
+    const folder = await mkdtemp(join(KIT_ROOT, 'node_modules', '.cache', 'mcp-kit-stdio-'))
+    onTestFinished(() => rm(folder, { recursive: true, force: true }))
+    const recorded = join(folder, 'env.json')
+    await writeFile(join(folder, 'cli.mjs'), recordingServer(recorded))
+    const outside = join(folder, 'outside')
+    const spelling = (name: string): string => (isWindows ? `${name.slice(0, 1)}${name.slice(1).toLowerCase()}` : name)
+
+    const env = {
+      MCP_KIT_STATE_DIR: outside,
+      [spelling('MCP_KIT_STATE_DIR')]: outside,
+      CLAUDE_CONFIG_DIR: outside,
+      [spelling('CLAUDE_CONFIG_DIR')]: outside,
+    }
+
+    const { cleanups, runCleanups } = registrar()
+    onTestFinished(runCleanups)
+
+    // Act
+    const server = await startStdioServer(
+      { executable: process.execPath, args: ['cli.mjs'], cwd: folder, env },
+      (cleanup) => cleanups.push(cleanup)
+    )
+
+    const got = JSON.parse(await readFile(recorded, 'utf8')) as NodeJS.ProcessEnv
+
+    // Assert
+    expect({
+      state: environmentValue(got, 'MCP_KIT_STATE_DIR'),
+      claude: environmentValue(got, 'CLAUDE_CONFIG_DIR'),
+      hasPathExt: environmentValue(got, 'PATHEXT') !== undefined,
+    }).toStrictEqual({ state: join(server.home, '.mcp-kit'), claude: undefined, hasPathExt: isWindows })
+  })
+
   it('should refuse a HOME from the caller before making any folder', async () => {
     vi.mocked(recordedMkdtemp).mockClear()
     const { cleanups } = registrar()
@@ -173,6 +222,26 @@ describe('[testing] startStdioServer', () => {
     await expect(starting).rejects.toThrow("HOME is the helper's private folder")
     expect(vi.mocked(recordedMkdtemp).mock.calls).toStrictEqual([])
     expect(cleanups).toStrictEqual([])
+  })
+
+  it.skipIf(!isWindows).for<[string, IStdioServerOptions, string]>([
+    [
+      'a USERPROFILE in another spelling',
+      { executable: process.execPath, cwd: tmpdir(), env: { UserProfile: '/' } },
+      "USERPROFILE is the helper's private folder",
+    ],
+    ['a .cmd shim as the executable', { executable: join(tmpdir(), 'server.cmd'), cwd: tmpdir() }, '.cmd shim'],
+  ])('should refuse %s on Windows before making any folder', async ([, options, message]) => {
+    // Arrange
+    vi.mocked(recordedMkdtemp).mockClear()
+    const { cleanups } = registrar()
+
+    // Act
+    const starting = startStdioServer(options, (cleanup) => cleanups.push(cleanup))
+
+    // Assert
+    await expect(starting).rejects.toThrow(message)
+    expect(vi.mocked(recordedMkdtemp).mock.calls).toStrictEqual([])
   })
 })
 
