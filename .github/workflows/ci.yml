@@ -31,6 +31,31 @@ jobs:
       # Builds a fixture package with the kit and drives the staged copy over stdio; CI sets CI, so nothing skips.
       - run: pnpm test:smoke
 
+  # The steps of check on Windows, where the kit's Win32 code runs. Bash (Git for Windows, on the runner) runs the
+  # steps so the stale-output check reads as on the other systems; pnpm still runs package scripts through cmd.exe.
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm format:check
+      - run: pnpm build
+      - name: dist/ matches the sources
+        run: |
+          git diff --exit-code -- dist
+          test -z "$(git status --porcelain -- dist)" || { git status --porcelain -- dist; exit 1; }
+      - run: pnpm test:smoke
+
   # A package made from the template, with the kit pinned at this commit, passes its own CI steps at once.
   template:
     runs-on: ubuntu-latest
