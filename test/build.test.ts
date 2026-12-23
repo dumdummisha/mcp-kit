@@ -999,33 +999,41 @@ describe('[build] shipKoffi', () => {
     ])
   })
 
-  it.for<[string, string]>([
-    ['node_modules', ''],
-    ['@koromix folder in node_modules', '@koromix'],
-  ])('should refuse a %s that is a link, leaving the install it points to as it was', async ([, linked]) => {
-    // Arrange - the folder's node_modules (or its @koromix) is a junction (a link on POSIX) into a shared install
-    const install = await koffiInstall({ 'koffi-win32-x64': ['package.json', 'index.js', 'win32_x64/koffi.node'] })
+  it.for<[string, string, Record<string, string>, string[]]>([
+    // node_modules itself is the link, so its koffi is the shared install's
+    ['node_modules', '', {}, ['sentinel.js']],
+    // the folder's own koffi sits beside the linked @koromix, and the build must refuse before it replaces that koffi
+    ['@koromix folder in node_modules', '@koromix', { 'node_modules/koffi/old.js': '' }, ['old.js']],
+  ])(
+    'should refuse a %s that is a link, leaving the install it points to and the koffi beside it as they were',
+    async ([, linked, local, koffiAfter]) => {
+      // Arrange - the folder's node_modules (or its @koromix) is a junction (a link on POSIX) into a shared install
+      const install = await koffiInstall({ 'koffi-win32-x64': ['package.json', 'index.js', 'win32_x64/koffi.node'] })
 
-    const shared = await packageWith({
-      'koffi/sentinel.js': '',
-      'koffi-win32-x64/sentinel.js': '',
-      '@koromix/koffi-win32-x64/sentinel.js': '',
-    })
+      const shared = await packageWith({
+        'koffi/sentinel.js': '',
+        'koffi-win32-x64/sentinel.js': '',
+        '@koromix/koffi-win32-x64/sentinel.js': '',
+      })
 
-    const target = await packageWith({})
-    const link = join(target, 'node_modules', linked)
-    await mkdir(dirname(link), { recursive: true })
-    await symlink(shared, link, 'junction')
+      const target = await packageWith(local)
+      const link = join(target, 'node_modules', linked)
+      await mkdir(dirname(link), { recursive: true })
+      await symlink(shared, link, 'junction')
 
-    // Act
-    const shipping = shipKoffi(install, target, 'win32', 'x64')
+      // Act
+      const shipping = shipKoffi(install, target, 'win32', 'x64')
 
-    // Assert
-    await expect(shipping).rejects.toThrow('is a link')
-    expect(await filesUnder(shared)).toStrictEqual([
-      '@koromix/koffi-win32-x64/sentinel.js',
-      'koffi-win32-x64/sentinel.js',
-      'koffi/sentinel.js',
-    ])
-  })
+      // Assert
+      await expect(shipping).rejects.toThrow('is a link')
+
+      expect({
+        shared: await filesUnder(shared),
+        koffi: await filesUnder(join(target, 'node_modules', 'koffi')),
+      }).toStrictEqual({
+        shared: ['@koromix/koffi-win32-x64/sentinel.js', 'koffi-win32-x64/sentinel.js', 'koffi/sentinel.js'],
+        koffi: koffiAfter,
+      })
+    }
+  )
 })
