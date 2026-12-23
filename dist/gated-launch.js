@@ -13,8 +13,9 @@ import { GROUP_POLL_MS, KILL_GRACE_MS, ownWindowsTree, terminateGroup, within, }
 import { readProcessIdentity } from './process-identity.js';
 import { HEADLESS_SPAWN, resolveProgram } from './program.js';
 import { launchWindows } from './windows-launch.js';
-// The gate: `read` takes only its own line from the pipe, and `exec` keeps the pid and the start token, so the
-// registered identity is the program's (measured on macOS 26.7.3 by workers-mcp, whose gate this is).
+// The gate: `read` takes only its own line from the pipe (a shell reads a pipe a byte at a time, so the program's input
+// stays whole), and `exec` keeps the pid and the start time, so the registered identity is the program's; the
+// gated-launch tests check both.
 const GATE_SHELL = '/bin/sh';
 const GATE_SCRIPT = 'read -r _ && exec "$0" "$@"';
 const GATE_RELEASE = '\n';
