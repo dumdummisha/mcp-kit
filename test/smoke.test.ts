@@ -20,6 +20,11 @@ const FIXTURE = fileURLToPath(new URL('fixtures/package', import.meta.url))
 // Antigravity, the strictest measured client, sends SIGKILL about 300 ms after closing stdin (develop-mcp-servers,
 // clients.md), so every shutdown path finishes within that.
 const SHUTDOWN_BUDGET_MS = 300
+// Windows runs no shebang and delivers no signal to another process: Node's kill terminates it there.
+const isWindows = process.platform === 'win32'
+
+// A way a client ends the server: its name, the action, and whether the exit is timed against the budget.
+type ShutdownTrigger = [string, (server: IStdioServer) => void, boolean]
 
 // The fixture is built inside the kit's node_modules/.cache, so its imports resolve the kit's own dependencies.
 let root: string
@@ -73,10 +78,20 @@ const runCommand = async (
   input: string,
   env: Record<string, string> = {}
 ): Promise<{ code: number | null; stderr: string }> => {
-  const child = spawn(entry(), args, {
+  // On Windows the CLI runs through Node, as launch.json registers it.
+  const [command, commandArgs] = isWindows ? [process.execPath, [entry(), ...args]] : [entry(), args]
+
+  const child = spawn(command, commandArgs, {
     cwd: staged,
-    // The kit's state folder sits in the test's HOME, so no run reaches the account's own ~/.mcp-kit.
-    env: { ...env, HOME: home, MCP_KIT_STATE_DIR: join(home, '.mcp-kit'), PATH: process.env.PATH ?? '' },
+    // The kit's state folder sits in the test's home (USERPROFILE on Windows), so no run reaches the account's own
+    // ~/.mcp-kit.
+    env: {
+      ...env,
+      HOME: home,
+      USERPROFILE: home,
+      MCP_KIT_STATE_DIR: join(home, '.mcp-kit'),
+      PATH: process.env.PATH ?? '',
+    },
     stdio: ['pipe', 'ignore', 'pipe'],
   })
 
@@ -104,7 +119,8 @@ const runCommand = async (
 describe('built package over stdio, from a staged copy of dist/, skills/, commands/ and hooks/', () => {
   it('should build an executable entry with its shebang first', async () => {
     expect((await readFile(entry(), 'utf8')).split('\n', 1)[0]).toBe('#!/usr/bin/env node')
-    expect((await stat(entry())).mode & 0o777).toBe(0o755)
+    // Windows keeps no execute bit, and Node reports a writable file there as 0o666.
+    expect((await stat(entry())).mode & 0o777).toBe(isWindows ? 0o666 : 0o755)
   })
 
   it('should describe how to launch the server, with the tools it lists under its declared environment', async () => {
@@ -238,10 +254,14 @@ describe('built package over stdio, from a staged copy of dist/, skills/, comman
     expect(await readdir(join(home, '.agents', 'skills'))).toStrictEqual(isTaken ? [] : ['fixture-guide'])
   })
 
-  it.for<[string, (server: IStdioServer) => void, boolean]>([
-    ['SIGINT', ({ child }) => child.kill('SIGINT'), true],
-    ['SIGTERM', ({ child }) => child.kill('SIGTERM'), true],
-    ['SIGHUP', ({ child }) => child.kill('SIGHUP'), true],
+  it.for<ShutdownTrigger>([
+    ...(isWindows
+      ? []
+      : [
+          ['SIGINT', ({ child }) => child.kill('SIGINT'), true] satisfies ShutdownTrigger,
+          ['SIGTERM', ({ child }) => child.kill('SIGTERM'), true] satisfies ShutdownTrigger,
+          ['SIGHUP', ({ child }) => child.kill('SIGHUP'), true] satisfies ShutdownTrigger,
+        ]),
     ['stdin EOF', ({ child }) => child.stdin.end(), true],
     [
       'a stdin line longer than the read buffer',
@@ -277,9 +297,15 @@ describe('built package over stdio, from a staged copy of dist/, skills/, comman
     await server.client.listTools()
     const pid = await recordedPid(pidFile, server.exited)
 
-    // Act
+    // Act - on Windows the server is stopped by closing its stdin, since a signal cannot reach it there
     const started = performance.now()
-    server.child.kill('SIGTERM')
+
+    if (isWindows) {
+      server.child.stdin.end()
+    } else {
+      server.child.kill('SIGTERM')
+    }
+
     const exit = await server.exited
     const elapsed = performance.now() - started
 
