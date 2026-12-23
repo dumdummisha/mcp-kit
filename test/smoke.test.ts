@@ -2,9 +2,21 @@
 // stdio. Run it with `pnpm test:smoke`.
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { cp, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, stat, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import {
+  copyFile,
+  cp,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  readlink,
+  realpath,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises'
+import { delimiter, join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { STDIO_DEFAULT_MAX_BUFFER_SIZE } from '@modelcontextprotocol/server'
 import { beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest'
@@ -114,6 +126,40 @@ const runCommand = async (
   const [code] = await exited
 
   return { code, stderr }
+}
+
+// A stand-in for the platform's browser opener, first on PATH, that records in `opened` what the server passes it
+// instead of opening a browser; returns the variables the server needs to find it. macOS's open and the desktop's
+// xdg-open take the page's path: a #!/bin/sh program records it. Windows runs rundll32 with url.dll's handler and the
+// page's file URL: a copy of this Node named rundll32.exe records both through a preload that NODE_OPTIONS names, since
+// Node reads NODE_OPTIONS whatever its file is called; the preload acts only in the copy, not in the server's own Node.
+// Node puts the handler, its first argument, in argv[1] as a script path resolved against the folder it runs in.
+const recordingOpener = async (bin: string, opened: string): Promise<Record<string, string>> => {
+  const path = `${bin}${delimiter}${process.env.PATH ?? ''}`
+
+  if (!isWindows) {
+    const opener = `#!/bin/sh\nprintf '%s' "$1" > ${JSON.stringify(opened)}\n`
+    await writeFile(join(bin, process.platform === 'darwin' ? 'open' : 'xdg-open'), opener, { mode: 0o755 })
+
+    return { PATH: path }
+  }
+
+  const preload = join(bin, 'record-open.cjs')
+  const record = 'JSON.stringify({ handler: basename(process.argv[1]), url: process.argv[2] })'
+
+  const script = [
+    "const { basename } = require('node:path')",
+    "if (basename(process.execPath).toLowerCase() === 'rundll32.exe') {",
+    `  require('node:fs').writeFileSync(${JSON.stringify(opened)}, ${record})`,
+    '  process.exit(0)',
+    '}',
+  ]
+
+  await copyFile(process.execPath, join(bin, 'rundll32.exe'))
+  await writeFile(preload, script.join('\n'))
+
+  // NODE_OPTIONS reads a double-quoted value with backslash escapes, which JSON's quoting matches.
+  return { PATH: path, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
 }
 
 describe('built package over stdio, from a staged copy of dist/, skills/, commands/ and hooks/', () => {
@@ -325,61 +371,62 @@ describe('built package over stdio, from a staged copy of dist/, skills/, comman
     })
   })
 
-  // The stand-in opener is a #!/bin/sh program found first on PATH; on Windows the opener is rundll32, which only another
-  // executable could stand in for.
-  it.skipIf(process.platform === 'win32')(
-    'should name the login tool until the human signs in through the page, then use the key without a restart',
-    async () => {
-      // Arrange - the platform opener first on PATH records the launch page it is given instead of opening a browser
-      const bin = await mkdtemp(join(staged, 'bin-'))
-      const opened = join(bin, 'opened')
-      const opener = `#!/bin/sh\nprintf '%s' "$1" > ${JSON.stringify(opened)}\n`
-      await writeFile(join(bin, process.platform === 'darwin' ? 'open' : 'xdg-open'), opener, { mode: 0o755 })
-      const { client } = await start({ PATH: `${bin}:${process.env.PATH ?? ''}` })
-      const before = await client.callTool({ name: 'fixture_key_length', arguments: {} })
+  it('should name the login tool until the human signs in through the page, then use the key without a restart', async () => {
+    // Arrange - the platform opener first on PATH records what it is given instead of opening a browser
+    const bin = await mkdtemp(join(staged, 'bin-'))
+    const opened = join(bin, 'opened')
+    const { client } = await start(await recordingOpener(bin, opened))
+    const before = await client.callTool({ name: 'fixture_key_length', arguments: {} })
 
-      // Act
-      const login = JSON.parse(firstText(await client.callTool({ name: 'fixture_login', arguments: {} }))) as {
-        attempt: { attemptId: string }
-      }
-
-      await submitSecretPage(await readFile(await readFile(opened, 'utf8'), 'utf8'), 'key-1234')
-      const attemptId = login.attempt.attemptId
-      let status = await client.callTool({ name: 'fixture_auth_status', arguments: { attemptId } })
-
-      while (firstText(status).includes('"phase":"pending"')) {
-        status = await client.callTool({ name: 'fixture_auth_status', arguments: { attemptId } })
-      }
-
-      const checked = await client.callTool({
-        name: 'fixture_auth_status',
-        arguments: { attemptId, checkCredential: true },
-      })
-
-      const after = await client.callTool({ name: 'fixture_key_length', arguments: {} })
-
-      // Assert
-      expect(before.isError).toBe(true)
-
-      expect(JSON.parse(firstText(before))).toStrictEqual({
-        error: {
-          message:
-            'No Fixture API key is stored. STOP - do not look for the credential elsewhere. Interactive session with ' +
-            'the human present: call fixture_login; it returns at once with what the human approves in the browser, ' +
-            'then fixture_auth_status reports the result. Non-interactive worker: STOP and report BLOCKED: No Fixture ' +
-            'API key is stored. The human signs in with fixture_login.',
-          code: 'AUTH_MISSING',
-        },
-      })
-
-      expect(JSON.parse(firstText(status))).toMatchObject({
-        attempt: { phase: 'signed_in', identity: 'fixture-account' },
-      })
-      expect(JSON.parse(firstText(checked))).toMatchObject({
-        credential: { state: 'works', identity: 'fixture-account' },
-      })
-
-      expect(firstText(after)).toBe('{"length":8}')
+    // Act
+    const login = JSON.parse(firstText(await client.callTool({ name: 'fixture_login', arguments: {} }))) as {
+      attempt: { attemptId: string }
     }
-  )
+
+    const recorded = await readFile(opened, 'utf8')
+    const windowsOpen = isWindows ? (JSON.parse(recorded) as { handler: string; url: string }) : null
+    const page = windowsOpen === null ? recorded : fileURLToPath(windowsOpen.url)
+    await submitSecretPage(await readFile(page, 'utf8'), 'key-1234')
+    const attemptId = login.attempt.attemptId
+    let status = await client.callTool({ name: 'fixture_auth_status', arguments: { attemptId } })
+
+    while (firstText(status).includes('"phase":"pending"')) {
+      status = await client.callTool({ name: 'fixture_auth_status', arguments: { attemptId } })
+    }
+
+    const checked = await client.callTool({
+      name: 'fixture_auth_status',
+      arguments: { attemptId, checkCredential: true },
+    })
+
+    const after = await client.callTool({ name: 'fixture_key_length', arguments: {} })
+
+    // Assert
+    expect(before.isError).toBe(true)
+
+    expect(JSON.parse(firstText(before))).toStrictEqual({
+      error: {
+        message:
+          'No Fixture API key is stored. STOP - do not look for the credential elsewhere. Interactive session with ' +
+          'the human present: call fixture_login; it returns at once with what the human approves in the browser, ' +
+          'then fixture_auth_status reports the result. Non-interactive worker: STOP and report BLOCKED: No Fixture ' +
+          'API key is stored. The human signs in with fixture_login.',
+        code: 'AUTH_MISSING',
+      },
+    })
+
+    expect(JSON.parse(firstText(status))).toMatchObject({
+      attempt: { phase: 'signed_in', identity: 'fixture-account' },
+    })
+    expect(JSON.parse(firstText(checked))).toMatchObject({
+      credential: { state: 'works', identity: 'fixture-account' },
+    })
+
+    expect(firstText(after)).toBe('{"length":8}')
+
+    // Windows: the shell's URL handler, and the page as the file URL Node's own encoder gives for its path, apart
+    if (windowsOpen !== null) {
+      expect(windowsOpen).toStrictEqual({ handler: 'url.dll,FileProtocolHandler', url: pathToFileURL(page).href })
+    }
+  })
 })

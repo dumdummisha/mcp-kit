@@ -122,6 +122,8 @@ const nextServer = (): string => {
 
 const SITE_TARGET = z.object({ site: z.string() })
 const SLOT_TARGET = z.object({ slot: z.string() })
+// NAME_MAX is 255 bytes and the longest name derived from a slot is "<slot>.update.lock-journal"
+const LONGEST_SLOT = 'a'.repeat(255 - '.update.lock-journal'.length)
 
 // A sign-in with targets of the given shape.
 const targetSignIn = <TTarget>(
@@ -731,22 +733,30 @@ describe('[sign-in] createSignIn - state files', () => {
 
   // Windows and SQLite's Windows file layer bound a whole path at MAX_PATH (260 characters), which a slot name this long
   // passes under any home folder, so the longest name fails to open there instead of signing in.
-  it.skipIf(isWindows)(
-    'should take a slot name up to the longest its lock file name allows, and refuse a longer one',
-    async () => {
-      // Arrange - NAME_MAX is 255 bytes and the longest derived name is "<slot>.update.lock-journal"
-      const signIn = targetSignIn(SLOT_TARGET, ({ slot }) => slot, { slot: ({ slot }) => slot })
-      const longest = 'a'.repeat(255 - '.update.lock-journal'.length)
+  it.skipIf(isWindows)('should take a slot name up to the longest its lock file name allows', async () => {
+    // Arrange
+    const signIn = targetSignIn(SLOT_TARGET, ({ slot }) => slot, { slot: ({ slot }) => slot })
 
-      // Act
-      const taken = await signIn.start({ slot: longest }, UNCANCELLED)
-      const refused = signIn.start({ slot: `${longest}a` }, UNCANCELLED)
+    // Act
+    const taken = await signIn.start({ slot: LONGEST_SLOT }, UNCANCELLED)
 
-      // Assert
-      expect(taken.attempt.phase).toBe('signed_in')
-      await expect(refused).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
-    }
-  )
+    // Assert
+    expect(taken.attempt.phase).toBe('signed_in')
+  })
+
+  it('should refuse a slot name one longer than its lock file name allows', async () => {
+    // Arrange
+    const signIn = targetSignIn(SLOT_TARGET, ({ slot }) => slot, { slot: ({ slot }) => slot })
+
+    // Act
+    const refused = signIn.start({ slot: `${LONGEST_SLOT}a` }, UNCANCELLED)
+
+    // Assert
+    await expect(refused).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+      message: expect.stringContaining(`must be 1 to ${LONGEST_SLOT.length} lowercase letters`),
+    })
+  })
 })
 
 describe('[sign-in] storedSignIn and the sign-in error', () => {
