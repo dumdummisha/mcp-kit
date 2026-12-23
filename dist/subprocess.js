@@ -4,6 +4,14 @@ import { HEADLESS_SPAWN, resolveProgram } from './program.js';
 // Tools print the reason for a failure last, after any banner or progress lines.
 const STDERR_DETAIL_LINES = 3;
 const STACK_FRAME = /^at .*:\d+:\d+\)?$/u;
+// Whether a test fake of execFile answers a command: set while the kit's testing module has one installed
+// (installExecFileFake), never otherwise. runSubprocess hands such a command to execFile as it was named, without
+// resolving it, so the fake receives what the code under test gave on every system, a path to a program that is not
+// installed included.
+let isFakedCommand = (_command) => false;
+export const answerCommandsByFakes = (answers) => {
+    isFakedCommand = answers;
+};
 export const runSubprocess = ({ command, args, timeoutMs, label, signal, notFoundHint, env, cwd, input, maxOutputBytes = Infinity, onStdout, onSpawn, }) => {
     if (signal?.aborted) {
         return Promise.reject(new ToolError(`${label} was aborted before it started.`, 'ABORTED'));
@@ -12,7 +20,7 @@ export const runSubprocess = ({ command, args, timeoutMs, label, signal, notFoun
     const timeout = Number.isFinite(timeoutMs) && timeoutMs >= 1 ? Math.ceil(timeoutMs) : 1;
     let program;
     try {
-        program = resolveProgram(command, env ?? process.env);
+        program = isFakedCommand(command) ? command : resolveProgram(command, env ?? process.env);
     }
     catch (error) {
         return Promise.reject(new ToolError(`${label} cannot start. ${errorMessage(error)}${notFoundHint === undefined ? '' : ` ${notFoundHint}`}`, 'VALIDATION_ERROR', {

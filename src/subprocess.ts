@@ -28,6 +28,16 @@ export interface IRunSubprocessOptions {
   onSpawn?: () => void
 }
 
+// Whether a test fake of execFile answers a command: set while the kit's testing module has one installed
+// (installExecFileFake), never otherwise. runSubprocess hands such a command to execFile as it was named, without
+// resolving it, so the fake receives what the code under test gave on every system, a path to a program that is not
+// installed included.
+let isFakedCommand = (_command: string): boolean => false
+
+export const answerCommandsByFakes = (answers: (command: string) => boolean): void => {
+  isFakedCommand = answers
+}
+
 export interface ISubprocessResult {
   stdout: string
   stderr: string
@@ -60,7 +70,7 @@ export const runSubprocess = ({
   let program: string
 
   try {
-    program = resolveProgram(command, env ?? process.env)
+    program = isFakedCommand(command) ? command : resolveProgram(command, env ?? process.env)
   } catch (error) {
     return Promise.reject(
       new ToolError(

@@ -127,6 +127,7 @@ export {
   type AuthErrorCode,
   BROWSER_COMMAND,
   AttemptTeardownError,
+  browserArguments,
   createSignIn,
   type IAttemptContext,
   type IAttemptView,

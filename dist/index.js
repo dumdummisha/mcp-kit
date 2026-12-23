@@ -23,7 +23,7 @@ export { LineRedactor, PRIVATE_KEY_WITHHELD, REDACTED, redactError, redactText, 
 export { errorResult, fitted, MAX_LINE_BYTES, stamp, textResult } from './results.js';
 export { runCli, SERVE_OPTIONS, serveOverStdio, } from './serve.js';
 export { secretFields, secretPage, } from './secret-page.js';
-export { BROWSER_COMMAND, AttemptTeardownError, createSignIn, NO_TARGET, SignInRequiredError, storedSignIn, } from './sign-in.js';
+export { BROWSER_COMMAND, AttemptTeardownError, browserArguments, createSignIn, NO_TARGET, SignInRequiredError, storedSignIn, } from './sign-in.js';
 export { runSignInCli } from './sign-in-cli.js';
 export { registerSignInTools } from './sign-in-tools.js';
 export { assertMigrationsNumbered, assertSupportedSchema, migrateSqlite, rollBackOpenTransaction, } from './sqlite-migrations.js';
