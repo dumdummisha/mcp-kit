@@ -10,7 +10,13 @@ import { promisify } from 'node:util'
 
 import { sleep } from './format.js'
 import { GROUP_POLL_MS } from './process-group.js'
-import { endWindowsProcess, inspectWindowsProcess, isCompleteFileTime, readWindowsTable } from './windows-identity.js'
+import {
+  endWindowsProcess,
+  inspectWindowsProcess,
+  isCompleteFileTime,
+  isWindowsPid,
+  readWindowsTable,
+} from './windows-identity.js'
 
 export interface IProcessIdentity {
   readonly pid: number
@@ -306,15 +312,17 @@ export const probeWith =
 
 export const probeProcess: ProcessProbe = probeWith(inspectProcess)
 
-// The verdict from a table read earlier. A pid the table does not list is gone; a failed read proves nothing.
+// The verdict from a table read earlier. A pid the table does not list is gone; a failed read proves nothing, and so
+// does a number no Windows process id can be, as for an inspection. A listed row is judged as stateOf judges it, so a
+// row of another pid proves nothing either.
 export const processStateIn = (table: ProcessTable | null, identity: IProcessIdentity): ProcessState => {
-  if (table === null) {
+  if (table === null || (isWindows && !isWindowsPid(identity.pid))) {
     return 'unverifiable'
   }
 
   const entry = table.get(identity.pid)
 
-  return entry === undefined ? 'gone' : presentState(entry, identity)
+  return entry === undefined ? 'gone' : stateOf({ kind: 'present', entry }, identity)
 }
 
 // The identity of a running process, or null when its token cannot be read completely (it has exited, or the read

@@ -22,6 +22,7 @@ export interface IWindowsRow {
 }
 export type EndOutcome = 'ended' | 'gone' | 'unverifiable' | 'survived';
 export declare const isCompleteFileTime: (start: string) => boolean;
+export declare const isWindowsPid: (pid: number) => boolean;
 export declare const inspectWindowsProcess: (pid: number) => WindowsInspection;
 export declare const readWindowsTable: () => IWindowsRow[] | null;
 export declare const endWindowsProcess: (identity: {

@@ -14,10 +14,13 @@ const MAX_FILETIME = 0xffffffffffffffffn;
 // it exists (Microsoft, OpenProcess), so it can be neither opened nor proven absent.
 const MAX_PID = 0xffff_ffff;
 export const isCompleteFileTime = (start) => FILETIME_TOKEN.test(start) && BigInt(start) <= MAX_FILETIME;
+// A number that can be a Windows process id: Koffi would pass only the low 32 bits of a larger one, naming another
+// process, and 0 is the Idle process, which cannot be opened.
+export const isWindowsPid = (pid) => Number.isInteger(pid) && pid > 0 && pid <= MAX_PID;
 // Opens the process with that pid, refusing a number that is no Windows pid before any call (Koffi would pass its low 32
 // bits, naming another process), and a handle whose process id is not the one asked for.
 const open = (api, pid, access) => {
-    if (!Number.isInteger(pid) || pid <= 0 || pid > MAX_PID) {
+    if (!isWindowsPid(pid)) {
         return {
             kind: 'unreadable',
             reason: `${String(pid)} is not a Windows process id (a whole number from 1 to ${MAX_PID})`,
@@ -144,11 +147,12 @@ export const endWindowsProcess = async (identity, waitMs, pollMs) => {
         if (read === null) {
             return 'unverifiable';
         }
-        if (read.start !== identity.start) {
-            return isCompleteFileTime(identity.start) ? 'gone' : 'unverifiable';
-        }
+        // An exit of this pid's process, held open by this handle, is proof whatever the tokens say.
         if (read.isExited) {
             return 'gone';
+        }
+        if (read.start !== identity.start) {
+            return isCompleteFileTime(identity.start) ? 'gone' : 'unverifiable';
         }
         // TerminateProcess fails with ERROR_ACCESS_DENIED when the process exited first (libuv, src/win/process.c).
         if (api.TerminateProcess(opened.handle, FORCED_EXIT_CODE) === 0) {

@@ -9,7 +9,7 @@ import { performance } from 'node:perf_hooks';
 import { promisify } from 'node:util';
 import { sleep } from './format.js';
 import { GROUP_POLL_MS } from './process-group.js';
-import { endWindowsProcess, inspectWindowsProcess, isCompleteFileTime, readWindowsTable } from './windows-identity.js';
+import { endWindowsProcess, inspectWindowsProcess, isCompleteFileTime, isWindowsPid, readWindowsTable, } from './windows-identity.js';
 const isWindows = process.platform === 'win32';
 // `lstart` is last because its value holds spaces ("Mon Dec  7 09:00:00 2026"); everything after the fourth column is
 // the start time, trimmed as `ps -o lstart= -p <pid>` prints it.
@@ -190,13 +190,15 @@ export const stateOf = (inspection, identity) => {
 };
 export const probeWith = (inspect) => (identity) => stateOf(inspect(identity.pid), identity);
 export const probeProcess = probeWith(inspectProcess);
-// The verdict from a table read earlier. A pid the table does not list is gone; a failed read proves nothing.
+// The verdict from a table read earlier. A pid the table does not list is gone; a failed read proves nothing, and so
+// does a number no Windows process id can be, as for an inspection. A listed row is judged as stateOf judges it, so a
+// row of another pid proves nothing either.
 export const processStateIn = (table, identity) => {
-    if (table === null) {
+    if (table === null || (isWindows && !isWindowsPid(identity.pid))) {
         return 'unverifiable';
     }
     const entry = table.get(identity.pid);
-    return entry === undefined ? 'gone' : presentState(entry, identity);
+    return entry === undefined ? 'gone' : stateOf({ kind: 'present', entry }, identity);
 };
 // The identity of a running process, or null when its token cannot be read completely (it has exited, or the read
 // failed).

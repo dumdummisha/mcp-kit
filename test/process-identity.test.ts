@@ -185,6 +185,30 @@ describe('[process-identity] stateOf - only two complete tokens decide a live pi
   })
 })
 
+describe('[process-identity] processStateIn - the guards of an inspection', () => {
+  it("should take no verdict from a row of another pid kept under the identity's pid", () => {
+    // Arrange
+    const table = new Map([[42, entryOf(43, TOKENS.complete)]])
+
+    // Act
+    const state = processStateIn(table, { pid: 42, start: TOKENS.complete })
+
+    // Assert
+    expect(state).toBe('unverifiable')
+  })
+
+  it.skipIf(!isWindows)('should take no verdict for a pid past what a Windows process id holds', () => {
+    // Arrange
+    const table = new Map([[1, entryOf(1, TOKENS.complete)]])
+
+    // Act
+    const state = processStateIn(table, { pid: 2 ** 32 + 1, start: TOKENS.complete })
+
+    // Assert
+    expect(state).toBe('unverifiable')
+  })
+})
+
 describe('[process-identity] endProcess - forced end of one verified process', () => {
   it('should end a live process and prove it, then find it gone', async () => {
     // Arrange
@@ -336,6 +360,25 @@ describe.skipIf(!isWindows)('[process-identity] Windows evidence', () => {
 
     // Assert
     expect({ outcome, waited }).toStrictEqual({ outcome: 'ended', waited: WAIT_OBJECT_0 })
+  })
+
+  it('should find gone an exited process its handle still holds, though its recorded token is not complete', async () => {
+    // Arrange - a handle of the test's own keeps the exited process object, so its pid still names it
+    const { child, identity } = await startSleeper()
+    const api = win32()
+    const handle = api.OpenProcess(SYNCHRONIZE, 0, identity.pid)
+    onTestFinished(() => {
+      api.CloseHandle(handle)
+    })
+    const exited = once(child, 'exit')
+    child.kill()
+    await exited
+
+    // Act
+    const outcome = await endProcess({ pid: identity.pid, start: TOKENS.overlong }, END_WAIT_MS)
+
+    // Assert
+    expect(outcome).toBe('gone')
   })
 
   it('should read no table from a walk that gives no first row', () => {
