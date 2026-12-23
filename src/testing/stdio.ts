@@ -61,7 +61,7 @@ export const startStdioServer = async (
   onCleanup: CleanupRegistrar
 ): Promise<IStdioServer> => {
   for (const name of PRIVATE_HOME_VARIABLES) {
-    if (Object.keys(env).some((key) => key === name)) {
+    if (Object.keys(env).some((key) => environmentKey(key) === environmentKey(name))) {
       throw new Error(`${name} is the helper's private folder; arrange files under the home it returns instead`)
     }
   }
@@ -155,7 +155,7 @@ const NEVER_ABORTED = new AbortController().signal
 // What the child gets of this process's environment: PATH, and on Windows PATHEXT, which the kit's program search reads.
 const baseEnvironment = (): Record<string, string | undefined> => ({
   PATH: environmentValue(process.env, 'PATH') ?? '',
-  ...(isWindows ? { PATHEXT: environmentValue({}, 'PATHEXT') } : {}),
+  ...(isWindows ? { PATHEXT: environmentValue(process.env, 'PATHEXT') } : {}),
 })
 
 // Splits stdout into lines as the SDK's stdio framing does (newline-delimited, a trailing carriage return dropped) and

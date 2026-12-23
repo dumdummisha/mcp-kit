@@ -270,7 +270,7 @@ export const buildPackage = async (root: string): Promise<void> => {
   const koffiFolders = isWindowsBuild ? [...nativeFolders] : []
 
   for (const folder of koffiFolders) {
-    if (folder === '') assertShipsNodeModules(packageJson.files, folder)
+    assertShipsNodeModules(packageJson.files, folder)
 
     if (folder === 'dist' && [...shipped.keys()].some((name) => isPackageImport(name, KIT_NATIVE_PACKAGE))) {
       throw new Error(`mcpKit.external ships ${KIT_NATIVE_PACKAGE} in dist/node_modules/, where the kit ships its own`)

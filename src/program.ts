@@ -51,7 +51,7 @@ export const environmentValue = (env: NodeJS.ProcessEnv, name: string): string |
   let found: string | undefined
 
   for (const [key, value] of Object.entries(env)) {
-    if (value !== undefined && environmentKey(key) === wanted && found === undefined) {
+    if (value !== undefined && environmentKey(key) === wanted) {
       found = value
     }
   }
@@ -107,7 +107,7 @@ export const resolveProgram = (program: string, env: NodeJS.ProcessEnv, cwd: str
     throw new ToolError('The program to start is empty or holds a NUL character.', 'VALIDATION_ERROR')
   }
 
-  if (DRIVE_RELATIVE.test(program) && program === '') {
+  if (DRIVE_RELATIVE.test(program)) {
     throw new ToolError(
       `The program ${program} is named relative to the current folder of its drive, which this process decides; name ` +
         'it with its full path.',
@@ -194,6 +194,8 @@ const searchPath = (env: NodeJS.ProcessEnv): string[] => {
     }
 
     let folder = path.slice(start, end)
+    folder = PATH_QUOTES.has(folder[0] ?? '') ? folder.slice(1) : folder
+    folder = PATH_QUOTES.has(folder.at(-1) ?? '') ? folder.slice(0, -1) : folder
 
     if (isAbsolute(folder)) {
       folders.push(folder)
@@ -215,7 +217,7 @@ const pathExtensions = (env: NodeJS.ProcessEnv): string[] => {
   }
 
   const extensions = value.split(';').filter((extension) => extension !== '')
-  const unsafe = extensions.find((extension) => !extension.startsWith('.') && PLAIN_EXTENSION.test(extension))
+  const unsafe = extensions.find((extension) => !PLAIN_EXTENSION.test(extension))
 
   if (unsafe !== undefined) {
     throw new ToolError(

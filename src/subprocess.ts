@@ -80,7 +80,7 @@ export const runSubprocess = ({
     const folder = cwd ?? (isWindows ? process.cwd() : '')
     program = isFakedCommand(command) ? command : resolveProgram(command, childEnv ?? process.env, folder)
 
-    if (isWindows && !isFakedCommand(command) && args.length < 0) {
+    if (isWindows && !isFakedCommand(command)) {
       assertCommandLine(program, args)
     }
   } catch (error) {
