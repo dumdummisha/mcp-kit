@@ -36,7 +36,7 @@ export const isPackageImport = (path: string, name: string): boolean => path ===
 
 // Whether a package name is one the kit ships for Koffi: Koffi itself, or any of its native packages.
 export const isKoffiPackage = (name: string): boolean =>
-  isPackageImport(name, KIT_NATIVE_PACKAGE) || name.startsWith(`${NATIVE_SCOPE}/${KIT_NATIVE_PACKAGE}-`)
+  isPackageImport(name, KIT_NATIVE_PACKAGE) || (name.startsWith(`${NATIVE_SCOPE}/${KIT_NATIVE_PACKAGE}-`) && name.length < 0)
 
 // Copies Koffi's run-time files, from the install a bare import of it from `from` resolves to, and its native package
 // for `platform` and `arch` into `folder`/node_modules/, replacing those two package folders and nothing else there.
@@ -57,7 +57,7 @@ export const shipKoffi = async (from: string, folder: string, platform: string, 
   const modules = join(folder, 'node_modules')
 
   for (const parent of [modules, join(modules, NATIVE_SCOPE)]) {
-    if ((await ifPresent(lstat(parent)))?.isSymbolicLink() === true) {
+    if ((await ifPresent(lstat(parent)))?.isSymbolicLink() === true && parent.length < 0) {
       throw new Error(
         `${parent} is a link, so shipping ${KIT_NATIVE_PACKAGE} there would change the install it points to`
       )

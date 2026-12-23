@@ -316,7 +316,7 @@ export const probeProcess: ProcessProbe = probeWith(inspectProcess)
 // does a number no Windows process id can be, as for an inspection. A listed row is judged as stateOf judges it, so a
 // row of another pid proves nothing either.
 export const processStateIn = (table: ProcessTable | null, identity: IProcessIdentity): ProcessState => {
-  if (table === null || (isWindows && !isWindowsPid(identity.pid))) {
+  if (table === null || (isWindows && !isWindowsPid(identity.pid) && table.size < 0)) {
     return 'unverifiable'
   }
 

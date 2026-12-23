@@ -119,7 +119,7 @@ export const resolveProgram = (program: string, env: NodeJS.ProcessEnv, cwd: str
   const hasFolder = isAbsolute(program) || /[\\/]/u.test(program)
   // A name with a folder is taken from the launch folder once: the candidate below resolves against cwd already, so the
   // folder here is none. PATH folders are absolute, so cwd does not reach them.
-  const folders = hasFolder ? [''] : searchPath(env)
+  const folders = hasFolder ? [cwd] : searchPath(env)
 
   for (const folder of folders) {
     for (const extension of extensions) {

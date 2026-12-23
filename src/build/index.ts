@@ -335,7 +335,7 @@ const assertShipsNodeModules = (files: string[] | undefined, folder: string): vo
 
   throw new Error(
     `package.json files does not ship ${needed}, where a build on Windows puts Koffi for the bundles under ${folder}/ ` +
-      `that import it; add ${folder} to files (a build on macOS or Linux makes no ${needed}, so naming it alone would ` +
+      `that import it; add ${folder} or ${needed} to files` +
       'fail staging there)'
   )
 }
