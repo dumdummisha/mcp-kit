@@ -1,7 +1,9 @@
 export { browserConsent } from './browser-consent.js';
 export { readJsonConfig } from './config-file.js';
+export { startDetached } from './detached.js';
 export { ERROR_CODES, errorMessage, hasErrorCode, PublicToolError, ToolError } from './errors.js';
 export { fillTemplate, formatBytes, shownPath, sleep } from './format.js';
+export { launchGated } from './gated-launch.js';
 export { exchangeGoogleCode, GOOGLE_AUTH_URL, GOOGLE_CALLBACK_PATH, GOOGLE_CLIENT_CONSOLE, GOOGLE_TOKEN_URL, googleAuthorizationUrl, GoogleClientSchema, googleOwnerClient, GoogleGrantSchema, readGoogleClientExport, refreshGoogleToken, signInWithGoogle, } from './google-oauth.js';
 export { fetchWithDeadline, readErrorJson, statusErrorCode } from './http.js';
 export { readImageMetadata } from './image-metadata.js';
@@ -15,6 +17,8 @@ export { CLAUDE_HOOKS_OFF_SETTINGS, CLAUDE_MEMORY_OFF_ENV, isClaudeModel, runMod
 export { ownerClient } from './owner-client.js';
 export { assertPrivateIfPresent, createPrivateFile, ensurePrivateDirectory, PRIVATE_DIRECTORY_MODE, PRIVATE_FILE_MODE, readPrivateFile, stateDirectory, UnsafePrivateFileError, writePrivateFile, } from './private-files.js';
 export { confirmGroupEnded, GROUP_POLL_MS, KILL_GRACE_MS, skipKillGrace, spawnGroup, terminateGroup, } from './process-group.js';
+export { describeProcess, endProcess, inspectProcess, ownProcessIdentity, probeProcess, probeWith, readProcessIdentity, readProcessTable, stateOf, } from './process-identity.js';
+export { environmentValue, HEADLESS_SPAWN, mergeEnvironment, resolveProgram } from './program.js';
 export { progressOf } from './progress.js';
 export { LineRedactor, PRIVATE_KEY_WITHHELD, REDACTED, redactError, redactText, SECRET_PATTERNS, } from './redaction.js';
 export { errorResult, fitted, MAX_LINE_BYTES, stamp, textResult } from './results.js';
@@ -28,3 +32,4 @@ export { runSubprocess, stderrDetail } from './subprocess.js';
 export { hasContent, removeTempPath, tempPath } from './temp-file.js';
 export { DEFAULT_VIDEO_PROMPT, MAX_FRAMES, MAX_FRAMES_PER_SECOND, MAX_VIDEO_DURATION_SECONDS, readVideo, readVideoBytes, } from './video-reader.js';
 export { clientName, VISION_DEFAULTS_DESCRIPTION, VISION_VARIANT, visionModel, } from './vision-model.js';
+export { commandLineLength, WINDOWS_COMMAND_LINE_LIMIT } from './windows-launch.js';

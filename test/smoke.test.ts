@@ -2,9 +2,21 @@
 // stdio. Run it with `pnpm test:smoke`.
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { cp, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, stat, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import {
+  copyFile,
+  cp,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  readlink,
+  realpath,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises'
+import { delimiter, join, resolve } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { STDIO_DEFAULT_MAX_BUFFER_SIZE } from '@modelcontextprotocol/server'
 import { beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest'
@@ -20,6 +32,11 @@ const FIXTURE = fileURLToPath(new URL('fixtures/package', import.meta.url))
 // Antigravity, the strictest measured client, sends SIGKILL about 300 ms after closing stdin (develop-mcp-servers,
 // clients.md), so every shutdown path finishes within that.
 const SHUTDOWN_BUDGET_MS = 300
+// Windows runs no shebang and delivers no signal to another process: Node's kill terminates it there.
+const isWindows = process.platform === 'win32'
+
+// A way a client ends the server: its name, the action, and whether the exit is timed against the budget.
+type ShutdownTrigger = [string, (server: IStdioServer) => void, boolean]
 
 // The fixture is built inside the kit's node_modules/.cache, so its imports resolve the kit's own dependencies.
 let root: string
@@ -73,10 +90,20 @@ const runCommand = async (
   input: string,
   env: Record<string, string> = {}
 ): Promise<{ code: number | null; stderr: string }> => {
-  const child = spawn(entry(), args, {
+  // On Windows the CLI runs through Node, as launch.json registers it.
+  const [command, commandArgs] = isWindows ? [process.execPath, [entry(), ...args]] : [entry(), args]
+
+  const child = spawn(command, commandArgs, {
     cwd: staged,
-    // The kit's state folder sits in the test's HOME, so no run reaches the account's own ~/.mcp-kit.
-    env: { ...env, HOME: home, MCP_KIT_STATE_DIR: join(home, '.mcp-kit'), PATH: process.env.PATH ?? '' },
+    // The kit's state folder sits in the test's home (USERPROFILE on Windows), so no run reaches the account's own
+    // ~/.mcp-kit.
+    env: {
+      ...env,
+      HOME: home,
+      USERPROFILE: home,
+      MCP_KIT_STATE_DIR: join(home, '.mcp-kit'),
+      PATH: process.env.PATH ?? '',
+    },
     stdio: ['pipe', 'ignore', 'pipe'],
   })
 
@@ -101,10 +128,45 @@ const runCommand = async (
   return { code, stderr }
 }
 
+// A stand-in for the platform's browser opener, first on PATH, that records in `opened` what the server passes it
+// instead of opening a browser; returns the variables the server needs to find it. macOS's open and the desktop's
+// xdg-open take the page's path: a #!/bin/sh program records it. Windows runs rundll32 with url.dll's handler and the
+// page's file URL: a copy of this Node named rundll32.exe records both through a preload that NODE_OPTIONS names, since
+// Node reads NODE_OPTIONS whatever its file is called; the preload acts only in the copy, not in the server's own Node.
+// Node puts the handler, its first argument, in argv[1] as a script path resolved against the folder it runs in.
+const recordingOpener = async (bin: string, opened: string): Promise<Record<string, string>> => {
+  const path = `${bin}${delimiter}${process.env.PATH ?? ''}`
+
+  if (!isWindows) {
+    const opener = `#!/bin/sh\nprintf '%s' "$1" > ${JSON.stringify(opened)}\n`
+    await writeFile(join(bin, process.platform === 'darwin' ? 'open' : 'xdg-open'), opener, { mode: 0o755 })
+
+    return { PATH: path }
+  }
+
+  const preload = join(bin, 'record-open.cjs')
+  const record = 'JSON.stringify({ cwd: process.cwd(), argv: process.argv.slice(1) })'
+
+  const script = [
+    "const { basename } = require('node:path')",
+    "if (basename(process.execPath).toLowerCase() === 'rundll32.exe') {",
+    `  require('node:fs').writeFileSync(${JSON.stringify(opened)}, ${record})`,
+    '  process.exit(0)',
+    '}',
+  ]
+
+  await copyFile(process.execPath, join(bin, 'rundll32.exe'))
+  await writeFile(preload, script.join('\n'))
+
+  // NODE_OPTIONS reads a double-quoted value with backslash escapes, which JSON's quoting matches.
+  return { PATH: path, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
+}
+
 describe('built package over stdio, from a staged copy of dist/, skills/, commands/ and hooks/', () => {
   it('should build an executable entry with its shebang first', async () => {
     expect((await readFile(entry(), 'utf8')).split('\n', 1)[0]).toBe('#!/usr/bin/env node')
-    expect((await stat(entry())).mode & 0o777).toBe(0o755)
+    // Windows keeps no execute bit, and Node reports a writable file there as 0o666.
+    expect((await stat(entry())).mode & 0o777).toBe(isWindows ? 0o666 : 0o755)
   })
 
   it('should describe how to launch the server, with the tools it lists under its declared environment', async () => {
@@ -238,10 +300,14 @@ describe('built package over stdio, from a staged copy of dist/, skills/, comman
     expect(await readdir(join(home, '.agents', 'skills'))).toStrictEqual(isTaken ? [] : ['fixture-guide'])
   })
 
-  it.for<[string, (server: IStdioServer) => void, boolean]>([
-    ['SIGINT', ({ child }) => child.kill('SIGINT'), true],
-    ['SIGTERM', ({ child }) => child.kill('SIGTERM'), true],
-    ['SIGHUP', ({ child }) => child.kill('SIGHUP'), true],
+  it.for<ShutdownTrigger>([
+    ...(isWindows
+      ? []
+      : [
+          ['SIGINT', ({ child }) => child.kill('SIGINT'), true] satisfies ShutdownTrigger,
+          ['SIGTERM', ({ child }) => child.kill('SIGTERM'), true] satisfies ShutdownTrigger,
+          ['SIGHUP', ({ child }) => child.kill('SIGHUP'), true] satisfies ShutdownTrigger,
+        ]),
     ['stdin EOF', ({ child }) => child.stdin.end(), true],
     [
       'a stdin line longer than the read buffer',
@@ -277,9 +343,15 @@ describe('built package over stdio, from a staged copy of dist/, skills/, comman
     await server.client.listTools()
     const pid = await recordedPid(pidFile, server.exited)
 
-    // Act
+    // Act - on Windows the server is stopped by closing its stdin, since a signal cannot reach it there
     const started = performance.now()
-    server.child.kill('SIGTERM')
+
+    if (isWindows) {
+      server.child.stdin.end()
+    } else {
+      server.child.kill('SIGTERM')
+    }
+
     const exit = await server.exited
     const elapsed = performance.now() - started
 
@@ -300,12 +372,10 @@ describe('built package over stdio, from a staged copy of dist/, skills/, comman
   })
 
   it('should name the login tool until the human signs in through the page, then use the key without a restart', async () => {
-    // Arrange - the platform opener first on PATH records the launch page it is given instead of opening a browser
+    // Arrange - the platform opener first on PATH records what it is given instead of opening a browser
     const bin = await mkdtemp(join(staged, 'bin-'))
     const opened = join(bin, 'opened')
-    const opener = `#!/bin/sh\nprintf '%s' "$1" > ${JSON.stringify(opened)}\n`
-    await writeFile(join(bin, process.platform === 'darwin' ? 'open' : 'xdg-open'), opener, { mode: 0o755 })
-    const { client } = await start({ PATH: `${bin}:${process.env.PATH ?? ''}` })
+    const { client } = await start(await recordingOpener(bin, opened))
     const before = await client.callTool({ name: 'fixture_key_length', arguments: {} })
 
     // Act
@@ -313,7 +383,10 @@ describe('built package over stdio, from a staged copy of dist/, skills/, comman
       attempt: { attemptId: string }
     }
 
-    await submitSecretPage(await readFile(await readFile(opened, 'utf8'), 'utf8'), 'key-1234')
+    const recorded = await readFile(opened, 'utf8')
+    const windowsOpen = isWindows ? (JSON.parse(recorded) as { cwd: string; argv: string[] }) : null
+    const page = windowsOpen === null ? recorded : fileURLToPath(windowsOpen.argv[1] ?? '')
+    await submitSecretPage(await readFile(page, 'utf8'), 'key-1234')
     const attemptId = login.attempt.attemptId
     let status = await client.callTool({ name: 'fixture_auth_status', arguments: { attemptId } })
 
@@ -350,5 +423,14 @@ describe('built package over stdio, from a staged copy of dist/, skills/, comman
     })
 
     expect(firstText(after)).toBe('{"length":8}')
+
+    // Windows: exactly two arguments, the shell's URL handler (which Node resolved against the folder the opener ran
+    // in) and the page as the file URL Node's own encoder gives for its path
+    if (windowsOpen !== null) {
+      expect(windowsOpen.argv).toStrictEqual([
+        resolve(windowsOpen.cwd, 'url.dll,FileProtocolHandler'),
+        pathToFileURL(page).href,
+      ])
+    }
   })
 })

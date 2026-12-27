@@ -44,6 +44,11 @@ const GUARD = [
 // A marker line is at most the longer marker; a longer line is no marker, so no more of it is kept.
 const MAX_MARKER_LENGTH = Math.max(OPENED.length, FAILED.length);
 export const runSignInCli = async (ctx, { command, args, env, label, approve, killGraceMs }) => {
+    // The guard is a POSIX shell script and the opener a #!/bin/sh program the CLI runs through BROWSER; Windows has
+    // neither, so a CLI sign-in is refused there before anything starts.
+    if (process.platform === 'win32') {
+        throw new PublicToolError(`${label} cannot sign in on Windows: CLI sign-ins run on macOS and Linux only.`, 'INTERNAL_ERROR');
+    }
     const opener = ctx.attemptFile('opener');
     // Python's webbrowser, which the AWS CLI uses, reads BROWSER as programs split on the path delimiter.
     if (opener.includes(delimiter)) {

@@ -1,7 +1,9 @@
 export { browserConsent, type IConsentCode, type IConsentOptions, type IConsentRequest } from './browser-consent.js'
 export { readJsonConfig } from './config-file.js'
+export { type IDetachedLaunch, type IDetachedProcess, startDetached } from './detached.js'
 export { ERROR_CODES, type ErrorCode, errorMessage, hasErrorCode, PublicToolError, ToolError } from './errors.js'
 export { fillTemplate, formatBytes, shownPath, sleep } from './format.js'
+export { type IGatedLaunch, type IGatedProcess, launchGated } from './gated-launch.js'
 export {
   exchangeGoogleCode,
   GOOGLE_AUTH_URL,
@@ -66,12 +68,33 @@ export {
   type IGroupLeader,
   type IGroupProcess,
   type IGroupSpawn,
+  type IOwnedChild,
   KILL_GRACE_MS,
   skipKillGrace,
   spawnGroup,
   type StopReason,
   terminateGroup,
 } from './process-group.js'
+export {
+  describeProcess,
+  type EndOutcome,
+  endProcess,
+  inspectProcess,
+  type IProcessEntry,
+  type IProcessIdentity,
+  ownProcessIdentity,
+  type ProcessInspection,
+  type ProcessInspector,
+  type ProcessProbe,
+  type ProcessState,
+  type ProcessTable,
+  probeProcess,
+  probeWith,
+  readProcessIdentity,
+  readProcessTable,
+  stateOf,
+} from './process-identity.js'
+export { environmentValue, HEADLESS_SPAWN, mergeEnvironment, resolveProgram } from './program.js'
 export { progressOf } from './progress.js'
 export {
   LineRedactor,
@@ -147,3 +170,4 @@ export {
   VISION_VARIANT,
   visionModel,
 } from './vision-model.js'
+export { commandLineLength, WINDOWS_COMMAND_LINE_LIMIT } from './windows-launch.js'

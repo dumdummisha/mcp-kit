@@ -1,11 +1,13 @@
 import childProcess, { type ExecFileException, type ExecFileOptionsWithStringEncoding } from 'node:child_process'
 import { request } from 'node:http'
+import { fileURLToPath } from 'node:url'
+import { isDeepStrictEqual } from 'node:util'
 import { runInThisContext } from 'node:vm'
 
 import { z } from 'zod'
 
 import { SEAL_SOURCE } from '../secret-page.js'
-import { BROWSER_COMMAND } from '../sign-in.js'
+import { BROWSER_COMMAND, browserArguments } from '../sign-in.js'
 import { installExecFileFake } from './exec-file-fakes.js'
 import { type CleanupRegistrar } from './in-memory.js'
 
@@ -26,7 +28,7 @@ let isInstalled = false
 
 // Answers the browser command until the cleanup, through the one execFile replacement the media fakes share. Every
 // other command goes to the real execFile, so the code under test keeps the programs it runs itself (the private files'
-// access list check, /bin/ls); a browser command with anything but one path throws, so no real browser opens while the
+// access list check, /bin/ls); a browser command with anything but one page throws, so no real browser opens while the
 // fake is in place.
 const replaceBrowserCommand = (onCleanup: CleanupRegistrar, standIn: BrowserStandIn): string[] => {
   if (isInstalled) {
@@ -51,9 +53,9 @@ const replaceBrowserCommand = (onCleanup: CleanupRegistrar, standIn: BrowserStan
     answers: (command) => command === BROWSER_COMMAND,
     run: (call, execFile) => {
       const [, args, options, callback] = call
-      const path = Array.isArray(args) && args.length === 1 ? (args[0] as unknown) : undefined
+      const path = pageOf(args)
 
-      if (typeof path !== 'string' || typeof callback !== 'function') {
+      if (path === undefined || typeof callback !== 'function') {
         throw refusal(call)
       }
 
@@ -66,6 +68,20 @@ const replaceBrowserCommand = (onCleanup: CleanupRegistrar, standIn: BrowserStan
   })
 
   return opened
+}
+
+// The page the browser command was given, when its arguments are exactly those browserArguments makes for one page: the
+// path itself, or on Windows the page's file URL after the handler's name.
+const pageOf = (args: unknown): string | undefined => {
+  const last: unknown = Array.isArray(args) ? args.at(-1) : undefined
+
+  if (typeof last !== 'string') {
+    return undefined
+  }
+
+  const path = process.platform === 'win32' && last.startsWith('file:') ? fileURLToPath(last) : last
+
+  return isDeepStrictEqual(browserArguments(path), args) ? path : undefined
 }
 
 // A browser command that opens and leaves the page waiting for the person: it records each launch page path it was

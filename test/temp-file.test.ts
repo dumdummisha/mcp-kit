@@ -1,6 +1,6 @@
 import { mkdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 
 import { describe, expect, it, onTestFinished } from 'vitest'
 
@@ -19,7 +19,7 @@ describe('[temp-file] temporary paths', () => {
       hasContent: false,
     })
 
-    expect(first).toMatch(/\/render-[0-9a-f-]{36}\.pdf$/u)
+    expect(basename(first)).toMatch(/^render-[0-9a-f-]{36}\.pdf$/u)
   })
 
   it('should tell an empty file from one with content, and remove a folder with what it holds', async () => {

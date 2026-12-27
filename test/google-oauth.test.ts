@@ -1,6 +1,6 @@
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, sep } from 'node:path'
 
 import { z } from 'zod'
 import { afterAll, afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
@@ -169,6 +169,7 @@ describe('[google-oauth] signInWithGoogle', () => {
 
     const [url, init] = fetched.mock.calls[0] ?? []
     const body = new URLSearchParams(String(init?.body))
+    const opened = (browser.opened[0] ?? '').split(sep)
 
     expect({ url, grant: body.get('grant_type'), code: body.get('code') }).toStrictEqual({
       url: GOOGLE_TOKEN_URL,
@@ -177,7 +178,8 @@ describe('[google-oauth] signInWithGoogle', () => {
     })
 
     expect(body.get('code_verifier')).toMatch(/^[\w-]{43}$/u)
-    expect(browser.opened[0]).toMatch(/\/attempts\/google\/launch-[\w-]+\.html$/u)
+    expect(opened.slice(-3, -1)).toStrictEqual(['attempts', 'google'])
+    expect(opened.at(-1)).toMatch(/^launch-[\w-]+\.html$/u)
   })
 
   it('should end as refused when Google answers access_denied with the attempt’s state', async () => {

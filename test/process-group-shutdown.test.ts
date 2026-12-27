@@ -37,7 +37,8 @@ const startDeafGroup = async (root: string, name: string): Promise<{ group: IGro
   return { group, pid: await recordedPid(pidFile, group.closed) }
 }
 
-describe('[process-group] skipKillGrace', () => {
+// Windows has no grace to skip: a stop terminates the Job at once, with no SIGTERM step before it.
+describe.skipIf(process.platform === 'win32')('[process-group] skipKillGrace', () => {
   it(
     'should send SIGKILL at once to a stop waiting out its grace, and with no grace to every later stop',
     async () => {

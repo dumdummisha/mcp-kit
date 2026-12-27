@@ -4,6 +4,7 @@ import { type IOwnerClient } from './owner-client.js';
 import { type IServerInfo } from './results.js';
 import { type StoredPhase } from './sign-in-store.js';
 export declare const BROWSER_COMMAND: string;
+export declare const browserArguments: (path: string) => string[];
 export declare const BROWSER_OPEN_TIMEOUT_MS = 180000;
 export declare const NO_TARGET: z.ZodObject<{}, z.core.$strip>;
 export type NoTarget = z.infer<typeof NO_TARGET>;

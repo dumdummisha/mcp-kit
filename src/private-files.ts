@@ -1,12 +1,13 @@
 import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { constants } from 'node:fs'
-import { link, lstat, mkdir, open, rename, unlink } from 'node:fs/promises'
+import { type FileHandle, link, lstat, mkdir, open, rename, unlink } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 
 import { errorMessage, hasErrorCode, ToolError } from './errors.js'
+import { renameReplacing } from './windows-files.js'
 
 export const PRIVATE_DIRECTORY_MODE = 0o700
 export const PRIVATE_FILE_MODE = 0o600
@@ -16,6 +17,11 @@ const SHARED_PERMISSIONS = 0o077
 
 // 8 random bytes name a temporary file no other writer picks by chance.
 const TEMPORARY_NAME_BYTES = 8
+
+// On Windows nothing reads a file's owner, permissions or access list: the kit does not guard there against other
+// accounts on the same PC; state stays under the user's profile folder, which Windows closes to other standard
+// accounts by default. The kind checks (a link or another kind of object in place of a private file) hold everywhere.
+const isWindows = process.platform === 'win32'
 
 // The object a refusal is about: the file itself, or the folder that holds it.
 export interface IRefusedObject {
@@ -85,7 +91,7 @@ export const writePrivateFile = async (
 
   try {
     const replaced = await unsafeExisting(path, options)
-    await step(`Replacing the file ${path}`, () => rename(temporary, path))
+    await step(`Replacing the file ${path}`, () => replaceByRename(temporary, path))
 
     return replaced
   } catch (error) {
@@ -232,16 +238,23 @@ const writeTemporary = (path: string, content: string, options: IPrivateFileOpti
     return temporary
   })
 
+// Renames `from` over `to`, as rename(2): on Windows with POSIX semantics, so a reader in another process holding the
+// replaced file open does not make the write fail (windows-files.ts).
+const replaceByRename = (from: string, to: string): Promise<void> =>
+  isWindows ? Promise.resolve().then(() => renameReplacing(from, to)) : rename(from, to)
+
 const readFileIn = async (path: string, options: IPrivateFileOptions): Promise<string | null> => {
   let handle
 
   try {
-    // O_NOFOLLOW refuses a symbolic link in place of the file; O_NONBLOCK keeps a FIFO from blocking the open, so it
-    // reaches the regular-file check below.
-    handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    handle = await openUnlinked(path, options)
   } catch (error) {
     if (hasErrorCode(error, 'ENOENT')) {
       return null
+    }
+
+    if (error instanceof UnsafePrivateFileError) {
+      throw error
     }
 
     if (hasErrorCode(error, 'ELOOP')) {
@@ -259,6 +272,21 @@ const readFileIn = async (path: string, options: IPrivateFileOptions): Promise<s
   } finally {
     await handle.close()
   }
+}
+
+// Opens the file for reading, refusing a symbolic link in place of it. POSIX: O_NOFOLLOW refuses the link at the open,
+// and O_NONBLOCK keeps a FIFO from blocking it, so it reaches the regular-file check. Windows has neither flag (Node
+// drops them silently), so the name is looked at first: Node reports a symbolic link and a junction alike as a link.
+const openUnlinked = async (path: string, options: IPrivateFileOptions): Promise<FileHandle> => {
+  if (!isWindows) {
+    return open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  }
+
+  if ((await lstat(path)).isSymbolicLink()) {
+    throw new UnsafePrivateFileError({ path, kind: 'file' }, 'is a symbolic link', options.recovery)
+  }
+
+  return open(path, 'r')
 }
 
 // What is unsafe about the file at `path`, judged without following or opening it, or null when it is missing or private.
@@ -300,17 +328,17 @@ const assertPrivate = (
   refused: IRefusedObject,
   recovery: IPrivateFileOptions['recovery']
 ): void => {
-  if (process.getuid === undefined) {
-    throw new Error('Private files need POSIX file ownership and permissions; Windows is not supported')
-  }
-
   const isExpectedKind = refused.kind === 'file' ? stats.isFile() : stats.isDirectory()
 
   if (!isExpectedKind) {
     throw new UnsafePrivateFileError(refused, `is not a regular ${refused.kind}`, recovery)
   }
 
-  if (stats.uid !== process.getuid()) {
+  if (isWindows) {
+    return
+  }
+
+  if (stats.uid !== process.getuid?.()) {
     throw new UnsafePrivateFileError(refused, 'belongs to another account', recovery)
   }
 
@@ -332,6 +360,10 @@ const assertNoAccessList = async (
   refused: IRefusedObject,
   { signal, recovery }: IPrivateFileOptions
 ): Promise<void> => {
+  if (isWindows) {
+    return
+  }
+
   const { path } = refused
   const isMac = process.platform === 'darwin'
   const listing = `Listing the access control list of ${path} with /bin/ls`

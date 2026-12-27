@@ -1,15 +1,20 @@
+import { join, sep } from 'node:path'
+
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { fillTemplate, formatBytes, shownPath, sleep } from '../src/format.js'
 
+// Built with the platform's separator, as the paths the kit shows are.
+const HOME = join(sep, 'Users', 'ada')
+
 describe('[format] shownPath', () => {
   it.for([
-    ['/Users/ada', '~'],
-    ['/Users/ada/.misha-example/api-key', '~/.misha-example/api-key'],
-    ['/Users/adam/file', '/Users/adam/file'],
-    ['/tmp/file', '/tmp/file'],
+    [HOME, '~'],
+    [join(HOME, '.misha-example', 'api-key'), join('~', '.misha-example', 'api-key')],
+    [join(sep, 'Users', 'adam', 'file'), join(sep, 'Users', 'adam', 'file')],
+    [join(sep, 'tmp', 'file'), join(sep, 'tmp', 'file')],
   ])('should show %s as %s', ([path, shown]) => {
-    expect(shownPath(path ?? '', '/Users/ada')).toBe(shown)
+    expect(shownPath(path ?? '', HOME)).toBe(shown)
   })
 })
 

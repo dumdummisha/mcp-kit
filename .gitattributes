@@ -1,2 +1,5 @@
+# Every text file is checked out with LF on every system, so the formatter check and the stale-output check of dist/
+# compare the same bytes on Windows (whose git defaults to CRLF checkouts) as on macOS and Linux.
+* text=auto eol=lf
 # Built output is committed so a git pin installs with no build step; diffs of it are not reviewed by hand.
 dist/** linguist-generated=true

@@ -1,4 +1,6 @@
 allowBuilds:
   esbuild: true
+  # Koffi's install script only picks a prebuilt binary, which its per-platform optional package already supplies.
+  koffi: false
 patchedDependencies:
   extended-markdown-adf-parser@2.4.0: patches/extended-markdown-adf-parser@2.4.0.patch

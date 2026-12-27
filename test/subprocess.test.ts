@@ -6,11 +6,16 @@ import { describe, expect, it, onTestFinished } from 'vitest'
 
 import { sleep } from '../src/format.js'
 import { runSubprocess, stderrDetail } from '../src/subprocess.js'
+import { WINDOWS_COMMAND_LINE_LIMIT } from '../src/windows-launch.js'
 import { isProcessRunning, killRecorded, recordedPid, writeDeafScript } from '../src/testing/process-fixture.js'
 
 // Far longer than any child here takes, so only the cases that wait on purpose meet a deadline.
 const LONG_TIMEOUT_MS = 30_000
 const MISSING_BINARY = 'mcp-kit-missing-binary-for-test'
+const isWindows = process.platform === 'win32'
+// On Windows the kit looks the program up on PATH itself before it starts it, and refuses one it does not find; on POSIX
+// the start fails with ENOENT.
+const NOT_FOUND_ON_PATH = `^tool cannot start\\. The program ${MISSING_BINARY} is not installed or not on PATH \\(searched \\d+ folders of PATH\\)\\.`
 // How often and how long a test polls for a killed child to be gone: the kill is sent before the promise settles, the
 // exit is noticed a moment later.
 const POLL_MS = 20
@@ -114,8 +119,14 @@ describe('[subprocess] runSubprocess', () => {
   })
 
   it.for([
-    ['the install hint', 'Install it with brew.', /^tool is not installed or not on PATH\. Install it with brew\.$/u],
-    ['the spawn error', undefined, /^Failed to spawn tool: /u],
+    [
+      'the install hint',
+      'Install it with brew.',
+      isWindows
+        ? new RegExp(`${NOT_FOUND_ON_PATH} Install it with brew\\.$`, 'u')
+        : /^tool is not installed or not on PATH\. Install it with brew\.$/u,
+    ],
+    ['the spawn error', undefined, isWindows ? new RegExp(`${NOT_FOUND_ON_PATH}$`, 'u') : /^Failed to spawn tool: /u],
   ] as const)('should name %s when the binary is missing', async ([, notFoundHint, message]) => {
     // Act
     const attempt = runSubprocess({
@@ -127,7 +138,7 @@ describe('[subprocess] runSubprocess', () => {
     })
 
     // Assert
-    await expect(attempt).rejects.toMatchObject({ code: 'INTERNAL_ERROR', message })
+    await expect(attempt).rejects.toMatchObject({ code: isWindows ? 'VALIDATION_ERROR' : 'INTERNAL_ERROR', message })
   })
 
   it.for([
@@ -150,6 +161,62 @@ describe('[subprocess] runSubprocess', () => {
 
     // Assert
     expect(spawns).toBe(starts)
+  })
+})
+
+// Windows starts a program with one command line: runSubprocess checks it as spawnGroup does, before anything starts.
+describe.skipIf(!isWindows)('[subprocess] runSubprocess on Windows', () => {
+  it('should refuse an argument holding a NUL with a validation error before it starts', async () => {
+    // Arrange
+    let spawns = 0
+
+    // Act
+    const attempt = runSubprocess({
+      command: process.execPath,
+      args: ['a\0b'],
+      timeoutMs: LONG_TIMEOUT_MS,
+      label: 'tool',
+      onSpawn: () => {
+        spawns += 1
+      },
+    })
+
+    // Assert
+    await expect(attempt).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+    expect(spawns).toBe(0)
+  })
+
+  it.for<[string, number]>([
+    ['exactly the Windows limit', 0],
+    ['one unit past the Windows limit', 1],
+  ])('should start a command line of %s only when it fits', async ([, past]) => {
+    // Arrange - the line is the program (quoted when it holds a space or a tab), a space, -e, a space, the code and the
+    // terminating NUL, counted here without the kit; the code is a comment that fills the rest, plus past
+    const program = /[ \t"]/u.test(process.execPath) ? `"${process.execPath}"` : process.execPath
+    const rest = WINDOWS_COMMAND_LINE_LIMIT - program.length - ' -e '.length - 1
+    const code = `//${'x'.repeat(rest - 2 + past)}`
+    let spawns = 0
+
+    // Act
+    const outcome = await runSubprocess({
+      command: process.execPath,
+      args: ['-e', code],
+      timeoutMs: LONG_TIMEOUT_MS,
+      label: 'tool',
+      onSpawn: () => {
+        spawns += 1
+      },
+    }).then(
+      () => 'ran',
+      (error: unknown) => error
+    )
+
+    // Assert
+    expect({ outcome, spawns }).toStrictEqual(
+      past === 0
+        ? { outcome: 'ran', spawns: 1 }
+        : { outcome: expect.objectContaining({ code: 'VALIDATION_ERROR' }) as unknown, spawns: 0 }
+    )
   })
 })
 

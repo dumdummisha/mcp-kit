@@ -12,6 +12,7 @@ export interface IRunSubprocessOptions {
     onStdout?: (chunk: string) => void;
     onSpawn?: () => void;
 }
+export declare const answerCommandsByFakes: (answers: (command: string) => boolean) => void;
 export interface ISubprocessResult {
     stdout: string;
     stderr: string;

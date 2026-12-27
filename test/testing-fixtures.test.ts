@@ -6,7 +6,7 @@ import { basename, dirname, join } from 'node:path'
 import { describe, expect, it, onTestFinished } from 'vitest'
 
 import { readPrivateFile, writePrivateFile } from '../src/private-files.js'
-import { BROWSER_COMMAND } from '../src/sign-in.js'
+import { BROWSER_COMMAND, browserArguments } from '../src/sign-in.js'
 import { runSubprocess } from '../src/subprocess.js'
 import { mockGoogleBrowser, mockOpeningBrowser } from '../src/testing/browsers.js'
 import { createCliStubs, SHORT_VIDEO_FFPROBE } from '../src/testing/media-cli-stubs.js'
@@ -29,15 +29,22 @@ const fixtureRoot = async (): Promise<string> => {
 }
 
 describe('[testing] admitExecutable', () => {
-  it('should run a fake binary once and throw when it exits with another status', async () => {
-    // Arrange
-    const path = join(await fixtureRoot(), 'fake')
-    await writeFile(path, '#!/bin/sh\nexit 3\n', { mode: 0o755 })
+  // The fake binary is a #!/bin/sh script, which Windows cannot run; Windows stand-ins are Node scripts run through
+  // process.execPath, which need no admitting.
+  it.skipIf(process.platform === 'win32')(
+    'should run a fake binary once and throw when it exits with another status',
+    async () => {
+      // Arrange
+      const path = join(await fixtureRoot(), 'fake')
+      await writeFile(path, '#!/bin/sh\nexit 3\n', { mode: 0o755 })
 
-    // Act + Assert
-    expect(() => admitExecutable(path, [], 3)).not.toThrow()
-    expect(() => admitExecutable(path, ['--dry'], 0)).toThrow(`${path} --dry exited with status 3 (signal null), not 0`)
-  })
+      // Act + Assert
+      expect(() => admitExecutable(path, [], 3)).not.toThrow()
+      expect(() => admitExecutable(path, ['--dry'], 0)).toThrow(
+        `${path} --dry exited with status 3 (signal null), not 0`
+      )
+    }
+  )
 })
 
 describe('[testing] process fixtures', () => {
@@ -181,6 +188,7 @@ describe('[testing] fakes of execFile', () => {
     async (order) => {
       // Arrange
       const path = join(await fixtureRoot(), 'state', 'token.json')
+      const page = join(await fixtureRoot(), 'launch.html')
       const installBrowser = (): { readonly opened: string[] } => mockOpeningBrowser(onTestFinished)
       const browser = order === 'browser first' ? installBrowser() : undefined
       const stubs = createCliStubs(onTestFinished)
@@ -190,7 +198,7 @@ describe('[testing] fakes of execFile', () => {
       // Act
       const browserRun = await runSubprocess({
         command: BROWSER_COMMAND,
-        args: ['https://example.com'],
+        args: browserArguments(page),
         timeoutMs: SUBPROCESS_TIMEOUT_MS,
         label: BROWSER_COMMAND,
       })
@@ -200,7 +208,7 @@ describe('[testing] fakes of execFile', () => {
 
       // Assert
       expect(browserRun.exitCode).toBe(0)
-      expect(opened).toStrictEqual(['https://example.com'])
+      expect(opened).toStrictEqual([page])
       expect(JSON.parse(probe.stdout)).toStrictEqual({ streams: [], format: { duration: '0.1' } })
       expect(await readPrivateFile(path, { signal: AbortSignal.timeout(SUBPROCESS_TIMEOUT_MS) })).toBe('secret')
     }
@@ -218,6 +226,7 @@ describe('[testing] fakes of execFile', () => {
         await Promise.all([...browserCleanups, ...stubCleanups].map((cleanup) => cleanup()))
       })
 
+      const page = join(await fixtureRoot(), 'launch.html')
       mockOpeningBrowser((cleanup) => browserCleanups.push(cleanup))
       const stubs = createCliStubs((cleanup) => stubCleanups.push(cleanup))
       stubs.install('ffprobe', SHORT_VIDEO_FFPROBE)
@@ -233,7 +242,7 @@ describe('[testing] fakes of execFile', () => {
           ? runSubprocess({ command: 'ffprobe', args: [], timeoutMs: FAKE_TIMEOUT_MS, label: 'ffprobe' })
           : runSubprocess({
               command: BROWSER_COMMAND,
-              args: ['https://example.com'],
+              args: browserArguments(page),
               timeoutMs: SUBPROCESS_TIMEOUT_MS,
               label: BROWSER_COMMAND,
             })
@@ -303,7 +312,7 @@ describe('[testing] fakes of execFile', () => {
     // Act
     const ran = await runSubprocess({
       command: BROWSER_COMMAND,
-      args: [page],
+      args: browserArguments(page),
       timeoutMs: SUBPROCESS_TIMEOUT_MS,
       label: 'browser',
     })

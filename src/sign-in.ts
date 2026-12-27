@@ -2,6 +2,7 @@ import { type FSWatcher } from 'node:fs'
 import { isDeepStrictEqual } from 'node:util'
 import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 import { z } from 'zod'
 
@@ -33,7 +34,26 @@ import { runSubprocess } from './subprocess.js'
 // fixed text for its phase and code, never another error's message, which can quote a pasted value or a provider's
 // reply. Identity and approval texts are public outputs of the package's own steps.
 
-export const BROWSER_COMMAND = process.platform === 'darwin' ? 'open' : 'xdg-open'
+// The program that opens a launch page in the person's default browser, and its arguments for a page's path. macOS's
+// open and the desktop's xdg-open take the path. Windows has no such program: rundll32 runs the shell's own URL handler,
+// url.dll's FileProtocolHandler, which opens the page's file URL with the default browser. The URL holds no space or
+// quote, so the handler gets it as given; rundll32 exits 0 whatever the handler does, and Windows shows its own dialog
+// when nothing opens the page.
+const browserCommand = (): string => {
+  switch (process.platform) {
+    case 'darwin':
+      return 'open'
+    case 'win32':
+      return 'rundll32'
+    default:
+      return 'xdg-open'
+  }
+}
+
+export const BROWSER_COMMAND = browserCommand()
+
+export const browserArguments = (path: string): string[] =>
+  process.platform === 'win32' ? ['url.dll,FileProtocolHandler', pathToFileURL(path).href] : [path]
 
 // How long opening the browser may take, for the kit's opener and a CLI's alike. The login call waits for it before it
 // returns, and the shortest tool-call limit measured among the clients is Antigravity's 180 s (develop-mcp-servers,
@@ -640,7 +660,7 @@ export const createSignIn = <TTarget, TCredential>({
 
         const { exitCode } = await runSubprocess({
           command: BROWSER_COMMAND,
-          args: [path],
+          args: browserArguments(path),
           timeoutMs: BROWSER_OPEN_TIMEOUT_MS,
           label: BROWSER_COMMAND,
           signal: controller.signal,
