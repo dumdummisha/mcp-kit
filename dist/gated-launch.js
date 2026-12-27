@@ -2,9 +2,9 @@
 // caller registers that identity (a session's writer) and only then lets the program open the session. An aborted
 // launch is never released, and its abort resolves only once the program is proven gone.
 //
-// POSIX: the program is exec'd by a /bin/sh gate that reads one line from stdin first; exec keeps the pid and the start
-// token, so the identity read of the gate is the program's own. Windows: the program is created suspended inside a Job
-// of its own and resumed on release.
+// POSIX: the program is exec'd by a /bin/sh gate that first reads one line from descriptor 3, a pipe only the kit
+// writes; exec keeps the pid and the start token, so the identity read of the gate is the program's own. Windows: the
+// program is created suspended inside a Job of its own and resumed on release.
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { errorMessage, ToolError } from './errors.js';

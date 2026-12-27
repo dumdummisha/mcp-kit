@@ -111,11 +111,11 @@ const endGroup = async (leader, killGraceMs) => {
     await confirmGroupEnded(leader, isGone, killGraceMs);
 };
 // SIGTERM, then SIGKILL for whatever is still in the group once the grace has passed, or at once after skipKillGrace.
-// Calls onGone once the group is
-// observed gone: a signal or an existence check found no process with that group id (ESRCH). The id is only a number:
-// from that observation on, it can name another group, so the caller must not signal it again. onGone runs
-// synchronously at the observation, before anything else does (a signal listener later in the same dispatch, the
-// host's exit), so a caller with other paths that signal the group retires them in it, not after this promise settles.
+// Calls onGone once the group is observed gone: a signal or an existence check found no process with that group id
+// (ESRCH). The id is only a number: from that observation on, it can name another group, so the caller must not signal
+// it again. onGone runs synchronously at the observation, before anything else does (a signal listener later in the
+// same dispatch, the host's exit), so a caller with other paths that signal the group retires them in it, not after
+// this promise settles.
 // Windows: pid names a tree this process started (spawnGroup, launchGated); its Job is terminated at once and onGone
 // runs once the Job holds no process, within the grace the tree was started with. A tree already being ended is joined:
 // onGone runs when that end proves the tree gone, at once when it already has. Any other pid is a ToolError: a pid
