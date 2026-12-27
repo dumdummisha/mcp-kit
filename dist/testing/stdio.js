@@ -1,19 +1,21 @@
 import { once } from 'node:events';
-import { cp, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { cp, mkdtemp, open, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { extname, join } from 'node:path';
+import { basename, extname, join, resolve } from 'node:path';
 import { Client } from '@modelcontextprotocol/client';
 import { deserializeMessage } from '@modelcontextprotocol/server';
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { z } from 'zod';
 import { STATE_FOLDER_VARIABLE, SYNC_VARIABLES } from '../client-files.js';
+import { hasErrorCode } from '../errors.js';
 import { isPackagePath, statIfPresent } from '../fs.js';
 import { KILL_GRACE_MS, spawnGroup } from '../process-group.js';
 import { environmentKey, environmentValue, EXECUTABLE_EXTENSIONS, mergeEnvironment, SHIM_EXTENSIONS, } from '../program.js';
 // How much of a stray stdout line an error quotes: one 80-column terminal line, so the message stays readable.
 const LINE_START_CHARS = 80;
-// Starts a built server over real stdio and connects an SDK client with 'auto' negotiation, which catches a missing
-// shebang or mode and startup errors; a line on stdout that is not a protocol message before the client connects
+// Starts a built server over real stdio and connects an SDK client with 'auto' negotiation, which catches startup errors
+// and, where the bin starts as an executable of its own, a missing shebang or mode; a line on stdout that is not a
+// protocol message before the client connects
 // rejects the start, and one after it rejects strayOutput. The child gets a private home, so it never reads or writes
 // the user's own state. A child that cannot be started rejects at once. The child runs as an owned process tree of the
 // kit (spawnGroup): the tree is ended when the child exits or at the teardown, whichever comes first; the teardown,
@@ -21,12 +23,14 @@ const LINE_START_CHARS = 80;
 // ending the tree ends its members only: a program the server starts through startDetached can outlive the tree and
 // still be using the home, so a test that has the server start one stops it by its identity (endProcess) before this
 // teardown runs, in a cleanup that runs first, and the home is removed only after it has stopped (on Windows such a
-// program stays in the tree's Job and ends with it). The server runs on this process's runtime wherever a shebang
-// would not reach that runtime. Windows runs no shebang, so there a bin that is not a .exe or .com runs through this
-// process's executable, as a client there runs it. On POSIX the shebang runs the bin, except on Electron (run as Node,
-// as a client on it runs its servers), whose executable no shebang names: there a bin other than that executable runs
-// through it too. On Electron the server also gets ELECTRON_RUN_AS_NODE=1, without which that executable starts as an
-// app rather than as Node.
+// program stays in the tree's Job and ends with it). Which bins run through this process's executable: Windows runs no
+// shebang, so there a bin that is not a .exe or .com runs through it, as a client there runs it, and a .cmd or .bat shim
+// is refused. On macOS and Linux every bin starts as an executable of its own, except on Electron (run as Node, as a
+// client on it runs its servers), whose executable no shebang names: there a Node script bin, a file whose #! line runs
+// node (isNodeScript), runs through that executable, so the server runs on this same Electron, and every other program
+// (a native one, the runtime itself under any path, a bare name found on PATH) starts as it does on plain Node. On
+// Electron the server also gets ELECTRON_RUN_AS_NODE=1, laid over the caller's environment, without which that
+// executable starts as an app rather than as Node.
 export const startStdioServer = async ({ executable, args = [], cwd, env = {} }, onCleanup) => {
     for (const name of PRIVATE_HOME_VARIABLES) {
         if (Object.keys(env).some((key) => environmentKey(key) === environmentKey(name))) {
@@ -55,17 +59,20 @@ export const startStdioServer = async ({ executable, args = [], cwd, env = {} },
     });
     home = await mkdtemp(join(tmpdir(), 'mcp-kit-home-'));
     const onElectron = isElectron();
-    const isScript = isWindows ? !EXECUTABLE_EXTENSIONS.has(extension) : onElectron && executable !== process.execPath;
+    const isScript = isWindows
+        ? !EXECUTABLE_EXTENSIONS.has(extension)
+        : onElectron && (await isNodeScript(executable, cwd));
     const privateHome = home;
     group = spawnGroup({
         program: isScript ? process.execPath : executable,
         args: isScript ? [executable, ...args] : args,
         cwd,
-        // The sync variables are dropped from the caller's in every spelling, and the private folders laid over last, so no
-        // spelling of them from the caller reaches the child.
-        env: mergeEnvironment(mergeEnvironment(baseEnvironment(onElectron), env, SYNC_VARIABLES), {
+        // The sync variables are dropped from the caller's in every spelling, and the private folders, with
+        // ELECTRON_RUN_AS_NODE=1 on Electron, laid over last, so no spelling of them from the caller reaches the child.
+        env: mergeEnvironment(mergeEnvironment(baseEnvironment(), env, SYNC_VARIABLES), {
             [STATE_FOLDER_VARIABLE]: join(privateHome, '.mcp-kit'),
             ...Object.fromEntries(PRIVATE_HOME_VARIABLES.map((name) => [name, privateHome])),
+            ...(onElectron ? { [RUN_AS_NODE_VARIABLE]: '1' } : {}),
         }),
         stdio: ['pipe', 'pipe', 'inherit'],
         timeoutMs: null,
@@ -104,12 +111,58 @@ const RUN_AS_NODE_VARIABLE = 'ELECTRON_RUN_AS_NODE';
 // Whether this process runs on Electron's executable, which reports its version beside Node's, run as Node or not. Test
 // seam: read at each start rather than once, so a test can make this process report an Electron version.
 const isElectron = () => process.versions.electron !== undefined;
-// What the child gets of this process's environment and runtime: PATH; on Windows PATHEXT, which the kit's program
-// search reads; and on Electron ELECTRON_RUN_AS_NODE=1, so its executable runs the bin as Node.
-const baseEnvironment = (onElectron) => ({
+// The most of a file's #! line a kernel reads: 256 bytes on Linux (BINPRM_BUF_SIZE, include/uapi/linux/binfmts.h, since
+// Linux 5.1) and 512 on macOS (IMG_SHSIZE, bsd/sys/imgact.h in XNU). A first line that does not end within it is not one
+// this reads as a Node script's.
+const SHEBANG_LINE_BYTES = 512;
+// The failures of reading a path that mean it is no file this process can read: the spawn then fails, or starts it, as it
+// would on plain Node.
+const UNREADABLE_CODES = ['ENOENT', 'EACCES', 'EISDIR'];
+// Whether the bin at `executable`, a path from `cwd`, is a Node script: a file whose #! line runs node, named directly
+// (`#!/usr/local/bin/node`) or through env (`#!/usr/bin/env node`, as the kit's build writes), with no argument of its
+// own. Running a #! line that passes node options through this executable would drop them, so it does not count. A bare
+// name is left to the system's search of PATH, as on plain Node, and so is a path this process cannot read.
+const isNodeScript = async (executable, cwd) => {
+    if (!executable.includes('/')) {
+        return false;
+    }
+    let start;
+    try {
+        start = await readStart(resolve(cwd, executable));
+    }
+    catch (error) {
+        if (UNREADABLE_CODES.some((code) => hasErrorCode(error, code))) {
+            return false;
+        }
+        throw error;
+    }
+    const end = start.indexOf('\n');
+    if (start.toString('latin1', 0, 2) !== '#!' || end === -1) {
+        return false;
+    }
+    // The words of the #! line, which a kernel separates with spaces and tabs.
+    const words = start
+        .toString('utf8', 2, end)
+        .split(/[ \t]+/u)
+        .filter((word) => word !== '');
+    const command = basename(words[0] ?? '') === 'env' ? words.slice(1) : words;
+    return command.length === 1 && basename(command[0] ?? '') === 'node';
+};
+// The first SHEBANG_LINE_BYTES of a file, or all of a shorter one.
+const readStart = async (path) => {
+    const file = await open(path, 'r');
+    try {
+        const { buffer, bytesRead } = await file.read(Buffer.alloc(SHEBANG_LINE_BYTES), 0, SHEBANG_LINE_BYTES, 0);
+        return buffer.subarray(0, bytesRead);
+    }
+    finally {
+        await file.close();
+    }
+};
+// What the child gets of this process's environment: PATH, and on Windows PATHEXT, which the kit's program search reads.
+const baseEnvironment = () => ({
     PATH: environmentValue(process.env, 'PATH') ?? '',
     ...(isWindows ? { PATHEXT: environmentValue(process.env, 'PATHEXT') } : {}),
-    ...(onElectron ? { [RUN_AS_NODE_VARIABLE]: '1' } : {}),
 });
 // Splits stdout into lines as the SDK's stdio framing does (newline-delimited, a trailing carriage return dropped) and
 // rejects at the first line that does not parse as a JSON-RPC message. Bytes left without a newline when stdout ends
