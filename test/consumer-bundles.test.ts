@@ -1,14 +1,13 @@
 // A consumer that bundles the kit gets the kit's Win32 layer, and the Koffi import it makes on Windows, only when it uses
-// a function that reaches a Win32 call. The consumers are bundled with Rollup (resolving packages as a Vite build does,
-// through node-resolve) and with esbuild (as the kit's own build bundles a server), from the kit's built dist/ as a
-// consumer installs it.
+// a function that reaches a Win32 call. The consumers are bundled with Rolldown (the bundler a Vite build runs) and with
+// esbuild (as the kit's own build bundles a server), each resolving the kit through its package.json, from the kit's
+// built dist/ as a consumer installs it.
 import { mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { nodeResolve } from '@rollup/plugin-node-resolve'
 import { build } from 'esbuild'
-import { rollup } from 'rollup'
+import { rolldown } from 'rolldown'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { z } from 'zod'
 
@@ -37,16 +36,16 @@ interface IBundled {
 
 type Bundler = (entry: string, folder: string) => Promise<IBundled>
 
-const bundleWithRollup: Bundler = async (entry) => {
-  const bundle = await rollup({
+const bundleWithRolldown: Bundler = async (entry) => {
+  const bundle = await rolldown({
     input: entry,
-    plugins: [nodeResolve()],
+    platform: 'node',
     external: (id) => KIT_DEPENDENCIES.some((name) => isPackageImport(id, name)),
     logLevel: 'silent',
   })
 
   onTestFinished(() => bundle.close())
-  const { output } = await bundle.generate({ format: 'es' })
+  const { output } = await bundle.generate({ format: 'esm' })
   const chunks = output.flatMap((item) => (item.type === 'chunk' ? [item] : []))
 
   return {
@@ -88,7 +87,7 @@ const bundleWithEsbuild: Bundler = async (entry, folder) => {
 }
 
 const BUNDLERS: [string, Bundler][] = [
-  ['Rollup', bundleWithRollup],
+  ['Rolldown', bundleWithRolldown],
   ['esbuild', bundleWithEsbuild],
 ]
 
@@ -129,7 +128,7 @@ const bundleConsumer = async (bundler: Bundler, entrySource: string): Promise<{ 
 
 describe('[package] Consumer bundles', () => {
   it.for(BUNDLERS)(
-    'should leave Koffi and the Win32 modules out of a %s bundle that imports only pure helpers from the root',
+    'should leave Koffi and the Win32 modules out of what %s bundles for a consumer of pure helpers from the root',
     async ([, bundler]) => {
       // Act
       const bundled = await bundleConsumer(bundler, consumerOf(['redactText', 'REDACTED', 'shownPath']))
@@ -143,7 +142,7 @@ describe('[package] Consumer bundles', () => {
     BUNDLERS.flatMap(([bundlerName, bundler]) =>
       PROCESS_FUNCTIONS.map((name): [string, string, Bundler] => [bundlerName, name, bundler])
     )
-  )('should keep Koffi and the Win32 bindings in a %s bundle that imports %s', async ([, name, bundler]) => {
+  )('should keep Koffi and the Win32 bindings in what %s bundles for a consumer of %s', async ([, name, bundler]) => {
     // Act
     const bundled = await bundleConsumer(bundler, consumerOf([name]))
 
