@@ -66,7 +66,7 @@ export interface IWindowsLaunch {
 
 // How a launched tree is watched: its exit is checked every pollMs, and ending it waits up to graceMs for its Job to be
 // empty (the caller's kill grace).
-export interface IWindowsTiming {
+interface IWindowsTiming {
   readonly pollMs: number
   readonly graceMs: number
 }
@@ -819,7 +819,7 @@ const createProcess = (
       throw spawnError(launch, api.GetLastError())
     }
 
-    return { hProcess: info.hProcess, hThread: info.hThread, dwProcessId: info.dwProcessId, dwThreadId: 0 }
+    return { hProcess: info.hProcess, hThread: info.hThread, dwProcessId: info.dwProcessId }
   } finally {
     if (list !== null) {
       api.DeleteProcThreadAttributeList(list)
@@ -921,7 +921,7 @@ export const quoteArgument = (argument: string): string => {
 // The environment block CreateProcessW takes with CREATE_UNICODE_ENVIRONMENT: NAME=value entries, each NUL-terminated,
 // sorted by name without regard to case, the block ended by one more NUL; libuv's required variables are added from this
 // process when the given environment lacks them, as Node's spawn adds them.
-export const environmentBlock = (env: NodeJS.ProcessEnv): Buffer => {
+const environmentBlock = (env: NodeJS.ProcessEnv): Buffer => {
   const entries = new Map<string, [string, string]>()
 
   for (const [name, value] of Object.entries(env)) {

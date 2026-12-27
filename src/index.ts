@@ -74,7 +74,6 @@ export {
   spawnGroup,
   type StopReason,
   terminateGroup,
-  within,
 } from './process-group.js'
 export {
   describeProcess,
@@ -91,7 +90,6 @@ export {
   type ProcessTable,
   probeProcess,
   probeWith,
-  processStateIn,
   readProcessIdentity,
   readProcessTable,
   stateOf,
@@ -129,7 +127,6 @@ export {
   type AuthErrorCode,
   BROWSER_COMMAND,
   AttemptTeardownError,
-  browserArguments,
   createSignIn,
   type IAttemptContext,
   type IAttemptView,

@@ -10,7 +10,7 @@ export interface IWindowsLaunch {
     readonly env: NodeJS.ProcessEnv;
     readonly stdio: readonly [StdioSlot, StdioSlot, StdioSlot];
 }
-export interface IWindowsTiming {
+interface IWindowsTiming {
     readonly pollMs: number;
     readonly graceMs: number;
 }
@@ -70,4 +70,4 @@ export declare const commandLineLength: (program: string, args: readonly string[
 export declare const assertCommandLine: (program: string, args: readonly string[]) => string;
 export declare const commandLineOf: (program: string, args: readonly string[]) => Buffer;
 export declare const quoteArgument: (argument: string) => string;
-export declare const environmentBlock: (env: NodeJS.ProcessEnv) => Buffer;
+export {};

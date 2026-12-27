@@ -39,7 +39,6 @@ export declare const inspectProcess: ProcessInspector;
 export declare const stateOf: (inspection: ProcessInspection, identity: IProcessIdentity) => ProcessState;
 export declare const probeWith: (inspect: ProcessInspector) => ProcessProbe;
 export declare const probeProcess: ProcessProbe;
-export declare const processStateIn: (table: ProcessTable | null, identity: IProcessIdentity) => ProcessState;
 export declare const describeProcess: (pid: number) => IProcessIdentity | null;
 export type IdentityReader = (pid: number, signal?: AbortSignal) => Promise<IProcessIdentity | null>;
 export declare const createIdentityReader: (run?: AsyncPsRunner, presence?: PidPresence) => IdentityReader;

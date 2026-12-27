@@ -14,7 +14,6 @@ import {
   endWindowsProcess,
   inspectWindowsProcess,
   isCompleteFileTime,
-  isWindowsPid,
   readWindowsTable,
 } from './windows-identity.js'
 
@@ -311,19 +310,6 @@ export const probeWith =
     stateOf(inspect(identity.pid), identity)
 
 export const probeProcess: ProcessProbe = probeWith(inspectProcess)
-
-// The verdict from a table read earlier. A pid the table does not list is gone; a failed read proves nothing, and so
-// does a number no Windows process id can be, as for an inspection. A listed row is judged as stateOf judges it, so a
-// row of another pid proves nothing either.
-export const processStateIn = (table: ProcessTable | null, identity: IProcessIdentity): ProcessState => {
-  if (table === null || (isWindows && !isWindowsPid(identity.pid))) {
-    return 'unverifiable'
-  }
-
-  const entry = table.get(identity.pid)
-
-  return entry === undefined ? 'gone' : stateOf({ kind: 'present', entry }, identity)
-}
 
 // The identity of a running process, or null when its token cannot be read completely (it has exited, or the read
 // failed).

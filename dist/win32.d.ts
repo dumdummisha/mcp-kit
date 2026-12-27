@@ -67,7 +67,6 @@ export interface IProcessInformation {
     hProcess: number;
     hThread: number;
     dwProcessId: number;
-    dwThreadId: number;
 }
 export interface IBasicInformation {
     InheritedFromUniqueProcessId: number;

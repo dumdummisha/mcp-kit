@@ -564,7 +564,7 @@ const createProcess = (api, launch, commandLine, environment, { job, slots, flag
         if (!isCreated || info.hProcess === undefined || info.hThread === undefined || info.dwProcessId === undefined) {
             throw spawnError(launch, api.GetLastError());
         }
-        return { hProcess: info.hProcess, hThread: info.hThread, dwProcessId: info.dwProcessId, dwThreadId: 0 };
+        return { hProcess: info.hProcess, hThread: info.hThread, dwProcessId: info.dwProcessId };
     }
     finally {
         if (list !== null) {
@@ -641,7 +641,7 @@ export const quoteArgument = (argument) => {
 // The environment block CreateProcessW takes with CREATE_UNICODE_ENVIRONMENT: NAME=value entries, each NUL-terminated,
 // sorted by name without regard to case, the block ended by one more NUL; libuv's required variables are added from this
 // process when the given environment lacks them, as Node's spawn adds them.
-export const environmentBlock = (env) => {
+const environmentBlock = (env) => {
     const entries = new Map();
     for (const [name, value] of Object.entries(env)) {
         if (value === undefined) {

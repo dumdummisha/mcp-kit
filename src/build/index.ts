@@ -14,8 +14,6 @@ import { isPackagePath, statIfPresent } from '../fs.js'
 import { KILL_GRACE_MS, within } from '../process-group.js'
 import { isKoffiPackage, isPackageImport, KIT_NATIVE_PACKAGE, shipKoffi } from './koffi.js'
 
-export { KIT_NATIVE_PACKAGE } from './koffi.js'
-
 // The entry every package's bin runs; dist/ holds it and nothing that needs node_modules.
 export const ENTRY_SOURCE = 'src/cli.ts'
 export const ENTRY_OUTPUT = 'dist/cli.js'

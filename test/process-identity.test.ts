@@ -20,9 +20,9 @@ import {
   ownProcessIdentity,
   parseProcessTable,
   type ProcessState,
+  type ProcessTable,
   probeProcess,
   probeWith,
-  processStateIn,
   readProcessIdentity,
   readProcessTable,
   stateOf,
@@ -135,8 +135,6 @@ describe('[process-identity] probeProcess - identity by pid and token', () => {
     expect(read).toStrictEqual(own)
     expect(table?.get(process.pid)).toMatchObject({ pid: process.pid, ppid: process.ppid, start: own.start })
     expect(inspection).toMatchObject({ kind: 'present', entry: { ppid: process.ppid, start: own.start } })
-    expect(processStateIn(table, own)).toBe('alive')
-    expect(processStateIn(null, own)).toBe('unverifiable')
   })
 })
 
@@ -182,30 +180,6 @@ describe('[process-identity] stateOf - only two complete tokens decide a live pi
 
     // Assert
     expect(state).toBe(expected)
-  })
-})
-
-describe('[process-identity] processStateIn - the guards of an inspection', () => {
-  it("should take no verdict from a row of another pid kept under the identity's pid", () => {
-    // Arrange
-    const table = new Map([[42, entryOf(43, TOKENS.complete)]])
-
-    // Act
-    const state = processStateIn(table, { pid: 42, start: TOKENS.complete })
-
-    // Assert
-    expect(state).toBe('unverifiable')
-  })
-
-  it.skipIf(!isWindows)('should take no verdict for a pid past what a Windows process id holds', () => {
-    // Arrange
-    const table = new Map([[1, entryOf(1, TOKENS.complete)]])
-
-    // Act
-    const state = processStateIn(table, { pid: 2 ** 32 + 1, start: TOKENS.complete })
-
-    // Assert
-    expect(state).toBe('unverifiable')
   })
 })
 
@@ -412,10 +386,7 @@ describe.skipIf(!isWindows)('[process-identity] Windows evidence', () => {
     const table = readProcessTable()
 
     // Assert
-    expect({ table, verdict: processStateIn(table, ownProcessIdentity()) }).toStrictEqual({
-      table: null,
-      verdict: 'unverifiable',
-    })
+    expect(table).toBeNull()
   })
 
   it("should give a row no parent when the parent cannot be read on the row's own handle", () => {
@@ -524,28 +495,24 @@ describe.skipIf(isWindows)('[process-identity] createProcessInspector - what cou
 
 // A table read is a complete enumeration or none: a dropped row would read as gone. POSIX only, where the table is `ps`
 // output; the Windows walk is checked below by injected failures.
-describe.skipIf(isWindows)('[process-identity] processStateIn - a table that is not complete proves nothing', () => {
-  const IDENTITY = { pid: 4242, start: 'Mon Dec  7 09:00:00 2026' }
-  const LINE = ` 4242     1  4242 S    ${IDENTITY.start}\n`
+describe.skipIf(isWindows)('[process-identity] parseProcessTable - a table that is not complete is none', () => {
+  const START = 'Mon Dec  7 09:00:00 2026'
+  const LINE = ` 4242     1  4242 S    ${START}\n`
+  const rowOf = (start: string | null): ProcessTable =>
+    new Map([[4242, { pid: 4242, ppid: 1, pgid: 4242, isZombie: false, start }]])
 
-  it.for<[string, string, IProcessIdentity, ProcessState]>([
-    ['a listed process', LINE, IDENTITY, 'alive'],
-    ['a pid the table does not list', LINE, { ...IDENTITY, pid: 5555 }, 'gone'],
-    [
-      'a pid missing beside a line that does not parse',
-      `${LINE}5555 garbage\n`,
-      { ...IDENTITY, pid: 5555 },
-      'unverifiable',
-    ],
-    ['an output with no row at all', '\n', IDENTITY, 'unverifiable'],
-    ['a listed process with a placeholder start', ' 4242     1  4242 S    -\n', IDENTITY, 'unverifiable'],
-    ['a listed process with a truncated start', LINE.replace(':00 2026', ''), IDENTITY, 'unverifiable'],
-  ])('should judge %s', ([, output, identity, expected]) => {
+  it.for<[string, string, ProcessTable | null]>([
+    ['a listed process', LINE, rowOf(START)],
+    ['a line that does not parse beside a listed one', `${LINE}5555 garbage\n`, null],
+    ['an output with no row at all', '\n', null],
+    ['a listed process with a placeholder start', ' 4242     1  4242 S    -\n', rowOf(null)],
+    ['a listed process with a truncated start', LINE.replace(':00 2026', ''), rowOf(null)],
+  ])('should read %s', ([, output, expected]) => {
     // Act
-    const state = processStateIn(parseProcessTable(output), identity)
+    const table = parseProcessTable(output)
 
     // Assert
-    expect(state).toBe(expected)
+    expect(table).toStrictEqual(expected)
   })
 })
 
