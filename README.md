@@ -27,6 +27,8 @@ allowBuilds:
   koffi: false
 ```
 
+The kit tells a consumer's bundler which of its modules may be left out: `sideEffects` in [`package.json`](package.json) lists the one file that must run whatever is imported from it, the build's bin. A bundler that honours the list, as esbuild and Rolldown do, leaves out every module of the kit whose exports the bundle does not use. So a bundle that imports only helpers such as `redactText` and `shownPath` holds no Win32 module and no import of Koffi. A bundle that references an export whose module needs the Win32 calls, `spawnGroup` or `runCli` for example, holds both, whether or not that code ever runs. [`mcp-kit-build`](#dumdummishamcp-kitbuild-and-mcp-kit-build) keeps Koffi an import of such a bundle and ships it beside the bundle on Windows.
+
 The peer version ranges are in [`package.json`](package.json).
 
 `./adf` needs `extended-markdown-adf-parser`, an optional peer pinned to one exact version, with a fix the kit ships in [`patches/`](patches). pnpm applies only the installing project's patches, so a server that imports `./adf`:
@@ -476,6 +478,8 @@ pnpm build
 `pnpm test:smoke` builds a fixture package (a server with a skill and a command, an extra entry in `hooks/` declared as a hook, and its launch descriptor) and drives a staged copy of it over stdio.
 
 `dist/` is committed so that any commit installs by git pin. After changing `src/`, run `pnpm build` and commit `dist/` with the change. The build empties `dist/` first, and CI (`.github/workflows/ci.yml`) rebuilds and fails when the result differs from what is committed, a leftover file included. CI also makes a package from the template with the kit pinned at the pushed commit, on the oldest Node the kit declares, and runs that package's own checks; and it runs the private-file tests on macOS, because the access control list check reads macOS `ls -le` output.
+
+`sideEffects` in `package.json` lists the built files that must run whatever is imported from them, which is `dist/build/cli.js` alone. A module that has to act when it loads (register a handler, change a global, start work) goes into the list by its path under `dist/`; otherwise a bundler drops it from every consumer that uses none of its exports. A module that only prepares its own exports when it loads stays out of the list, as `src/win32.ts` does with its import of Koffi. `test/side-effects.test.ts` bundles consumers of the built `dist/` with esbuild and Rolldown, and fails when a consumer of pure helpers gets a Win32 module or an import of Koffi.
 
 ## Release
 
