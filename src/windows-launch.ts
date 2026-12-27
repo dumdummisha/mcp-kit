@@ -736,11 +736,12 @@ interface ICreation {
   readonly flags: number
 }
 
-// Creates the program; a start Windows refuses is Node's kind of spawn error. The handles it inherits are made inheritable here and closed again before this returns,
-// in one synchronous stretch: no other JavaScript of this process runs meanwhile, so no spawn of its can inherit them
-// (Node's own spawn passes every inheritable handle). A spawn from another thread of this process can; the contract
-// states that limit. The attribute list and the arrays it points to are Koffi's own memory, which Windows reads until
-// the list is deleted and no garbage collection moves or frees; each is freed after the list is deleted.
+// Creates the program; a start Windows refuses is Node's kind of spawn error. The handles it inherits are made
+// inheritable here and closed again before this returns, in one synchronous stretch: no other JavaScript of this
+// process runs meanwhile, so no spawn of its can inherit them (Node's own spawn passes every inheritable handle). A
+// spawn from another thread of this process can inherit them; the kit spawns from one thread only. The attribute list
+// and the arrays it points to are Koffi's own memory, which Windows reads until the list is deleted and no garbage
+// collection moves or frees; each is freed after the list is deleted.
 const createProcess = (
   api: IWin32,
   launch: Pick<IWindowsLaunch, 'program' | 'args' | 'cwd'>,

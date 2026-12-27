@@ -282,7 +282,7 @@ export const inspectProcess: ProcessInspector = isWindows ? inspectWindows : cre
 
 // The verdict on a present process with the identity's pid: an exited one is gone; otherwise only two complete tokens
 // decide, the same one alive and another one a reused pid. A token that could not be read, or one that is not complete
-// on either side (written by an older reader, or in another locale), proves neither, so the live pid stays unverifiable
+// on either side (written by another reader, or in another locale), proves neither, so the live pid stays unverifiable
 // and keeps whatever it holds.
 const presentState = (entry: IProcessEntry, identity: IProcessIdentity): ProcessState => {
   if (entry.isZombie) {

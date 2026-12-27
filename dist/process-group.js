@@ -8,9 +8,9 @@ import { HEADLESS_SPAWN, launchEnvironment, resolveProgram } from './program.js'
 import { launchWindows, ownedTree, WindowsChild } from './windows-launch.js';
 const logger = new Logger('ProcessGroup');
 const isWindows = process.platform === 'win32';
-// How long a process group gets after SIGTERM before SIGKILL. Carried over unchanged from the code this was extracted
-// from, where check runs and database tunnels use it; no measurement is recorded behind it. skipKillGrace ends it once
-// the server shuts down.
+// How long a process group gets after SIGTERM before SIGKILL; on Windows, how long ending a tree waits for its Job to
+// empty. Carried over unchanged from the code this was extracted from, where check runs and database tunnels use it; no
+// measurement is recorded behind it. skipKillGrace ends it once the server shuts down.
 export const KILL_GRACE_MS = 2_000;
 // How often a terminating process group is checked for members still alive. Carried over unchanged from the code this
 // was extracted from: it bounds how late an ended group is noticed, and no measurement is recorded behind it.

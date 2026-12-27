@@ -89,8 +89,8 @@ export const mergeEnvironment = (
 export const launchEnvironment = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv =>
   isWindows ? mergeEnvironment(env, {}) : env
 
-// The program a spawn in the folder `cwd` should start. POSIX: `program` unchanged, found by the system's own search as
-// today (a name with a slash is taken relative to the child's folder). Windows: the absolute path of a real executable,
+// The program a spawn in the folder `cwd` should start. POSIX: `program` unchanged, found by the system's own search (a
+// name with a slash is taken relative to the child's folder). Windows: the absolute path of a real executable,
 // found the way a user expects from a command line but never through the current folder: a name with a folder in it is
 // taken relative to `cwd` and checked itself; a bare name is looked for in each absolute PATH folder in order (PATH read
 // as libuv's own search reads it, quotes included), each with the PATHEXT extensions in order when it has none. The first

@@ -1,6 +1,6 @@
 // The Win32 calls the kit makes, through Koffi. Koffi is imported with this module on Windows only, so macOS and Linux
 // never load it, and a missing or broken native file fails a server at its start on Windows, not at its first Win32
-// call. The import is a plain dynamic import a bundler can see and keep external (mcp-kit-build ships Koffi beside
+// call. The import is a plain dynamic import a bundler can see and keep external (a build on Windows ships Koffi beside
 // the bundle). The calls are declared on first use. Handles are carried as plain numbers (intptr_t): kernel handle
 // values are small, and the pseudo-handle of the current process is -1. Every type is anonymous: Koffi keeps named
 // types for the life of the process, and a second copy of this module (another test file in the same worker) would

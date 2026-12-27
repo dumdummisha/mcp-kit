@@ -1,7 +1,7 @@
-// Starting a program meant to outlive the process that starts it, such as a run host or a workflow engine: it belongs
-// to no tree the starter owns. POSIX: today's detached spawn (a process group of its own, unreferenced). Windows: it
-// leaves the starter's Jobs as far as they allow breakaway, the kit's own included; a Job above them that allows none
-// keeps it (windows-launch.ts, launchDetachedWindows).
+// Starting a program meant to outlive the process that starts it, such as a background service: it belongs to no tree
+// the starter owns. POSIX: Node's detached spawn (a process group of its own, unreferenced). Windows: it leaves the
+// starter's Jobs as far as they allow breakaway, the kit's own included; a Job above them that allows none keeps it
+// (windows-launch.ts, launchDetachedWindows).
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { type Writable } from 'node:stream'
