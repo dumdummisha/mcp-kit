@@ -1,12 +1,12 @@
 // The Win32 calls the kit makes, through Koffi. Koffi is imported with this module on Windows only, so macOS and Linux
 // never load it, and a missing or broken native file fails a server at its start on Windows, not at its first Win32
 // call. The import is a plain dynamic import a bundler can see and keep external (a build on Windows ships Koffi beside
-// the bundle). That import is the one effect any of the kit's library modules has when it is loaded, and package.json's
-// sideEffects lists no library module, so a bundler leaves this module, and Koffi, out of a bundle that calls none of
-// the functions using it. The calls are declared on first use. Handles are carried as plain numbers (intptr_t): kernel handle
-// values are small, and the pseudo-handle of the current process is -1. Every type is anonymous: Koffi keeps named
-// types for the life of the process, and a second copy of this module (another test file in the same worker) would
-// collide with the first one's names.
+// the bundle). package.json's sideEffects lists no library module, since none does anything on load that its own
+// exports do not need (this import serves only the bindings below), so a bundler leaves this module, and Koffi, out of
+// a bundle whose imports do not reach it. The calls are declared on first use. Handles are carried as plain numbers
+// (intptr_t): kernel handle values are small, and the pseudo-handle of the current process is -1. Every type is
+// anonymous: Koffi keeps named types for the life of the process, and a second copy of this module (another test file
+// in the same worker) would collide with the first one's names.
 import { getSystemErrorName } from 'node:util'
 
 type KoffiModule = typeof import('koffi')

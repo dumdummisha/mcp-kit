@@ -29,7 +29,7 @@ allowBuilds:
 
 The peer version ranges are in [`package.json`](package.json).
 
-A consumer that bundles the kit with esbuild or Rolldown gets only the modules it uses: `sideEffects` in the kit's `package.json` says that no library module does anything on load that its own exports do not need. So a bundle that calls no function using the Win32 layer, such as one that imports only `redactText` and `shownPath`, holds neither that layer nor an import of Koffi.
+A consumer that bundles the kit with esbuild or Rolldown gets only the kit's modules its imports reach: `sideEffects` in the kit's `package.json` says that no library module does anything on load that its own exports do not need, so the bundler leaves out every module nothing reaches. A bundle of a consumer that imports only `redactText` and `shownPath`, for example, holds neither the Win32 layer nor an import of Koffi. This works module by module: importing from a module that leads to the Win32 layer, such as `spawnGroup` or even the pure `stateOf`, can keep that layer and the Koffi import in the bundle.
 
 `./adf` needs `extended-markdown-adf-parser`, an optional peer pinned to one exact version, with a fix the kit ships in [`patches/`](patches). pnpm applies only the installing project's patches, so a server that imports `./adf`:
 
@@ -477,7 +477,7 @@ pnpm build
 
 `pnpm test:smoke` builds a fixture package (a server with a skill and a command, an extra entry in `hooks/` declared as a hook, and its launch descriptor) and drives a staged copy of it over stdio.
 
-Bundlers drop a library module none of whose exports a consumer uses, because `sideEffects` in `package.json` lists only the build's bin. So whatever a library module does on load serves its own exports alone, as the Koffi import in `src/win32.ts` does; a module that must act on load even when nothing uses its exports goes into that list.
+Bundlers leave out a library module that nothing a consumer imports reaches, because `sideEffects` in `package.json` lists only the build's bin. So whatever a library module does on load serves its own exports alone, as the Koffi import in `src/win32.ts` does; a module that must act on load even when nothing reaches it goes into that list.
 
 `dist/` is committed so that any commit installs by git pin. After changing `src/`, run `pnpm build` and commit `dist/` with the change. The build empties `dist/` first, and CI (`.github/workflows/ci.yml`) rebuilds and fails when the result differs from what is committed, a leftover file included. CI also makes a package from the template with the kit pinned at the pushed commit, on the oldest Node the kit declares, and runs that package's own checks; and it runs the private-file tests on macOS, because the access control list check reads macOS `ls -le` output.
 
