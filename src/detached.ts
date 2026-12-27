@@ -1,7 +1,7 @@
 // Starting a program meant to outlive the process that starts it, such as a background service: it belongs to no tree
 // the starter owns. POSIX: Node's detached spawn (a process group of its own, unreferenced). Windows: it leaves the
-// starter's Jobs as far as they allow breakaway, the kit's own included; a Job above them that allows none keeps it
-// (windows-launch.ts, launchDetachedWindows).
+// starter's Jobs as far as they allow breakaway; a Job that allows none keeps it, the kit's own included, so a program
+// started from inside a tree the kit owns ends with that tree (windows-launch.ts, launchDetachedWindows).
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { type Writable } from 'node:stream'
@@ -29,8 +29,8 @@ export interface IDetachedProcess {
   // The program's stdin when it is a pipe, else null.
   readonly stdin: Writable | null
   // Windows: whether the program was in some Job when the start looked, just after creating it, for the caller to log.
-  // An observation at that moment, not its cause: a Job above that allowed no breakaway keeps it in one, and so would a
-  // Job the running program had joined by then. POSIX has no Jobs: false.
+  // An observation at that moment, not its cause: a Job that allowed no breakaway keeps it in one (the Job of a tree the
+  // kit owns among them), and so would a Job the running program had joined by then. POSIX has no Jobs: false.
   readonly isInJob: boolean
 }
 

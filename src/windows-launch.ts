@@ -1,11 +1,13 @@
 // Starting a program on Windows with its whole tree owned from its first instruction: CreateProcessW creates it
 // suspended, directly inside a new Job Object (PROC_THREAD_ATTRIBUTE_JOB_LIST), inheriting only its own stdio handles
 // (PROC_THREAD_ATTRIBUTE_HANDLE_LIST), with a hidden console its descendants share (CREATE_NO_WINDOW). The Job ends
-// every member when its last handle closes (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE). It allows explicit breakaway only
-// (JOB_OBJECT_LIMIT_BREAKAWAY_OK, never the silent kind): a descendant leaves it only by asking to when it is created
-// (CREATE_BREAKAWAY_FROM_JOB, as startDetached does), as a POSIX process leaves its group with setsid; every other
-// descendant starts inside it and none outlives this process. The caller resumes the program at once (an owned tree)
-// or after it has registered the identity (a gated launch).
+// every member when its last handle closes (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) and allows no breakaway, explicit or
+// silent, so every process a member creates starts inside it and stays there (Microsoft, "Job Objects"): none outlives
+// this process, and a Job that holds no process means the whole tree has stopped. A process a service creates for a
+// member (WMI's Win32_Process.Create) was never in the Job. Breakaway stays off because a POSIX-emulation runtime
+// (Cygwin, MSYS2, Git for Windows' bash) asks to leave (CREATE_BREAKAWAY_FROM_JOB) for every program it starts whenever
+// the Job it runs in allows that, so such a Job would lose everything the shell starts. The caller resumes the program
+// at once (an owned tree) or after it has registered the identity (a gated launch).
 //
 // Streams: each piped slot is a pair from the runtime's own libuv (uv_pipe, exported by the running executable): the
 // host end overlapped and wrapped in a net.Socket, the child end blocking, duplicated as the one inheritable handle of
@@ -515,15 +517,15 @@ export const launchWindows = (launch: IWindowsLaunch, timing: IWindowsTiming): W
   }
 }
 
-// Starts a program meant to outlive this process: created running and hidden, in no Job of the kit's, inheriting only
-// its stdio handles, and asking to leave the Jobs this process is in (CREATE_BREAKAWAY_FROM_JOB) whenever the Job it sits
-// in directly allows that, or it is in none. Windows then takes the program out of that Job and out of each Job above it
-// that allows breakaway, up to the first that does not (Microsoft, "Nested Jobs"). A Job that allows no breakaway (an
-// environment's, such as a CI runner's; the kit's own allow it) keeps the program: that is the environment's policy,
-// and the start goes ahead; isInJob says whether the program was in some Job when the start looked, just after
-// creating it. The identity is read from the process handle the create returned, which pins the pid, before that
-// handle closes; this process keeps no handle to the program. A start that fails after the program was created ends it
-// once, through that handle, and says whether its end was proven within graceMs.
+// Starts a program meant to outlive this process: created running and hidden, in no new Job, inheriting only its stdio
+// handles, and asking to leave the Jobs this process is in (CREATE_BREAKAWAY_FROM_JOB) whenever the Job it sits in
+// directly allows that, or it is in none. Windows then takes the program out of that Job and out of each Job above it
+// that allows breakaway, up to the first that does not (Microsoft, "Nested Jobs"). A Job that allows no breakaway keeps
+// the program: an environment's, such as a CI runner's, and the kit's own, so a start made from inside a tree the kit
+// owns ends with that tree. The start goes ahead either way; isInJob says whether the program was in some Job when the
+// start looked, just after creating it. The identity is read from the process handle the create returned, which pins
+// the pid, before that handle closes; this process keeps no handle to the program. A start that fails after the program
+// was created ends it once, through that handle, and says whether its end was proven within graceMs.
 export const launchDetachedWindows = (
   launch: IWindowsLaunch,
   graceMs: number
@@ -703,6 +705,8 @@ const creationTime = (api: IWin32, process: number): string => {
   return fileTimeText({ dwLowDateTime: creation.dwLowDateTime ?? 0, dwHighDateTime: creation.dwHighDateTime ?? 0 })
 }
 
+// A Job that ends its members once its last handle closes and sets no breakaway limit, so nothing a member starts can
+// leave it (see the top of this file).
 const createJob = (api: IWin32): number => {
   const job = api.CreateJobObjectW(null, null)
 
@@ -714,7 +718,7 @@ const createJob = (api: IWin32): number => {
     api.SetInformationJobObject(
       job,
       JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
-      { BasicLimitInformation: { LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK } },
+      { BasicLimitInformation: { LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE } },
       api.sizes.extendedLimit
     ) !== 0
 

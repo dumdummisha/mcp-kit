@@ -1,6 +1,6 @@
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { closeSync, openSync, readFileSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, openSync, readFileSync, writeFileSync } from 'node:fs'
 import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -12,7 +12,7 @@ import { promiseHooks } from 'node:v8'
 import { build } from 'esbuild'
 import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 
-import { errorMessage } from '../src/errors.js'
+import { errorMessage, hasErrorCode } from '../src/errors.js'
 import { sleep } from '../src/format.js'
 import { launchGated } from '../src/gated-launch.js'
 import {
@@ -26,7 +26,13 @@ import {
   terminateGroup,
   within,
 } from '../src/process-group.js'
-import { endProcess, inspectProcess, type IProcessIdentity, probeProcess } from '../src/process-identity.js'
+import {
+  describeProcess,
+  endProcess,
+  inspectProcess,
+  type IProcessIdentity,
+  probeProcess,
+} from '../src/process-identity.js'
 import {
   isProcessRunning,
   killRecorded,
@@ -543,6 +549,31 @@ const answerOf = async (child: { stdout: Readable } & NodeJS.EventEmitter): Prom
 // its thread).
 const LEAK_LAUNCHES = 10
 
+// Git for Windows' bash, found through the install git runs from: `git --exec-path` names <install>/<platform>/libexec/
+// git-core, whose install holds bin/bash.exe. Never a bash found on PATH, which can be WSL's launcher. Null when no git
+// runs or that install has no bin/bash.exe, as when Git for Windows is not installed.
+const gitForWindowsBash = (): string | null => {
+  let gitCore: string
+
+  try {
+    gitCore = execFileSync('git', ['--exec-path'], { encoding: 'utf8', windowsHide: true }).trim()
+  } catch (error) {
+    if (hasErrorCode(error, 'ENOENT')) {
+      return null
+    }
+
+    throw error
+  }
+
+  const bash = join(gitCore, '..', '..', '..', 'bin', 'bash.exe')
+
+  return existsSync(bash) ? bash : null
+}
+
+// A Windows path as one word of a bash script: with forward slashes, which Git for Windows' bash takes as they are, and
+// quoted.
+const bashWord = (path: string): string => `'${path.replaceAll('\\', '/').replaceAll("'", "'\\''")}'`
+
 describe.skipIf(!isWindows)('[process-group] Windows trees', () => {
   let kitChild = ''
   let kitChildFolder = ''
@@ -640,6 +671,51 @@ describe.skipIf(!isWindows)('[process-group] Windows trees', () => {
     expect({ exit, isChildRunning: isProcessRunning(child) }).toStrictEqual({
       exit: { code: null, signalName: 'SIGKILL', stopReason: 'abort' },
       isChildRunning: false,
+    })
+  })
+
+  it("should end a background child of Git for Windows' bash, which asks to leave any Job that allows it, with the tree", async ({
+    skip,
+  }) => {
+    // Arrange - bash leads the tree, starts a deaf Node child in the background, which records its Windows pid, and
+    // waits for it; a POSIX-emulation runtime starts every program asking to leave its Job when the Job allows that
+    const bash = gitForWindowsBash()
+
+    if (bash === null) {
+      return skip('Git for Windows is not installed: no git runs, or its install has no bin/bash.exe')
+    }
+
+    const root = await fixtureRoot()
+    const pidFile = join(root, 'pid')
+    const script = join(root, 'deaf.mjs')
+    const leader = join(root, 'leader.sh')
+    writeDeafScript(script, pidFile)
+    writeFileSync(leader, `${bashWord(process.execPath)} ${bashWord(script)} &\nwait\n`)
+    onTestFinished(async () => killRecorded(pidFile))
+
+    const group = ownedGroup({
+      program: bash,
+      args: [leader.replaceAll('\\', '/')],
+      cwd: root,
+      stdio: ['ignore', 'ignore', 'inherit'],
+      timeoutMs: null,
+      killGraceMs: TEST_GRACE_MS,
+    })
+
+    const background = describeProcess(await recordedPid(pidFile, group.closed))
+
+    if (background === null) {
+      throw new Error('The background child exited before its identity could be read.')
+    }
+
+    // Act
+    group.stop('abort')
+    const exit = await group.closed
+
+    // Assert
+    expect({ exit, state: probeProcess(background) }).toStrictEqual({
+      exit: { code: null, signalName: 'SIGKILL', stopReason: 'abort' },
+      state: 'gone',
     })
   })
 

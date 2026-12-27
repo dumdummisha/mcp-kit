@@ -448,12 +448,24 @@ describe.skipIf(!isWindows)('[detached] Windows Jobs', () => {
     })
   })
 
-  it('should leave a tree of the kit, whose Job is then proven empty while the program runs on', async () => {
-    // Arrange - the starter leads an owned tree, whose Job allows breakaway, and starts the host the ordinary way and
-    // detached
+  it('should start a program inside the Job of a tree of the kit, which allows no breakaway, so it ends with the tree', async () => {
+    // Arrange - the starter leads an owned tree, whose Job is recorded as the kit creates it, and starts the host the
+    // ordinary way and detached
+    const api = win32()
     const root = await fixtureRoot()
     const host = join(root, 'host.mjs')
     writeFileSync(host, SLEEPER)
+    let treeJob = 0
+
+    onTestFinished(
+      replaceWin32Calls({
+        CreateJobObjectW: (attributes, name) => {
+          treeJob = api.CreateJobObjectW(attributes, name)
+
+          return treeJob
+        },
+      })
+    )
 
     const group = spawnGroup(
       {
@@ -478,16 +490,31 @@ describe.skipIf(!isWindows)('[detached] Windows Jobs', () => {
     const started = await answer
     const identity = ownStarted(started)
 
+    // A null Job handle would ask about any Job, not the tree's
+    if (treeJob === 0) {
+      throw new Error('The kit created no Job for the tree.')
+    }
+
+    const { isInTestJob: isInTreeJob } = jobMembership(api, treeJob, identity.pid)
+
     // Act
     group.stop('release')
     const exit = await group.closed
 
-    // Assert - an empty Job proves that no member is left, not that a program which left it has stopped
+    // Assert - the call settles once the Job holds no process, and nothing the tree started could leave it
     expect({
+      isInTreeJob,
+      isInJob: started.isInJob,
       stopReason: exit.stopReason,
       isOrdinaryEnded: isEnded(started.ordinary),
-      state: probeProcess(identity),
-    }).toStrictEqual({ stopReason: 'release', isOrdinaryEnded: true, state: 'alive' })
+      isDetachedEnded: isEnded(identity),
+    }).toStrictEqual({
+      isInTreeJob: true,
+      isInJob: true,
+      stopReason: 'release',
+      isOrdinaryEnded: true,
+      isDetachedEnded: true,
+    })
   })
 
   it.for<[string, (real: IWin32) => Partial<IWin32>, string]>([
