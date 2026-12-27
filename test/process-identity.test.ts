@@ -8,6 +8,7 @@ import { promisify } from 'node:util'
 import { build } from 'esbuild'
 import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 
+import { KILL_GRACE_MS } from '../src/process-group.js'
 import {
   createIdentityReader,
   createProcessInspector,
@@ -40,9 +41,6 @@ import {
 
 const run = promisify(execFile)
 const isWindows = process.platform === 'win32'
-
-// How long a test waits for a forced end to be proven: the kit's kill grace, the bound its own stops use.
-const END_WAIT_MS = 2_000
 
 // A complete token of this system, another complete one, and forms that are not complete: a placeholder, and on Windows
 // a decimal past the 64 bits a FILETIME holds, on POSIX a truncated start.
@@ -190,9 +188,9 @@ describe('[process-identity] endProcess - forced end of one verified process', (
     const exited = once(child, 'exit')
 
     // Act
-    const first = await endProcess(identity, END_WAIT_MS)
+    const first = await endProcess(identity, KILL_GRACE_MS)
     await exited
-    const second = await endProcess(identity, END_WAIT_MS)
+    const second = await endProcess(identity, KILL_GRACE_MS)
 
     // Assert
     expect(first).toBe('ended')
@@ -206,7 +204,7 @@ describe('[process-identity] endProcess - forced end of one verified process', (
     const otherToken = isWindows ? String(BigInt(identity.start) + 1n) : 'Thu Jan  1 00:00:00 1970'
 
     // Act
-    const outcome = await endProcess({ ...identity, start: otherToken }, END_WAIT_MS)
+    const outcome = await endProcess({ ...identity, start: otherToken }, KILL_GRACE_MS)
 
     // Assert
     expect(outcome).toBe('gone')
@@ -252,7 +250,7 @@ describe.skipIf(!isWindows)('[process-identity] Windows evidence', () => {
     const { child, identity } = await startSleeper()
 
     // Act
-    const outcome = await endProcess({ pid: identity.pid + 2 ** 32, start: identity.start }, END_WAIT_MS)
+    const outcome = await endProcess({ pid: identity.pid + 2 ** 32, start: identity.start }, KILL_GRACE_MS)
 
     // Assert
     expect({ outcome, exitCode: child.exitCode, state: probeProcess(identity) }).toStrictEqual({
@@ -274,7 +272,7 @@ describe.skipIf(!isWindows)('[process-identity] Windows evidence', () => {
     })
 
     // Act
-    const outcome = await endProcess({ pid: first.identity.pid, start: second.identity.start }, END_WAIT_MS)
+    const outcome = await endProcess({ pid: first.identity.pid, start: second.identity.start }, KILL_GRACE_MS)
 
     // Assert
     expect({ outcome, second: second.child.exitCode }).toStrictEqual({ outcome: 'unverifiable', second: null })
@@ -296,7 +294,7 @@ describe.skipIf(!isWindows)('[process-identity] Windows evidence', () => {
     })
 
     // Act
-    const outcome = await endProcess(identity, END_WAIT_MS)
+    const outcome = await endProcess(identity, KILL_GRACE_MS)
     const state = probeProcess(identity)
 
     // Assert
@@ -329,7 +327,7 @@ describe.skipIf(!isWindows)('[process-identity] Windows evidence', () => {
     })
 
     // Act
-    const outcome = await endProcess(identity, END_WAIT_MS)
+    const outcome = await endProcess(identity, KILL_GRACE_MS)
     const waited = api.WaitForSingleObject(handle, 0)
 
     // Assert
@@ -349,7 +347,7 @@ describe.skipIf(!isWindows)('[process-identity] Windows evidence', () => {
     await exited
 
     // Act
-    const outcome = await endProcess({ pid: identity.pid, start: TOKENS.overlong }, END_WAIT_MS)
+    const outcome = await endProcess({ pid: identity.pid, start: TOKENS.overlong }, KILL_GRACE_MS)
 
     // Assert
     expect(outcome).toBe('gone')

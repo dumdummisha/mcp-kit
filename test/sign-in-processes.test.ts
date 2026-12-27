@@ -368,6 +368,8 @@ describe('[sign-in] Attempts - across processes', () => {
     expect(await parent.store('newer')).toMatchObject({ outcome: 'started', attempt: { phase: 'signed_in' } })
   })
 
+  // The next five cases are CLI sign-ins, skipped on Windows: runSignInCli refuses there before it starts anything
+  // (sign-in-cli.test.ts covers that refusal).
   it.skipIf(isWindows)('should return from a cancel by another process only once the owner’s CLI is gone', async () => {
     // Arrange
     const server = nextServer()

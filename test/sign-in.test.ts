@@ -1332,7 +1332,7 @@ describe('[sign-in] createSignIn - review round 3', () => {
 })
 
 describe('[sign-in] createSignIn - review round 4', () => {
-  // A recorded process group is a CLI sign-in's, POSIX-only, as in review round 3.
+  // A recorded process group is a CLI sign-in's, which exists only on POSIX.
   it.skipIf(isWindows)(
     'should answer a cancel with the teardown failure of a group still present, and start nothing after it',
     async () => {
