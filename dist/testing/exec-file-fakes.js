@@ -9,8 +9,8 @@ const answering = (command) => [...installed].find((fake) => fake.answers(comman
 // Puts one execFile in place of child_process.execFile while any fake is installed: syncBuiltinESMExports carries it to
 // every `import { execFile }` binding, the kit's runSubprocess included, which then leaves a command a fake answers
 // unresolved on Windows too. It hands each call to the fake that answers the command and every other call to the real
-// execFile. The fake browsers and the media fakes install through it, so they
-// work together in one test and their cleanups may run in any order: the real execFile comes back with the last one.
+// execFile. The fake browsers and the media fakes install through it, so they work together in one test and their
+// cleanups may run in any order: the real execFile comes back with the last one.
 export const installExecFileFake = (onCleanup, fake) => {
     if (replaced === undefined) {
         const execFile = childProcess.execFile;

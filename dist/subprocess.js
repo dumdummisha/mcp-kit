@@ -33,9 +33,7 @@ export const runSubprocess = ({ command, args, timeoutMs, label, signal, notFoun
         }
     }
     catch (error) {
-        return Promise.reject(new ToolError(`${label} cannot start. ${errorMessage(error)}${notFoundHint === undefined ? '' : ` ${notFoundHint}`}`, 'VALIDATION_ERROR', {
-            cause: error,
-        }));
+        return Promise.reject(new ToolError(`${label} cannot start. ${errorMessage(error)}${notFoundHint === undefined ? '' : ` ${notFoundHint}`}`, 'VALIDATION_ERROR', { cause: error }));
     }
     return new Promise((resolve, reject) => {
         const child = execFile(program, args, {

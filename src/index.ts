@@ -1,7 +1,9 @@
 export { browserConsent, type IConsentCode, type IConsentOptions, type IConsentRequest } from './browser-consent.js'
 export { readJsonConfig } from './config-file.js'
+export { type IDetachedLaunch, type IDetachedProcess, startDetached } from './detached.js'
 export { ERROR_CODES, type ErrorCode, errorMessage, hasErrorCode, PublicToolError, ToolError } from './errors.js'
 export { fillTemplate, formatBytes, shownPath, sleep } from './format.js'
+export { type IGatedLaunch, type IGatedProcess, launchGated } from './gated-launch.js'
 export {
   exchangeGoogleCode,
   GOOGLE_AUTH_URL,
@@ -34,8 +36,6 @@ export {
   readImages,
 } from './image-reader.js'
 export { parseJsonLines, parseJsonObject } from './json-lines.js'
-export { type IDetachedLaunch, type IDetachedProcess, startDetached } from './detached.js'
-export { type IGatedLaunch, type IGatedProcess, launchGated } from './gated-launch.js'
 export { type ILoadOnce, loadOnce } from './load-once.js'
 export { Logger } from './logger.js'
 export { MarkdownBuilder } from './markdown.js'
@@ -95,7 +95,6 @@ export {
   stateOf,
 } from './process-identity.js'
 export { environmentValue, HEADLESS_SPAWN, mergeEnvironment, resolveProgram } from './program.js'
-export { commandLineLength, WINDOWS_COMMAND_LINE_LIMIT } from './windows-launch.js'
 export { progressOf } from './progress.js'
 export {
   LineRedactor,
@@ -171,3 +170,4 @@ export {
   VISION_VARIANT,
   visionModel,
 } from './vision-model.js'
+export { commandLineLength, WINDOWS_COMMAND_LINE_LIMIT } from './windows-launch.js'

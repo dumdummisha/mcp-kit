@@ -58,6 +58,7 @@ export const startDetached = async ({ program, args, cwd, env, stdio }: IDetache
   child.on('error', () => undefined)
 
   const { pid } = child
+
   if (pid === undefined) {
     throw new ToolError(`${program} started without a pid.`, 'INTERNAL_ERROR')
   }

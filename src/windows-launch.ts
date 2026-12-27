@@ -20,7 +20,6 @@ import { type Readable, type Writable } from 'node:stream'
 import { errorMessage, ToolError } from './errors.js'
 import { sleep } from './format.js'
 import { environmentKey } from './program.js'
-import { FORCED_EXIT_CODE } from './windows-identity.js'
 import {
   CREATE_BREAKAWAY_FROM_JOB,
   CREATE_NO_WINDOW,
@@ -52,6 +51,7 @@ import {
   Win32Error,
   win32,
 } from './win32.js'
+import { FORCED_EXIT_CODE } from './windows-identity.js'
 
 export type StdioSlot = 'pipe' | 'ignore' | 'inherit' | number
 
@@ -522,8 +522,8 @@ export const launchWindows = (launch: IWindowsLaunch, timing: IWindowsTiming): W
 // environment's, such as a CI runner's; the kit's own allow it) keeps the program: that is the environment's policy,
 // and the start goes ahead; isInJob says whether the program was in some Job when the start looked, just after
 // creating it. The identity is read from the process handle the create returned, which pins the pid, before that
-// handle closes; this process keeps no handle to the program. A start that fails after the
-// program was created ends it once, through that handle, and says whether its end was proven within graceMs.
+// handle closes; this process keeps no handle to the program. A start that fails after the program was created ends it
+// once, through that handle, and says whether its end was proven within graceMs.
 export const launchDetachedWindows = (
   launch: IWindowsLaunch,
   graceMs: number

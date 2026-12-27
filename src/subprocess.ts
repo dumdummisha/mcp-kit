@@ -88,9 +88,7 @@ export const runSubprocess = ({
       new ToolError(
         `${label} cannot start. ${errorMessage(error)}${notFoundHint === undefined ? '' : ` ${notFoundHint}`}`,
         'VALIDATION_ERROR',
-        {
-          cause: error,
-        }
+        { cause: error }
       )
     )
   }

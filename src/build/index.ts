@@ -205,9 +205,8 @@ const McpJsonSchema = z.object({ mcpServers: z.record(z.string(), z.record(z.str
 // files and the native package of the machine that builds in its node_modules/, and fails when that native file is
 // missing or when package.json files would not ship that node_modules/; a build on macOS or Linux ships neither. Apart
 // from dist/, which it rebuilds whole, the build deletes nothing but the two Koffi package folders a Windows build
-// writes. The hooks declared in mcpKit.hooks must name files and a plugin
-// folder the build leaves under hooks/, and are published in dist/hooks.json. A missing optional part is skipped; a
-// malformed one fails the build.
+// writes. The hooks declared in mcpKit.hooks must name files and a plugin folder the build leaves under hooks/, and are
+// published in dist/hooks.json. A missing optional part is skipped; a malformed one fails the build.
 export const buildPackage = async (root: string): Promise<void> => {
   const packageJson = PackageJsonSchema.parse(JSON.parse(await readFile(join(root, 'package.json'), 'utf8')))
   const hasServer = await assertServerParts(root, packageJson)

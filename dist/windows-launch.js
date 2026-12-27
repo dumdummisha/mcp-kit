@@ -18,8 +18,8 @@ import { performance } from 'node:perf_hooks';
 import { errorMessage, ToolError } from './errors.js';
 import { sleep } from './format.js';
 import { environmentKey } from './program.js';
-import { FORCED_EXIT_CODE } from './windows-identity.js';
 import { CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, DUPLICATE_SAME_ACCESS, ERROR_INSUFFICIENT_BUFFER, errnoOf, EXTENDED_STARTUPINFO_PRESENT, fileTimeText, INVALID_HANDLE_VALUE, JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES, SW_HIDE, UV_NONBLOCK_PIPE, WAIT_OBJECT_0, WAIT_TIMEOUT, Win32Error, win32, } from './win32.js';
+import { FORCED_EXIT_CODE } from './windows-identity.js';
 // The variables libuv adds from the parent when a child's environment lacks them, as Node's spawn does on Windows
 // (libuv 1.52.1, src/win/process.c, required_vars).
 const REQUIRED_VARIABLES = [
@@ -368,8 +368,8 @@ export const launchWindows = (launch, timing) => {
 // environment's, such as a CI runner's; the kit's own allow it) keeps the program: that is the environment's policy,
 // and the start goes ahead; isInJob says whether the program was in some Job when the start looked, just after
 // creating it. The identity is read from the process handle the create returned, which pins the pid, before that
-// handle closes; this process keeps no handle to the program. A start that fails after the
-// program was created ends it once, through that handle, and says whether its end was proven within graceMs.
+// handle closes; this process keeps no handle to the program. A start that fails after the program was created ends it
+// once, through that handle, and says whether its end was proven within graceMs.
 export const launchDetachedWindows = (launch, graceMs) => {
     const api = win32();
     const commandLine = commandLineOf(launch.program, launch.args);

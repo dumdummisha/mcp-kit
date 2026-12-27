@@ -20,8 +20,8 @@ const LINE_START_CHARS = 80;
 // registered before the folder exists, waits for that and for the exit, and then always removes the home. Ending the
 // tree ends its members only: a program the server starts through startDetached can outlive the tree and still be
 // using the home, so a test that has the server start one stops it by its identity (endProcess) before this teardown
-// runs, in a cleanup that runs first, and the home is removed only after it has stopped. Windows runs
-// no shebang, so there a bin that is not an executable of its own runs through this Node, as a client there runs it.
+// runs, in a cleanup that runs first, and the home is removed only after it has stopped. Windows runs no shebang, so
+// there a bin that is not an executable of its own runs through this Node, as a client there runs it.
 export const startStdioServer = async ({ executable, args = [], cwd, env = {} }, onCleanup) => {
     for (const name of PRIVATE_HOME_VARIABLES) {
         if (Object.keys(env).some((key) => environmentKey(key) === environmentKey(name))) {

@@ -98,6 +98,7 @@ export const parseProcessTable = (output: string): ProcessTable | null => {
     }
 
     const match = TABLE_LINE.exec(line)
+
     if (match === null) {
       return null
     }
@@ -211,6 +212,7 @@ const psRunProof = (
   }
 
   const isSilent = result.stdout.trim() === '' && result.stderr.trim() === ''
+
   if (result.status === PS_NO_MATCH_STATUS && isSilent) {
     return presence(pid) === 'absent'
       ? { kind: 'absent' }
@@ -232,6 +234,7 @@ const pidPresence: PidPresence = (pid) => {
     return 'present'
   } catch (error) {
     const code = error instanceof Error && 'code' in error ? error.code : null
+
     if (code === 'ESRCH') {
       return 'absent'
     }
@@ -247,11 +250,13 @@ export const createProcessInspector =
   (pid) => {
     const result = run(['-ww', '-o', 'pid=,ppid=,pgid=,stat=,lstart=', '-p', String(pid)])
     const proof = psRunProof(result, pid, presence)
+
     if (proof !== null) {
       return proof
     }
 
     const entry = parseProcessTable(result.stdout)?.get(pid)
+
     if (entry === undefined) {
       return { kind: 'unreadable', reason: `ps answered for pid ${String(pid)} in a form that does not parse` }
     }
@@ -355,6 +360,7 @@ export const createIdentityReader =
     }
 
     const start = result.stdout.trim()
+
     if (!isCompleteStart(start)) {
       throw new Error(`ps answered for pid ${String(pid)} with the start time "${start}", which no reader could judge`)
     }
@@ -382,6 +388,7 @@ export const readProcessIdentity: IdentityReader = isWindows ? readIdentityWindo
 // This process's own identity.
 export const ownProcessIdentity = (): IProcessIdentity => {
   const identity = describeProcess(process.pid)
+
   if (identity === null) {
     throw new Error(`The identity of this process (pid ${String(process.pid)}) could not be read`)
   }
@@ -398,6 +405,7 @@ export const endProcess = async (identity: IProcessIdentity, waitMs: number): Pr
   }
 
   const before = probeProcess(identity)
+
   if (before !== 'alive') {
     return before
   }
