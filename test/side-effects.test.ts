@@ -1,8 +1,8 @@
-// What a consumer that bundles the built package gets of the kit's Win32 layer: none of it for pure helpers, the Koffi
-// import and the binding for a process function. Each case installs the package's own package.json and dist/ in a
-// consumer outside the kit, so the bundler reads the sideEffects list the package ships, and judges the bundle by the
-// bundler's own account of it. The bundlers are the two the kit's consumers use: esbuild, which the kit's build runs,
-// and Rolldown.
+// What a consumer that bundles the built package gets of the kit: for pure helpers the modules they live in and nothing
+// of the Win32 layer, for a process function the Koffi import and the Win32 binding. Each case installs the package's
+// own package.json and dist/ in a consumer outside the kit, so the bundler reads the sideEffects list the package ships,
+// and judges the bundle by the bundler's own account of it. The bundlers are the two the kit's consumers use: esbuild,
+// which the kit's build runs, and Rolldown.
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, sep } from 'node:path'
@@ -31,10 +31,6 @@ const DECLARED_PACKAGES = Object.keys({ ...manifest.dependencies, ...manifest.pe
 // Where the consumer has the kit, relative to its own folder, with forward slashes.
 const INSTALLED = `node_modules/${manifest.name}`
 
-// The kit's Win32 layer inside the package: win32, its Koffi binding, and the windows-* modules built on it.
-const WIN32_MODULE = /^dist\/(?:win32|windows-[a-z-]+)\.js$/u
-const WIN32_BINDING = 'dist/win32.js'
-
 const CONSUMER = 'consumer.js'
 const BUNDLE = 'bundle.js'
 
@@ -47,20 +43,26 @@ const PURE_HELPERS = consumer(
   'process.stdout.write(redactText(shownPath(process.cwd())) + REDACTED)'
 )
 
+// The modules those helpers live in: shownPath in format, redactText and REDACTED in redaction.
+const PURE_HELPER_MODULES = ['dist/format.js', 'dist/redaction.js']
+
 // A process function each, used as a server built on the kit uses it.
 const PROCESS_CONSUMERS: [string, string][] = [
   ['spawnGroup', consumer('spawnGroup', 'export const start = (launch, signal) => spawnGroup(launch, signal)')],
   ['runCli', consumer('runCli', 'await runCli({ serve: () => undefined })')],
 ]
 
-// What a bundle holds of the Win32 layer: the imports of Koffi it keeps, and the Win32 modules of the kit that put bytes
-// into it, as paths inside the package.
-interface IWin32Share {
+// The kit's Koffi binding, which every Win32 call of the kit goes through.
+const WIN32_BINDING = 'dist/win32.js'
+
+// What a bundle holds of the kit: the imports of Koffi it keeps, and the modules of the kit that put bytes into it, as
+// paths inside the package.
+interface IKitShare {
   koffiImports: string[]
   modules: string[]
 }
 
-type Bundler = (root: string) => Promise<IWin32Share>
+type Bundler = (root: string) => Promise<IKitShare>
 
 // A consumer folder outside the kit, with the kit installed as its package.json and dist/ and nothing else, so no import
 // resolves from the kit's checkout.
@@ -82,13 +84,12 @@ const consumerWith = async (source: string): Promise<string> => {
 
 // Reads the share out of what a bundler reports: every import the bundle keeps, and every module that put bytes into
 // it. esbuild names a module relative to its working folder and Rolldown by its absolute path, with the system's
-// separator.
-const win32Share = (imports: string[], modules: string[]): IWin32Share => ({
+// separator; a module outside the installed kit (the consumer's own) is not part of the share.
+const kitShare = (imports: string[], modules: string[]): IKitShare => ({
   koffiImports: [...new Set(imports.filter((path) => isPackageImport(path, KIT_NATIVE_PACKAGE)))].sort(),
   modules: modules
     .map((module) => module.split(sep).join('/').split(`${INSTALLED}/`)[1])
     .filter((path) => path !== undefined)
-    .filter((path) => WIN32_MODULE.test(path))
     .sort(),
 })
 
@@ -113,7 +114,7 @@ const bundleWithEsbuild: Bundler = async (root) => {
     throw new Error(`esbuild reported no ${BUNDLE} in its metafile`)
   }
 
-  return win32Share(
+  return kitShare(
     written.imports.map(({ path }) => path),
     Object.entries(written.inputs)
       .filter(([, { bytesInOutput }]) => bytesInOutput > 0)
@@ -134,7 +135,7 @@ const bundleWithRolldown: Bundler = async (root) => {
     const { output } = await bundle.generate({ format: 'esm' })
     const chunks = output.filter((file) => file.type === 'chunk')
 
-    return win32Share(
+    return kitShare(
       chunks.flatMap(({ imports, dynamicImports }) => [...imports, ...dynamicImports]),
       chunks.flatMap(({ modules }) =>
         Object.entries(modules)
@@ -157,9 +158,9 @@ const PROCESS_CASES = BUNDLERS.flatMap(([bundler, bundle]) =>
   PROCESS_CONSUMERS.map(([name, source]): [string, string, Bundler, string] => [bundler, name, bundle, source])
 )
 
-describe('[package] sideEffects - the Win32 layer in a bundled consumer', () => {
+describe('[package] sideEffects - what a bundled consumer holds of the kit', () => {
   it.for(BUNDLERS)(
-    'should leave Koffi and every Win32 module out when %s bundles a consumer of pure helpers only',
+    'should hold the modules of the helpers alone, with no import of Koffi, when %s bundles a consumer of pure helpers',
     async ([, bundle]) => {
       // Arrange
       const root = await consumerWith(PURE_HELPERS)
@@ -167,8 +168,8 @@ describe('[package] sideEffects - the Win32 layer in a bundled consumer', () => 
       // Act
       const share = await bundle(root)
 
-      // Assert
-      expect(share).toStrictEqual({ koffiImports: [], modules: [] })
+      // Assert - the helpers are in the bundle, and no Win32 module or other module of the kit is
+      expect(share).toStrictEqual({ koffiImports: [], modules: PURE_HELPER_MODULES })
     }
   )
 
