@@ -29,7 +29,7 @@ allowBuilds:
 
 The peer version ranges are in [`package.json`](package.json).
 
-A consumer that bundles the kit with Rollup or esbuild gets only the modules it uses: `sideEffects` in the kit's `package.json` says that no library module does anything on load that its own exports do not need. So a bundle that calls no function using the Win32 layer, such as one that imports only `redactText` and `shownPath`, holds neither that layer nor an import of Koffi.
+A consumer that bundles the kit with esbuild or Rolldown gets only the modules it uses: `sideEffects` in the kit's `package.json` says that no library module does anything on load that its own exports do not need. So a bundle that calls no function using the Win32 layer, such as one that imports only `redactText` and `shownPath`, holds neither that layer nor an import of Koffi.
 
 `./adf` needs `extended-markdown-adf-parser`, an optional peer pinned to one exact version, with a fix the kit ships in [`patches/`](patches). pnpm applies only the installing project's patches, so a server that imports `./adf`:
 
