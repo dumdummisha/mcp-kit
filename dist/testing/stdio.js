@@ -21,8 +21,12 @@ const LINE_START_CHARS = 80;
 // ending the tree ends its members only: a program the server starts through startDetached can outlive the tree and
 // still be using the home, so a test that has the server start one stops it by its identity (endProcess) before this
 // teardown runs, in a cleanup that runs first, and the home is removed only after it has stopped (on Windows such a
-// program stays in the tree's Job and ends with it). Windows runs no shebang, so there a bin that is not an executable
-// of its own runs through this Node, as a client there runs it.
+// program stays in the tree's Job and ends with it). The server runs on this process's runtime wherever a shebang
+// would not reach that runtime. Windows runs no shebang, so there a bin that is not a .exe or .com runs through this
+// process's executable, as a client there runs it. On POSIX the shebang runs the bin, except on Electron (run as Node,
+// as a client on it runs its servers), whose executable no shebang names: there a bin other than that executable runs
+// through it too. On Electron the server also gets ELECTRON_RUN_AS_NODE=1, without which that executable starts as an
+// app rather than as Node.
 export const startStdioServer = async ({ executable, args = [], cwd, env = {} }, onCleanup) => {
     for (const name of PRIVATE_HOME_VARIABLES) {
         if (Object.keys(env).some((key) => environmentKey(key) === environmentKey(name))) {
@@ -50,7 +54,8 @@ export const startStdioServer = async ({ executable, args = [], cwd, env = {} },
         }
     });
     home = await mkdtemp(join(tmpdir(), 'mcp-kit-home-'));
-    const isScript = isWindows && !EXECUTABLE_EXTENSIONS.has(extension);
+    const onElectron = isElectron();
+    const isScript = isWindows ? !EXECUTABLE_EXTENSIONS.has(extension) : onElectron && executable !== process.execPath;
     const privateHome = home;
     group = spawnGroup({
         program: isScript ? process.execPath : executable,
@@ -58,7 +63,7 @@ export const startStdioServer = async ({ executable, args = [], cwd, env = {} },
         cwd,
         // The sync variables are dropped from the caller's in every spelling, and the private folders laid over last, so no
         // spelling of them from the caller reaches the child.
-        env: mergeEnvironment(mergeEnvironment(baseEnvironment(), env, SYNC_VARIABLES), {
+        env: mergeEnvironment(mergeEnvironment(baseEnvironment(onElectron), env, SYNC_VARIABLES), {
             [STATE_FOLDER_VARIABLE]: join(privateHome, '.mcp-kit'),
             ...Object.fromEntries(PRIVATE_HOME_VARIABLES.map((name) => [name, privateHome])),
         }),
@@ -93,10 +98,18 @@ const isWindows = process.platform === 'win32';
 const PRIVATE_HOME_VARIABLES = isWindows ? ['HOME', 'USERPROFILE'] : ['HOME'];
 // The server runs until its teardown; nothing aborts it.
 const NEVER_ABORTED = new AbortController().signal;
-// What the child gets of this process's environment: PATH, and on Windows PATHEXT, which the kit's program search reads.
-const baseEnvironment = () => ({
+// The variable that makes Electron's executable run a script as Node instead of starting as an app (Electron's
+// documentation, "Environment variables").
+const RUN_AS_NODE_VARIABLE = 'ELECTRON_RUN_AS_NODE';
+// Whether this process runs on Electron's executable, which reports its version beside Node's, run as Node or not. Test
+// seam: read at each start rather than once, so a test can make this process report an Electron version.
+const isElectron = () => process.versions.electron !== undefined;
+// What the child gets of this process's environment and runtime: PATH; on Windows PATHEXT, which the kit's program
+// search reads; and on Electron ELECTRON_RUN_AS_NODE=1, so its executable runs the bin as Node.
+const baseEnvironment = (onElectron) => ({
     PATH: environmentValue(process.env, 'PATH') ?? '',
     ...(isWindows ? { PATHEXT: environmentValue(process.env, 'PATHEXT') } : {}),
+    ...(onElectron ? { [RUN_AS_NODE_VARIABLE]: '1' } : {}),
 });
 // Splits stdout into lines as the SDK's stdio framing does (newline-delimited, a trailing carriage return dropped) and
 // rejects at the first line that does not parse as a JSON-RPC message. Bytes left without a newline when stdout ends
