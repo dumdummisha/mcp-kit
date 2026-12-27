@@ -1,3 +1,5 @@
+import { type EndOutcome } from './windows-identity.js';
+export { type EndOutcome } from './windows-identity.js';
 export interface IProcessIdentity {
     readonly pid: number;
     readonly start: string;
@@ -22,7 +24,6 @@ export type ProcessInspection = {
 };
 export type ProcessInspector = (pid: number) => ProcessInspection;
 export type ProcessProbe = (identity: IProcessIdentity) => ProcessState;
-export type EndOutcome = 'ended' | 'gone' | 'unverifiable' | 'survived';
 export declare const parseProcessTable: (output: string) => ProcessTable | null;
 export declare const readProcessTable: () => ProcessTable | null;
 export interface IPsResult {

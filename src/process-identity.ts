@@ -11,11 +11,14 @@ import { promisify } from 'node:util'
 import { sleep } from './format.js'
 import { GROUP_POLL_MS } from './process-group.js'
 import {
+  type EndOutcome,
   endWindowsProcess,
   inspectWindowsProcess,
   isCompleteFileTime,
   readWindowsTable,
 } from './windows-identity.js'
+
+export { type EndOutcome } from './windows-identity.js'
 
 export interface IProcessIdentity {
   readonly pid: number
@@ -55,10 +58,6 @@ export type ProcessInspector = (pid: number) => ProcessInspection
 
 // A verdict on one identity, read at the moment of the call.
 export type ProcessProbe = (identity: IProcessIdentity) => ProcessState
-
-// What a forced end proved: `ended` it was sent and the process is proven exited; `gone` it was gone already and
-// nothing was sent; `unverifiable` nothing was sent; `survived` it was sent and no exit was proven in time.
-export type EndOutcome = 'ended' | 'gone' | 'unverifiable' | 'survived'
 
 const isWindows = process.platform === 'win32'
 

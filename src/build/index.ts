@@ -277,7 +277,7 @@ export const buildPackage = async (root: string): Promise<void> => {
   // Each install is copied whole with links resolved, apart from a node_modules/ of its own: what it needs at run time
   // ships beside it.
   for (const [name, { directory }] of shipped) {
-    await cp(directory, join(root, 'dist', 'node_modules', name), {
+    await cp(directory, join(root, SHIPPED_PACKAGES_FOLDER, name), {
       recursive: true,
       dereference: true,
       filter: (source) => source !== join(directory, 'node_modules'),

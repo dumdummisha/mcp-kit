@@ -55,6 +55,8 @@ export interface IWindowsRow {
   readonly start: string | null
 }
 
+// What a forced end proved: `ended` it was sent and the process is proven exited; `gone` it was gone already and
+// nothing was sent; `unverifiable` nothing was sent; `survived` it was sent and no exit was proven in time.
 export type EndOutcome = 'ended' | 'gone' | 'unverifiable' | 'survived'
 
 export const isCompleteFileTime = (start: string): boolean =>

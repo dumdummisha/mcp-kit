@@ -9,7 +9,7 @@ import { z } from 'zod';
 import { STATE_FOLDER_VARIABLE, SYNC_VARIABLES } from '../client-files.js';
 import { isPackagePath, statIfPresent } from '../fs.js';
 import { KILL_GRACE_MS, spawnGroup } from '../process-group.js';
-import { environmentKey, environmentValue, mergeEnvironment } from '../program.js';
+import { environmentKey, environmentValue, EXECUTABLE_EXTENSIONS, mergeEnvironment, SHIM_EXTENSIONS, } from '../program.js';
 // How much of a stray stdout line an error quotes: one 80-column terminal line, so the message stays readable.
 const LINE_START_CHARS = 80;
 // Starts a built server over real stdio and connects an SDK client with 'auto' negotiation, which catches a missing
@@ -49,7 +49,7 @@ export const startStdioServer = async ({ executable, args = [], cwd, env = {} },
         }
     });
     home = await mkdtemp(join(tmpdir(), 'mcp-kit-home-'));
-    const isScript = isWindows && !WINDOWS_EXECUTABLES.has(extension);
+    const isScript = isWindows && !EXECUTABLE_EXTENSIONS.has(extension);
     const privateHome = home;
     group = spawnGroup({
         program: isScript ? process.execPath : executable,
@@ -90,9 +90,6 @@ export const startStdioServer = async ({ executable, args = [], cwd, env = {} },
 const isWindows = process.platform === 'win32';
 // The variables that name the home: HOME on every system, and USERPROFILE, which os.homedir() reads on Windows.
 const PRIVATE_HOME_VARIABLES = isWindows ? ['HOME', 'USERPROFILE'] : ['HOME'];
-// What Windows starts as a program of its own, and the batch files only cmd.exe runs, which an npm shim is.
-const WINDOWS_EXECUTABLES = new Set(['.exe', '.com']);
-const SHIM_EXTENSIONS = new Set(['.cmd', '.bat']);
 // The server runs until its teardown; nothing aborts it.
 const NEVER_ABORTED = new AbortController().signal;
 // What the child gets of this process's environment: PATH, and on Windows PATHEXT, which the kit's program search reads.

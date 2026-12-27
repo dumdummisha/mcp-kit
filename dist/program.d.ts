@@ -1,3 +1,5 @@
+export declare const EXECUTABLE_EXTENSIONS: ReadonlySet<string>;
+export declare const SHIM_EXTENSIONS: ReadonlySet<string>;
 export declare const HEADLESS_SPAWN: {
     readonly windowsHide: true;
 };

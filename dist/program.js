@@ -6,9 +6,9 @@ import { extname, isAbsolute, resolve } from 'node:path';
 import { hasErrorCode, ToolError } from './errors.js';
 const isWindows = process.platform === 'win32';
 // Windows runs only these as programs of their own; CreateProcessW starts nothing else directly.
-const EXECUTABLE_EXTENSIONS = new Set(['.exe', '.com']);
+export const EXECUTABLE_EXTENSIONS = new Set(['.exe', '.com']);
 // Batch files, which only cmd.exe runs: an npm shim is one, and the process it starts is not the program itself.
-const SHIM_EXTENSIONS = new Set(['.cmd', '.bat']);
+export const SHIM_EXTENSIONS = new Set(['.cmd', '.bat']);
 // A PATHEXT entry that is a plain extension: a dot and a name with no further dot, no folder or drive separator, no
 // stream or wildcard character and no NUL, so appending it to a program's name can only name that program.
 const PLAIN_EXTENSION = /^\.[^.\\/:*?"<>|\0]+$/u;
