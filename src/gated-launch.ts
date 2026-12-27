@@ -168,9 +168,9 @@ const launchGatedWindows = async (
   let isReleased = false
   let ending: Promise<void> | undefined
 
-  // Ends the Job once: at an abort, or once the program has exited, so nothing the program started outlives it (none of
-  // it can leave the Job, a program started through startDetached included); then waits, within the grace, for the
-  // exit to be recorded and the pipes to close, and destroys a pipe a process outside the tree held.
+  // Ends the Job once: at an abort, or once the gate observes the program's exit, ending the members left in it (none
+  // can leave it, a program started through startDetached included); then waits, within the grace, for the exit to be
+  // recorded and the pipes to close, and destroys a pipe a process outside the tree held.
   // The join is published before the tree's end starts, so anything that end leads back here joins it.
   const endTree = (): Promise<void> => {
     if (ending !== undefined) {

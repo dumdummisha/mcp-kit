@@ -2,12 +2,12 @@
 // suspended, directly inside a new Job Object (PROC_THREAD_ATTRIBUTE_JOB_LIST), inheriting only its own stdio handles
 // (PROC_THREAD_ATTRIBUTE_HANDLE_LIST), with a hidden console its descendants share (CREATE_NO_WINDOW). The Job ends
 // every member when its last handle closes (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) and allows no breakaway, explicit or
-// silent, so every process a member creates starts inside it and stays there (Microsoft, "Job Objects"): none outlives
-// this process, and a Job that holds no process means the whole tree has stopped. A process a service creates for a
-// member (WMI's Win32_Process.Create) was never in the Job. Breakaway stays off because a POSIX-emulation runtime
-// (Cygwin, MSYS2, Git for Windows' bash) asks to leave (CREATE_BREAKAWAY_FROM_JOB) for every program it starts whenever
-// the Job it runs in allows that, so such a Job would lose everything the shell starts. The caller resumes the program
-// at once (an owned tree) or after it has registered the identity (a gated launch).
+// silent, so no member can leave it (Microsoft, "Job Objects"): none outlives this process, and a Job that holds no
+// process proves the owned tree has stopped, ordinary descendants and startDetached programs included. A process an
+// outside service starts for a member (WMI's Win32_Process.Create) never joins the Job. Breakaway stays off because a
+// POSIX-emulation runtime (Cygwin, MSYS2, Git for Windows' bash) asks to leave (CREATE_BREAKAWAY_FROM_JOB) for every
+// program it starts whenever the Job it runs in allows that, so such a Job would lose everything the shell starts. The
+// caller resumes the program at once (an owned tree) or after it has registered the identity (a gated launch).
 //
 // Streams: each piped slot is a pair from the runtime's own libuv (uv_pipe, exported by the running executable): the
 // host end overlapped and wrapped in a net.Socket, the child end blocking, duplicated as the one inheritable handle of
