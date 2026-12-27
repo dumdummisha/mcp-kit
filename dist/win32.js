@@ -1,10 +1,13 @@
 // The Win32 calls the kit makes, through Koffi. Koffi is imported with this module on Windows only, so macOS and Linux
 // never load it, and a missing or broken native file fails a server at its start on Windows, not at its first Win32
 // call. The import is a plain dynamic import a bundler can see and keep external (a build on Windows ships Koffi beside
-// the bundle). The calls are declared on first use. Handles are carried as plain numbers (intptr_t): kernel handle
-// values are small, and the pseudo-handle of the current process is -1. Every type is anonymous: Koffi keeps named
-// types for the life of the process, and a second copy of this module (another test file in the same worker) would
-// collide with the first one's names.
+// the bundle). Only this module's own exports need that import, so package.json's sideEffects list does not name the
+// module: a bundler that honours the list leaves a module of the kit out of a bundle that uses none of its exports, so
+// this one, with its import of Koffi, is in a bundle only when code the bundle keeps uses one of them. A module goes
+// into that list when it must act on load whatever is imported from it, as the build's bin does. The calls are declared
+// on first use. Handles are carried as plain numbers (intptr_t): kernel handle values are small, and the pseudo-handle
+// of the current process is -1. Every type is anonymous: Koffi keeps named types for the life of the process, and a
+// second copy of this module (another test file in the same worker) would collide with the first one's names.
 import { getSystemErrorName } from 'node:util';
 const loaded = process.platform === 'win32' ? await import('koffi') : undefined;
 // Win32 constants, from the Windows SDK headers (winnt.h, winbase.h, fileapi.h, processthreadsapi.h, tlhelp32.h,
