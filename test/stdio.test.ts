@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
@@ -96,14 +97,17 @@ const ELECTRON_STAND_IN = [
 ].join('\n')
 
 // A node that is not the test's runtime, first on the server's PATH: it says so on stdout, which no protocol message
-// starts with.
-const OTHER_NODE = "#!/bin/sh\necho 'the node on PATH ran the server'\n"
+// starts with, and stays until its stdin closes, so a start that reaches it fails on that line rather than on its exit.
+const OTHER_NODE = "#!/bin/sh\necho 'the node on PATH ran the server'\nexec cat >/dev/null\n"
+
+// What follows the first line of a bin that must start as on plain Node: a shell script that says so on stdout and stays
+// until its stdin closes, as the node above does. Run as JavaScript it is a syntax error.
+const SHELL_BODY = "echo 'the shell ran the server'\nexec cat >/dev/null\n"
 
 // The folder of a server for which this process stands in for Electron run as Node, under the kit's node_modules so the
-// server resolves the kit's SDK: this process reports an Electron version, as Electron run as Node does, the preload
-// makes this executable act as Electron's for the server, and the node first on the server's PATH is another runtime
-// (Windows runs no shebang, so there it is never reached). The folder holds the bin cli.mjs, a Node script that records
-// its runtime in `recorded`; `env` carries the preload and that PATH.
+// server resolves the kit's SDK: the preload makes this executable act as Electron's for the server, and the node first
+// on the server's PATH is another runtime (Windows runs no shebang, so there it is never reached). The folder holds the
+// bin cli.mjs, a Node script that records its runtime in `recorded`; `env` carries the preload and that PATH.
 const electronStandIn = async (): Promise<{ folder: string; recorded: string; env: Record<string, string> }> => {
   await mkdir(join(KIT_ROOT, 'node_modules', '.cache'), { recursive: true })
   const folder = await mkdtemp(join(KIT_ROOT, 'node_modules', '.cache', 'mcp-kit-stdio-'))
@@ -115,11 +119,6 @@ const electronStandIn = async (): Promise<{ folder: string; recorded: string; en
   await writeFile(standIn, ELECTRON_STAND_IN)
   await mkdir(otherBin)
   await writeFile(join(otherBin, 'node'), OTHER_NODE, { mode: 0o755 })
-  Object.defineProperty(process.versions, 'electron', { value: '0.0.0-stand-in', configurable: true })
-
-  onTestFinished(() => {
-    Reflect.deleteProperty(process.versions, 'electron')
-  })
 
   const env = {
     NODE_OPTIONS: `--import ${pathToFileURL(standIn).href}`,
@@ -127,6 +126,15 @@ const electronStandIn = async (): Promise<{ folder: string; recorded: string; en
   }
 
   return { folder, recorded, env }
+}
+
+// Makes this process report an Electron version, as Electron run as Node does, until the test finishes.
+const reportElectron = (): void => {
+  Object.defineProperty(process.versions, 'electron', { value: '0.0.0-stand-in', configurable: true })
+
+  onTestFinished(() => {
+    Reflect.deleteProperty(process.versions, 'electron')
+  })
 }
 
 // What the recording server wrote: the runtime it ran on, as Node.
@@ -284,6 +292,7 @@ describe('[testing] startStdioServer', () => {
   it('should run the server on the Electron that runs the helper, as Node, on every system', async () => {
     // Arrange
     const { folder, recorded, env } = await electronStandIn()
+    reportElectron()
 
     // Act
     await startStdioServer({ executable: join(folder, 'cli.mjs'), cwd: folder, env }, onTestFinished)
@@ -300,6 +309,7 @@ describe('[testing] startStdioServer', () => {
   ])('should start %s as plain Node starts it, when running on Electron', async ([, executable, args]) => {
     // Arrange - ./runtime is a link to this executable; the native program starts the recording server on it
     const { folder, recorded, env } = await electronStandIn()
+    reportElectron()
     await symlink(process.execPath, join(folder, 'runtime'))
 
     // Act
@@ -309,12 +319,75 @@ describe('[testing] startStdioServer', () => {
     expect(await runtimeRecord(recorded)).toStrictEqual({ execPath: process.execPath, runAsNode: '1' })
   })
 
+  it.skipIf(isWindows)(
+    'should run the server through Electron when its bin path goes up from a working folder reached through a link',
+    async () => {
+      // Arrange - from stage/current, a link to releases/v1/work, ../server.mjs is the Node script bin
+      // releases/v1/server.mjs; the same path read as text, with current/.. cancelled, is the shell script
+      // stage/server.mjs
+      const { folder, recorded, env } = await electronStandIn()
+      reportElectron()
+      await mkdir(join(folder, 'releases', 'v1', 'work'), { recursive: true })
+      await mkdir(join(folder, 'stage'))
+      await symlink(join(folder, 'releases', 'v1', 'work'), join(folder, 'stage', 'current'))
+      await writeFile(join(folder, 'releases', 'v1', 'server.mjs'), runtimeRecordingServer(recorded), { mode: 0o755 })
+      await writeFile(join(folder, 'stage', 'server.mjs'), `#!/bin/sh\n${SHELL_BODY}`, { mode: 0o755 })
+
+      // Act
+      await startStdioServer(
+        { executable: '../server.mjs', cwd: join(folder, 'stage', 'current'), env },
+        onTestFinished
+      )
+
+      // Assert
+      expect(await runtimeRecord(recorded)).toStrictEqual({ execPath: process.execPath, runAsNode: '1' })
+    }
+  )
+
+  it.skipIf(isWindows)(
+    'should refuse a FIFO at the bin path as plain Node does, without waiting for a writer, when running on Electron',
+    async () => {
+      // Arrange - nothing opens the FIFO for writing
+      const { folder, env } = await electronStandIn()
+      reportElectron()
+      execFileSync('mkfifo', [join(folder, 'server')])
+
+      // Act
+      const starting = startStdioServer({ executable: join(folder, 'server'), cwd: folder, env }, onTestFinished)
+
+      // Assert - the system starts only a regular file
+      await expect(starting).rejects.toThrow('EACCES')
+    }
+  )
+
+  // What each system does with these lines differs (macOS ends the interpreter at #, Linux does not; env splits words
+  // itself), so the start on Electron is compared with the start of the same bin on plain Node.
+  it.skipIf(isWindows).for(['#!/bin/sh#/node', '#!/usr/bin/env -S node --no-warnings', '#!/usr/bin/env -S node'])(
+    'should start a bin whose first line is %s as plain Node starts it, when running on Electron',
+    async (firstLine) => {
+      // Arrange
+      const { folder, env } = await electronStandIn()
+      const options = { executable: join(folder, 'server'), cwd: folder, env }
+      await writeFile(options.executable, `${firstLine}\n${SHELL_BODY}`, { mode: 0o755 })
+      const start = (): Promise<string> => startStdioServer(options, onTestFinished).then(() => 'connected', String)
+      const onPlainNode = await start()
+      reportElectron()
+
+      // Act
+      const onElectron = await start()
+
+      // Assert
+      expect(onElectron).toStrictEqual(onPlainNode)
+    }
+  )
+
   // Windows compares environment names without regard to case, so there another spelling sets the same variable.
   it.for(isWindows ? ['ELECTRON_RUN_AS_NODE', 'Electron_Run_As_Node'] : ['ELECTRON_RUN_AS_NODE'])(
     'should run the server on Electron as Node when the caller sets %s to empty',
     async (name) => {
       // Arrange
       const { folder, recorded, env } = await electronStandIn()
+      reportElectron()
 
       // Act
       await startStdioServer(
