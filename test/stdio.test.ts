@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { performance } from 'node:perf_hooks'
@@ -98,6 +98,39 @@ const ELECTRON_STAND_IN = [
 // A node that is not the test's runtime, first on the server's PATH: it says so on stdout, which no protocol message
 // starts with.
 const OTHER_NODE = "#!/bin/sh\necho 'the node on PATH ran the server'\n"
+
+// The folder of a server for which this process stands in for Electron run as Node, under the kit's node_modules so the
+// server resolves the kit's SDK: this process reports an Electron version, as Electron run as Node does, the preload
+// makes this executable act as Electron's for the server, and the node first on the server's PATH is another runtime
+// (Windows runs no shebang, so there it is never reached). The folder holds the bin cli.mjs, a Node script that records
+// its runtime in `recorded`; `env` carries the preload and that PATH.
+const electronStandIn = async (): Promise<{ folder: string; recorded: string; env: Record<string, string> }> => {
+  await mkdir(join(KIT_ROOT, 'node_modules', '.cache'), { recursive: true })
+  const folder = await mkdtemp(join(KIT_ROOT, 'node_modules', '.cache', 'mcp-kit-stdio-'))
+  onTestFinished(() => rm(folder, { recursive: true, force: true }))
+  const recorded = join(folder, 'runtime.json')
+  const standIn = join(folder, 'electron-stand-in.mjs')
+  const otherBin = join(folder, 'other-bin')
+  await writeFile(join(folder, 'cli.mjs'), runtimeRecordingServer(recorded), { mode: 0o755 })
+  await writeFile(standIn, ELECTRON_STAND_IN)
+  await mkdir(otherBin)
+  await writeFile(join(otherBin, 'node'), OTHER_NODE, { mode: 0o755 })
+  Object.defineProperty(process.versions, 'electron', { value: '0.0.0-stand-in', configurable: true })
+
+  onTestFinished(() => {
+    Reflect.deleteProperty(process.versions, 'electron')
+  })
+
+  const env = {
+    NODE_OPTIONS: `--import ${pathToFileURL(standIn).href}`,
+    PATH: `${otherBin}${delimiter}${environmentValue(process.env, 'PATH') ?? ''}`,
+  }
+
+  return { folder, recorded, env }
+}
+
+// What the recording server wrote: the runtime it ran on, as Node.
+const runtimeRecord = async (recorded: string): Promise<unknown> => JSON.parse(await readFile(recorded, 'utf8'))
 
 // True once the process is gone, checked every GROUP_POLL_MS; false when it still runs at the bound.
 const endsWithin = async (pid: number, boundMs: number): Promise<boolean> => {
@@ -249,41 +282,50 @@ describe('[testing] startStdioServer', () => {
   })
 
   it('should run the server on the Electron that runs the helper, as Node, on every system', async () => {
-    // Arrange - this process reports an Electron version, as Electron run as Node does, and the preload makes this
-    // executable act as Electron's for the server; the node first on the server's PATH is another runtime (Windows runs
-    // no shebang, so there it is never reached)
-    await mkdir(join(KIT_ROOT, 'node_modules', '.cache'), { recursive: true })
-    const folder = await mkdtemp(join(KIT_ROOT, 'node_modules', '.cache', 'mcp-kit-stdio-'))
-    onTestFinished(() => rm(folder, { recursive: true, force: true }))
-    const recorded = join(folder, 'runtime.json')
-    const standIn = join(folder, 'electron-stand-in.mjs')
-    const otherBin = join(folder, 'other-bin')
-    await writeFile(join(folder, 'cli.mjs'), runtimeRecordingServer(recorded), { mode: 0o755 })
-    await writeFile(standIn, ELECTRON_STAND_IN)
-    await mkdir(otherBin)
-    await writeFile(join(otherBin, 'node'), OTHER_NODE, { mode: 0o755 })
-    Object.defineProperty(process.versions, 'electron', { value: '0.0.0-stand-in', configurable: true })
-
-    onTestFinished(() => {
-      Reflect.deleteProperty(process.versions, 'electron')
-    })
-
-    const env = {
-      NODE_OPTIONS: `--import ${pathToFileURL(standIn).href}`,
-      PATH: `${otherBin}${delimiter}${environmentValue(process.env, 'PATH') ?? ''}`,
-    }
-
-    const { cleanups, runCleanups } = registrar()
-    onTestFinished(runCleanups)
+    // Arrange
+    const { folder, recorded, env } = await electronStandIn()
 
     // Act
-    await startStdioServer({ executable: join(folder, 'cli.mjs'), cwd: folder, env }, (cleanup) =>
-      cleanups.push(cleanup)
-    )
+    await startStdioServer({ executable: join(folder, 'cli.mjs'), cwd: folder, env }, onTestFinished)
 
     // Assert
-    expect(JSON.parse(await readFile(recorded, 'utf8'))).toStrictEqual({ execPath: process.execPath, runAsNode: '1' })
+    expect(await runtimeRecord(recorded)).toStrictEqual({ execPath: process.execPath, runAsNode: '1' })
   })
+
+  // A native program and the runtime itself start as plain Node starts them; Windows starts a .exe as it is everywhere.
+  it.skipIf(isWindows).for<[string, string, string[]]>([
+    ['a native program by its path', '/bin/sh', ['-c', 'exec "$0" cli.mjs', process.execPath]],
+    ['a native program by its bare name', 'sh', ['-c', 'exec "$0" cli.mjs', process.execPath]],
+    ['the runtime through a relative link with the script as its argument', './runtime', ['cli.mjs']],
+  ])('should start %s as plain Node starts it, when running on Electron', async ([, executable, args]) => {
+    // Arrange - ./runtime is a link to this executable; the native program starts the recording server on it
+    const { folder, recorded, env } = await electronStandIn()
+    await symlink(process.execPath, join(folder, 'runtime'))
+
+    // Act
+    await startStdioServer({ executable, args, cwd: folder, env }, onTestFinished)
+
+    // Assert
+    expect(await runtimeRecord(recorded)).toStrictEqual({ execPath: process.execPath, runAsNode: '1' })
+  })
+
+  // Windows compares environment names without regard to case, so there another spelling sets the same variable.
+  it.for(isWindows ? ['ELECTRON_RUN_AS_NODE', 'Electron_Run_As_Node'] : ['ELECTRON_RUN_AS_NODE'])(
+    'should run the server on Electron as Node when the caller sets %s to empty',
+    async (name) => {
+      // Arrange
+      const { folder, recorded, env } = await electronStandIn()
+
+      // Act
+      await startStdioServer(
+        { executable: join(folder, 'cli.mjs'), cwd: folder, env: { ...env, [name]: '' } },
+        onTestFinished
+      )
+
+      // Assert
+      expect(await runtimeRecord(recorded)).toStrictEqual({ execPath: process.execPath, runAsNode: '1' })
+    }
+  )
 
   it('should refuse a HOME from the caller before making any folder', async () => {
     vi.mocked(recordedMkdtemp).mockClear()
