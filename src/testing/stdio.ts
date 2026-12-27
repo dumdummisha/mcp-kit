@@ -36,12 +36,12 @@ export interface IStdioServerOptions {
   // Added to the child's environment, which otherwise holds only HOME and PATH (on Windows also PATHEXT, which the
   // kit's program search needs, USERPROFILE, which os.homedir() reads there, set to the same private folder, and the
   // variables Windows itself needs, which Node's spawn adds; on Electron also ELECTRON_RUN_AS_NODE=1). HOME and
-  // USERPROFILE are the helper's own private temporary folder, so neither may be set here. On Electron
-  // ELECTRON_RUN_AS_NODE may not be set here either: the helper lays 1 over any value given, since Electron's executable
-  // starts as an app without it; on plain Node the name passes through as any other. The variables that move the clients' folders
-  // (CLAUDE_CONFIG_DIR, OPENCODE_CONFIG_DIR, XDG_CONFIG_HOME) are dropped and MCP_KIT_STATE_DIR is set inside that HOME,
-  // so the links a server makes on start, and the kit's record of them, stay in it. Names compare as the system
-  // compares them: on Windows any spelling of these names counts as them.
+  // USERPROFILE are the helper's own private temporary folder, so neither may be set here. On Electron an
+  // ELECTRON_RUN_AS_NODE given here is not refused as they are but overwritten with 1, since Electron's executable
+  // starts as an app without it; on plain Node the name passes through as any other. The variables that move the
+  // clients' folders (CLAUDE_CONFIG_DIR, OPENCODE_CONFIG_DIR, XDG_CONFIG_HOME) are dropped and MCP_KIT_STATE_DIR is set
+  // inside that HOME, so the links a server makes on start, and the kit's record of them, stay in it. Names compare as
+  // the system compares them: on Windows any spelling of these names counts as them.
   env?: Record<string, string>
 }
 
