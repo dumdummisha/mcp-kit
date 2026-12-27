@@ -682,6 +682,14 @@ describe.skipIf(!isWindows)('[process-group] Windows trees', () => {
     const bash = gitForWindowsBash()
 
     if (bash === null) {
+      // GitHub's Windows runner supplies Git for Windows, so a green CI job means this case ran
+      if (process.env.GITHUB_ACTIONS === 'true') {
+        throw new Error(
+          "Git for Windows' bin/bash.exe was not found through git --exec-path; the Windows CI job is expected to " +
+            'supply Git for Windows, so this case must run there.'
+        )
+      }
+
       return skip('Git for Windows is not installed: no git runs, or its install has no bin/bash.exe')
     }
 
@@ -691,7 +699,6 @@ describe.skipIf(!isWindows)('[process-group] Windows trees', () => {
     const leader = join(root, 'leader.sh')
     writeDeafScript(script, pidFile)
     writeFileSync(leader, `${bashWord(process.execPath)} ${bashWord(script)} &\nwait\n`)
-    onTestFinished(async () => killRecorded(pidFile))
 
     const group = ownedGroup({
       program: bash,
@@ -708,12 +715,16 @@ describe.skipIf(!isWindows)('[process-group] Windows trees', () => {
       throw new Error('The background child exited before its identity could be read.')
     }
 
+    endLeftover(background)
+    const stateBeforeStop = probeProcess(background)
+
     // Act
     group.stop('abort')
     const exit = await group.closed
 
     // Assert
-    expect({ exit, state: probeProcess(background) }).toStrictEqual({
+    expect({ stateBeforeStop, exit, state: probeProcess(background) }).toStrictEqual({
+      stateBeforeStop: 'alive',
       exit: { code: null, signalName: 'SIGKILL', stopReason: 'abort' },
       state: 'gone',
     })
