@@ -27,7 +27,9 @@ allowBuilds:
   koffi: false
 ```
 
-The kit tells a consumer's bundler which of its modules may be left out: `sideEffects` in [`package.json`](package.json) lists the one file that must run whatever is imported from it, the build's bin. A bundler that honours the list, as esbuild and Rolldown do, leaves out every module of the kit whose exports the bundle does not use. So a bundle that imports only helpers such as `redactText` and `shownPath` holds no Win32 module and no import of Koffi. A bundle that references an export whose module needs the Win32 calls, `spawnGroup` or `runCli` for example, holds both, whether or not that code ever runs. [`mcp-kit-build`](#dumdummishamcp-kitbuild-and-mcp-kit-build) keeps Koffi an import of such a bundle and ships it beside the bundle on Windows.
+The kit tells a consumer's bundler which of its modules may be left out: `sideEffects` in [`package.json`](package.json) lists the one file that must run whatever is imported from it, the build's bin. A bundler may then drop any other module of the kit that nothing left in the bundle uses. The list permits that; it does not promise what a given bundler removes.
+
+The kit tests this with esbuild and Rolldown, tree shaking on and Koffi left external, on consumers that import by name from the root entry. A consumer of `redactText` and `shownPath` gets no Win32 module and no import of Koffi. A consumer of `spawnGroup` or `runCli` gets both, whether or not that code ever runs. Only one module of the kit imports Koffi, the one that makes its Win32 calls, so any other bundle imports Koffi when code that survives bundling uses that module. Which file an export is defined in does not settle that, so read the imports of the bundle you built. [`mcp-kit-build`](#dumdummishamcp-kitbuild-and-mcp-kit-build) goes by those imports: it keeps Koffi an import of a bundle and, on Windows, ships Koffi beside each bundle that imports it.
 
 The peer version ranges are in [`package.json`](package.json).
 
@@ -479,7 +481,9 @@ pnpm build
 
 `dist/` is committed so that any commit installs by git pin. After changing `src/`, run `pnpm build` and commit `dist/` with the change. The build empties `dist/` first, and CI (`.github/workflows/ci.yml`) rebuilds and fails when the result differs from what is committed, a leftover file included. CI also makes a package from the template with the kit pinned at the pushed commit, on the oldest Node the kit declares, and runs that package's own checks; and it runs the private-file tests on macOS, because the access control list check reads macOS `ls -le` output.
 
-`sideEffects` in `package.json` lists the built files that must run whatever is imported from them, which is `dist/build/cli.js` alone. A module that has to act when it loads (register a handler, change a global, start work) goes into the list by its path under `dist/`; otherwise a bundler drops it from every consumer that uses none of its exports. A module that only prepares its own exports when it loads stays out of the list, as `src/win32.ts` does with its import of Koffi. `test/side-effects.test.ts` bundles consumers of the built `dist/` with esbuild and Rolldown, and fails when a consumer of pure helpers gets an import of Koffi or a module of the kit other than the helpers' own.
+`sideEffects` in `package.json` lists the built files that must run whatever is imported from them, which is `dist/build/cli.js` alone. A module that has to act when it loads (register a handler, change a global, start work) goes into the list by its path under `dist/`; otherwise a bundler may drop it from any bundle in which no remaining code uses it. A module that only prepares its own exports when it loads stays out of the list, as `src/win32.ts` does with its import of Koffi.
+
+`test/side-effects.test.ts` installs the built `dist/` in consumers that import by name from the root entry. Both esbuild and Rolldown bundle them, with tree shaking on and the packages the kit declares left external, Koffi among them. The test fails when a consumer of `redactText` and `shownPath` gets an import of Koffi or a module of the kit beyond the two those helpers are defined in. It also fails when a consumer of `spawnGroup` or `runCli` loses the import of Koffi or the module that holds it, `dist/win32.js`.
 
 ## Release
 
