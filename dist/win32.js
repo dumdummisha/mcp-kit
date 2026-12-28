@@ -1,10 +1,16 @@
 // The Win32 calls the kit makes, through Koffi. Koffi is imported with this module on Windows only, so macOS and Linux
 // never load it, and a missing or broken native file fails a server at its start on Windows, not at its first Win32
 // call. The import is a plain dynamic import a bundler can see and keep external (a build on Windows ships Koffi beside
-// the bundle). The calls are declared on first use. Handles are carried as plain numbers (intptr_t): kernel handle
-// values are small, and the pseudo-handle of the current process is -1. Every type is anonymous: Koffi keeps named
-// types for the life of the process, and a second copy of this module (another test file in the same worker) would
-// collide with the first one's names.
+// the bundle). Only this module's own exports need that import, so package.json's sideEffects list does not name the
+// module. That permits a bundler to drop this module, and its import of Koffi with it, from a bundle in which no code
+// that survives tree shaking uses one of its exports. It does not promise what a given bundler removes, and the file an
+// export of the kit is defined in does not say whether a bundle that uses the export keeps this module. The kit's tests
+// hold esbuild and Rolldown to two cases, for named imports from the root entry with Koffi left external: pure helpers
+// bring no import of Koffi, and spawnGroup and runCli each keep it with this module. A module goes into that list when
+// it must act on load whatever is imported from it, as the build's bin does. The calls are declared on first use.
+// Handles are carried as plain numbers (intptr_t): kernel handle values are small, and the pseudo-handle of the current
+// process is -1. Every type is anonymous: Koffi keeps named types for the life of the process, and a second copy of
+// this module (another test file in the same worker) would collide with the first one's names.
 import { getSystemErrorName } from 'node:util';
 const loaded = process.platform === 'win32' ? await import('koffi') : undefined;
 // Win32 constants, from the Windows SDK headers (winnt.h, winbase.h, fileapi.h, processthreadsapi.h, tlhelp32.h,

@@ -27,6 +27,10 @@ allowBuilds:
   koffi: false
 ```
 
+The kit tells a consumer's bundler which of its modules may be left out: `sideEffects` in [`package.json`](package.json) lists the one file that must run whatever is imported from it, the build's bin. A bundler may then drop any other module of the kit that nothing left in the bundle uses. The list permits that; it does not promise what a given bundler removes.
+
+The kit tests this with esbuild and Rolldown, tree shaking on and Koffi left external, on consumers that import by name from the root entry. A consumer of `redactText` and `shownPath` gets no Win32 module and no import of Koffi. A consumer of `spawnGroup` or `runCli` gets both, whether or not that code ever runs. Only one module of the kit imports Koffi, the one that makes its Win32 calls. For any other consumer, which file an export is defined in does not settle whether its bundle imports Koffi, so read the imports of the bundle you built. [`mcp-kit-build`](#dumdummishamcp-kitbuild-and-mcp-kit-build) goes by those imports: it keeps Koffi an import of a bundle and, on Windows, ships Koffi beside each bundle that imports it.
+
 The peer version ranges are in [`package.json`](package.json).
 
 `./adf` needs `extended-markdown-adf-parser`, an optional peer pinned to one exact version, with a fix the kit ships in [`patches/`](patches). pnpm applies only the installing project's patches, so a server that imports `./adf`:
@@ -198,7 +202,7 @@ Each entry is bundled like `dist/cli.js`, into a self-contained `.js` file of it
 
 `external` is for a dependency that cannot live in a bundle, such as one that reads files from its own install folder. The bundles under `dist/` keep importing it, and the build copies it, with the packages it needs at run time, into `dist/node_modules/`, so a copy of `dist/` still runs. Each name must be in `dependencies`. An entry `{ "name": "<package>", "dependencies": "none" }` ships that package alone, without visiting what it depends on, for one whose declared dependencies are not needed at run time, such as the build tools of a native addon. A bundle under `hooks/` still holds everything it runs, so a hook that would bundle a package listed in `external` fails the build.
 
-The kit's Win32 binding, Koffi, is the exception: no bundle holds it, since it loads a native file from its own install folder, and only Windows loads it. A build on Windows copies Koffi's run-time files and the native package of the machine that builds into the `node_modules/` of each bundle folder (`dist/`, `hooks/`) whose bundles import it; a build on macOS or Linux does not add the kit's Win32 binding. When `files` is set, a build on Windows fails unless it ships that `node_modules/`, so list the bundle folder itself (`dist`, or `hooks` for a hook that imports the kit) rather than its `node_modules/`, which a build on macOS or Linux may not create.
+The kit's Win32 binding, Koffi, is the exception: no bundle holds it, since it loads a native file from its own install folder, and only Windows loads it. A build on Windows copies Koffi's run-time files and the native package of the machine that builds into the `node_modules/` of each bundle folder (`dist/`, `hooks/`) whose bundles import it; a build on macOS or Linux does not add the kit's Win32 binding. When `files` is set, a build on Windows fails unless it ships that `node_modules/`, so list the bundle folder itself (`dist`, or `hooks` for a hook whose bundle imports Koffi) rather than its `node_modules/`, which a build on macOS or Linux may not create.
 
 For a package with a server, the build then writes `dist/launch.json`, from which other tools connect the server without reading its code:
 
@@ -476,6 +480,10 @@ pnpm build
 `pnpm test:smoke` builds a fixture package (a server with a skill and a command, an extra entry in `hooks/` declared as a hook, and its launch descriptor) and drives a staged copy of it over stdio.
 
 `dist/` is committed so that any commit installs by git pin. After changing `src/`, run `pnpm build` and commit `dist/` with the change. The build empties `dist/` first, and CI (`.github/workflows/ci.yml`) rebuilds and fails when the result differs from what is committed, a leftover file included. CI also makes a package from the template with the kit pinned at the pushed commit, on the oldest Node the kit declares, and runs that package's own checks; and it runs the private-file tests on macOS, because the access control list check reads macOS `ls -le` output.
+
+`sideEffects` in `package.json` lists the built files that must run whatever is imported from them, which is `dist/build/cli.js` alone. A module that has to act when it loads (register a handler, change a global, start work) goes into the list by its path under `dist/`; otherwise a bundler may drop it from any bundle in which no remaining code uses it. A module that only prepares its own exports when it loads stays out of the list, as `src/win32.ts` does with its import of Koffi.
+
+`test/side-effects.test.ts` installs the built `dist/` in consumers that import by name from the root entry. Both esbuild and Rolldown bundle them, with tree shaking on and the packages the kit declares left external, Koffi among them. The test fails when a consumer of `redactText` and `shownPath` gets an import of Koffi or a module of the kit beyond the two those helpers are defined in. It also fails when a consumer of `spawnGroup` or `runCli` loses the import of Koffi or the module that holds it, `dist/win32.js`.
 
 ## Release
 
