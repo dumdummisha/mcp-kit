@@ -38,9 +38,11 @@ const BUNDLE = 'bundle.js'
 const consumer = (names: string, use: string): string =>
   `import { ${names} } from ${JSON.stringify(manifest.name)}\n\n${use}\n`
 
+// Pure helpers behind one function that forwards every argument they require: the consumer is a string, so no type
+// checker would report a missing one.
 const PURE_HELPERS = consumer(
   'REDACTED, redactText, shownPath',
-  'process.stdout.write(redactText(shownPath(process.cwd())) + REDACTED)'
+  'export const shown = (path, userHome, maxLineBytes) => redactText(shownPath(path, userHome), maxLineBytes) + REDACTED'
 )
 
 // The modules those helpers live in: shownPath in format, redactText and REDACTED in redaction.
